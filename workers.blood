@@ -1,0 +1,140 @@
+/// Non-blocking Docker worker adapter and scheduler payload types.
+///
+/// One forked task owns the `DockerCollector` for the process lifetime. The main
+/// event loop and the worker exchange bounded capacity-1 channel messages only;
+/// the UI never blocks on Docker collection. The scheduler owns cadence,
+/// deadlines and backoff, while the worker's own `docker_run` deadlines reap
+/// hung helpers.
+namespace main
+
+@derive(Copy)
+pub struct DockerJob {
+    pub attempt_id: u64
+    pub now_ns: u64
+}
+
+pub struct DockerResult {
+    pub attempt_id: u64
+    pub ok: bool
+    pub reason: str
+    pub metrics: Option<DockerMetrics>
+}
+
+/// Value carried by the shared scheduler for each source.
+pub enum SchedPayload {
+    Host { captured_ns: u64 },
+    Docker { metrics: DockerMetrics },
+}
+
+pub fn docker_result_from_metrics(attempt_id: u64, move metrics: DockerMetrics) -> DockerResult {
+    let status = metrics.source.status
+    if status is .Ok {
+        return DockerResult {
+            attempt_id: attempt_id,
+            ok: true,
+            reason: "ok",
+            metrics: .Some(move metrics),
+        }
+    }
+    let reason = metrics.reason ?? match status {
+        .Disabled => "disabled",
+        .Collecting => "collecting",
+        .Unavailable => "unavailable",
+        .Stale => "stale",
+        .Ok => "ok",
+    }
+    DockerResult {
+        attempt_id: attempt_id,
+        ok: false,
+        reason: reason,
+        metrics: .None,
+    }
+}
+
+/// Build the UI-facing Docker metrics from the scheduler's last successful
+/// sample plus current scheduler freshness. Timeout/failure status and safe
+/// reasons come from the scheduler; container rows stay from the last good
+/// sample.
+pub fn sched_docker_metrics(snap: SchedulerSnapshot<SchedPayload>, now_ns: u64) -> Option<DockerMetrics> {
+    let .Some(view) = snap.source("docker") else {
+        return .None
+    }
+    let status = view.status
+    let reason: Option<str> = if status is .Ok || status is .Collecting || status is .Disabled {
+        .None
+    } else {
+        .Some(view.reason.clone())
+    }
+    match view.data {
+        .Some(payload) => match payload {
+            .Docker { metrics } => {
+                let source = DockerSource {
+                    status: status,
+                    captured_ns: view.last_success_ns,
+                    containers: metrics.source.containers.clone(),
+                }
+                .Some(DockerMetrics {
+                    source: source,
+                    containers: metrics.containers,
+                    reason: reason,
+                    age_ns: view.age_ns,
+                })
+            },
+            .Host { captured_ns: _ } => .Some(DockerMetrics {
+                source: DockerSource {
+                    status: status,
+                    captured_ns: view.last_success_ns,
+                    containers: [],
+                },
+                containers: [],
+                reason: reason,
+                age_ns: view.age_ns,
+            }),
+        },
+        .None => {
+            let captured = if status is .Ok || status is .Stale {
+                view.last_success_ns
+            } else {
+                Option<u64>.None
+            }
+            .Some(DockerMetrics {
+                source: DockerSource {
+                    status: status,
+                    captured_ns: captured,
+                    containers: [],
+                },
+                containers: [],
+                reason: reason,
+                age_ns: view.age_ns,
+            })
+        },
+    }
+}
+
+/// Worker body: blocks only on the job channel and inside bounded Docker calls.
+/// Exits when the job channel is closed, then releases its handles.
+pub fn docker_worker_loop(
+    mut collector: DockerCollector,
+    jobs: std.sync.Channel<DockerJob>,
+    results: std.sync.Sink<DockerResult>,
+    cancel: std.sync.Atomic<bool>
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    while true {
+        let maybe_job: Option<DockerJob> = try {
+            .Some(jobs.recv()?)
+        } catch {
+            std.sync.ChannelClosed { .. } => .None,
+        }
+        let .Some(job) = maybe_job else {
+            break
+        }
+        let metrics = collector.collect_cancellable(job.now_ns, cancel)
+        let outcome = docker_result_from_metrics(job.attempt_id, move metrics)
+        if results.send(outcome).is_err() {
+            break
+        }
+        if cancel.load(std.sync.Ordering.Acquire) {
+            break
+        }
+    }
+}

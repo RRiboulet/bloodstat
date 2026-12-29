@@ -1,0 +1,3561 @@
+/// Pure interactive dashboard rendering for a frozen LiveSnapshot.
+///
+/// Reads no host state and performs no I/O. The caller owns collection,
+/// navigation state, history retention and terminal drawing; this module turns
+/// the shared snapshot, bounded history and existing NavigationState into a
+/// responsive list of screen lines for all six views, process inspection and
+/// contextual help. Every line is sanitized and truncated to display cells.
+namespace main
+
+pub struct DashboardOpts {
+    pub palette: Palette
+    pub width: u64
+    pub height: u64
+    pub frame: u64
+    pub window_ns: u64
+    pub thresholds: Thresholds
+}
+
+/// Build navigation rows from sampled process records, preserving stable
+/// `(pid, start_time_ticks)` identity, user, RSS and CPU values.
+pub fn dashboard_process_rows(live: LiveSnapshot) -> Vec<ProcessItem> {
+    let out: Vec<ProcessItem> = []
+    for rec in live.processes.records {
+        out.push(ProcessItem.new(
+            rec.pid,
+            rec.start_time_ticks,
+            rec.name,
+            rec.rss_bytes,
+            rec.cpu_percent,
+            rec.user
+        ))
+    }
+    out
+}
+
+/// Docker rows from the normalized live snapshot. Use the richer live
+/// `containers` evidence when present (ID, state, health, restarts, resources)
+/// and join each row to the snapshot's status text by name when available.
+/// Missing fields stay `None`; nothing is invented.
+pub fn dashboard_container_items(live: LiveSnapshot) -> Vec<ContainerItem> {
+    let out: Vec<ContainerItem> = []
+    if !live.containers.is_empty() {
+        for ci in live.containers {
+            let status_text = live_docker_status_for(live, ci.name)
+            let item = ContainerItem.new(ContainerFields {
+                id: ci.id.clone(),
+                name: ci.name.clone(),
+                state: ci.state.clone(),
+                status: status_text.clone(),
+            })
+            item.health = if ci.health is .Unknown {
+                dash_health_from_status(item.status)
+            } else {
+                ci.health
+            }
+            item.restart_count = ci.restart_count
+            item.cpu_percent = ci.cpu_percent
+            item.memory_usage_bytes = ci.memory_usage_bytes
+            item.memory_limit_bytes = ci.memory_limit_bytes
+            item.captured_ns = ci.captured_ns
+            item.stats_captured_ns = ci.stats_captured_ns
+            item.inspect_captured_ns = ci.inspect_captured_ns
+            out.push(item)
+        }
+        return out
+    }
+    for c in live.snapshot.docker.containers {
+        let status = sanitize(c.status)
+        let state = if status.trim().is_empty() { "" } else { dash_container_state(status) }
+        let item = ContainerItem.new(ContainerFields {
+            id: "",
+            name: c.name.clone(),
+            state: state.clone(),
+            status: c.status.clone(),
+        })
+        item.health = dash_health_from_status(c.status)
+        item.captured_ns = live.snapshot.docker.captured_ns
+        out.push(item)
+    }
+    out
+}
+
+priv fn live_docker_status_for(live: LiveSnapshot, name: str) -> str {
+    for c in live.snapshot.docker.containers {
+        if c.name == name {
+            return c.status.clone()
+        }
+    }
+    ""
+}
+
+/// Rich Docker rows from `DockerMetrics`, preserving every sampled field and
+/// leaving absent stats/inspect evidence as `None`.
+priv fn dashboard_container_items_from_metrics(metrics: DockerMetrics) -> Vec<ContainerItem> {
+    let out: Vec<ContainerItem> = []
+    for dc in metrics.containers {
+        let item = ContainerItem.new(ContainerFields {
+            id: dc.id.clone(),
+            name: dc.name.clone(),
+            state: dc.state.clone(),
+            status: dc.status.clone(),
+        })
+        item.health = match dc.health {
+            .Unknown => ContainerHealth.Unknown,
+            .None => ContainerHealth.None,
+            .Healthy => ContainerHealth.Healthy,
+            .Starting => ContainerHealth.Starting,
+            .Unhealthy => ContainerHealth.Unhealthy,
+        }
+        item.restart_count = dc.restart_count
+        item.cpu_percent = dc.cpu_percent
+        item.memory_usage_bytes = dc.memory_usage_bytes
+        item.memory_limit_bytes = dc.memory_limit_bytes
+        item.captured_ns = dc.captured_ns
+        item.stats_captured_ns = dc.stats_captured_ns
+        item.inspect_captured_ns = dc.inspect_captured_ns
+        out.push(item)
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Small pure formatting and style helpers
+// ---------------------------------------------------------------------------
+
+priv fn dash_esc() -> str {
+    std.text.from_scalar(27)
+}
+
+priv fn dash_brand_code(p: Palette) -> str {
+    match p {
+        .TrueColor => "1;38;2;220;20;60",
+        .Ansi256 => "1;38;5;161",
+        .Ansi16 => "1;91",
+        .Mono => "1",
+        .Ascii => "",
+    }
+}
+
+priv fn dash_tone_code(p: Palette, sev: Severity) -> str {
+    match p {
+        .Ascii => "",
+        .Mono => "",
+        .TrueColor => match sev {
+            .Ok => "38;2;46;160;67",
+            .Warning => "38;2;230;160;30",
+            .Critical => "38;2;220;50;50",
+        },
+        .Ansi256 => match sev {
+            .Ok => "38;5;34",
+            .Warning => "38;5;178",
+            .Critical => "38;5;196",
+        },
+        .Ansi16 => match sev {
+            .Ok => "32",
+            .Warning => "33",
+            .Critical => "31",
+        },
+    }
+}
+
+priv fn dash_dim_code(p: Palette) -> str {
+    if p == .Ascii { "" } else { "2" }
+}
+
+priv fn dash_bold_code(p: Palette) -> str {
+    if p == .Ascii { "" } else { "1" }
+}
+
+priv fn dash_wrap(p: Palette, code: str, text: str) -> str {
+    if code.is_empty() {
+        return text.clone()
+    }
+    let e = dash_esc()
+    let out = ""
+    out.push(e)
+    out.push("[")
+    out.push(code)
+    out.push("m")
+    out.push(text)
+    out.push(e)
+    out.push("[0m")
+    out
+}
+
+priv fn dash_pad_right(s: str, width: u64) -> str {
+    let out = s.clone()
+    let i = display_width(out)
+    while i < width {
+        out.push(" ")
+        i += 1
+    }
+    out
+}
+
+priv fn dash_pad_left(s: str, width: u64) -> str {
+    let out = ""
+    let i = display_width(s)
+    while i < width {
+        out.push(" ")
+        i += 1
+    }
+    out.push(s)
+    out
+}
+
+priv fn dash_cell(s: str, width: u64) -> str {
+    let out = dash_pad_right(truncate_cells(s, width), width)
+    out
+}
+
+priv fn dash_status(status: SourceStatus) -> str {
+    match status {
+        .Ok => "ok",
+        .Collecting => "collecting",
+        .Stale => "stale",
+        .Unavailable => "unavailable",
+        .Disabled => "disabled",
+    }
+}
+
+priv fn dash_fmt_ns_short(ns: u64) -> str {
+    if ns >= 60_000_000_000 {
+        let mins = ns / 60_000_000_000
+        let secs = (ns % 60_000_000_000) / 1_000_000_000
+        if secs == 0 { "${mins}m" } else { "${mins}m${secs}s" }
+    } else if ns >= 1_000_000_000 {
+        "${std.text.fmt_f64_fixed(ns.to_f64() / 1_000_000_000.0, 1)}s"
+    } else if ns >= 1_000_000 {
+        "${ns / 1_000_000}ms"
+    } else {
+        "0s"
+    }
+}
+
+priv fn dash_age_ns(now_ns: u64, captured_ns: u64) -> u64 {
+    if now_ns >= captured_ns { now_ns - captured_ns } else { 0 }
+}
+
+/// Source state with age evidence; never fabricates a last-success age.
+priv fn dash_freshness(status: SourceStatus, captured: Option<u64>, now_ns: u64) -> str {
+    match status {
+        .Disabled => "disabled",
+        .Collecting => "collecting",
+        .Unavailable => "unavailable",
+        .Stale => match captured {
+            .Some(at) => "stale age ${dash_fmt_ns_short(dash_age_ns(now_ns, at))}",
+            .None => "stale (no sample age)",
+        },
+        .Ok => match captured {
+            .Some(at) => "ok age ${dash_fmt_ns_short(dash_age_ns(now_ns, at))}",
+            .None => "ok (no sample age)",
+        },
+    }
+}
+
+priv fn dash_fmt_bytes(bytes: u64) -> str {
+    let v = bytes.to_f64()
+    if bytes >= 1_073_741_824 {
+        "${std.text.fmt_f64_fixed(v / 1_073_741_824.0, 1)}GiB"
+    } else if bytes >= 1_048_576 {
+        "${std.text.fmt_f64_fixed(v / 1_048_576.0, 1)}MiB"
+    } else if bytes >= 1024 {
+        "${std.text.fmt_f64_fixed(v / 1024.0, 1)}KiB"
+    } else {
+        "${bytes}B"
+    }
+}
+
+priv fn dash_fmt_bytes_short(bytes: u64) -> str {
+    let v = bytes.to_f64()
+    if bytes >= 1_073_741_824 {
+        "${std.text.fmt_f64_fixed(v / 1_073_741_824.0, 1)}G"
+    } else if bytes >= 1_048_576 {
+        "${std.text.fmt_f64_fixed(v / 1_048_576.0, 1)}M"
+    } else if bytes >= 1024 {
+        "${std.text.fmt_f64_fixed(v / 1024.0, 0)}K"
+    } else {
+        "${bytes}B"
+    }
+}
+
+priv fn dash_fmt_opt_bytes(value: Option<u64>) -> str {
+    match value {
+        .Some(v) => dash_fmt_bytes(v),
+        .None => "n/a",
+    }
+}
+
+priv fn dash_fmt_rate(rate: Option<f64>) -> str {
+    match rate {
+        .Some(v) if std.f64.is_finite(v) && v >= 0.0 => {
+            if v >= 1_073_741_824.0 {
+                "${std.text.fmt_f64_fixed(v / 1_073_741_824.0, 1)}GiB/s"
+            } else if v >= 1_048_576.0 {
+                "${std.text.fmt_f64_fixed(v / 1_048_576.0, 1)}MiB/s"
+            } else if v >= 1024.0 {
+                "${std.text.fmt_f64_fixed(v / 1024.0, 1)}KiB/s"
+            } else {
+                "${std.text.fmt_f64_fixed(v, 0)}B/s"
+            }
+        },
+        _ => "n/a",
+    }
+}
+
+priv fn dash_fmt_rate_short(rate: Option<f64>) -> str {
+    match rate {
+        .Some(v) if std.f64.is_finite(v) && v >= 0.0 => {
+            if v >= 1_073_741_824.0 {
+                "${std.text.fmt_f64_fixed(v / 1_073_741_824.0, 1)}G/s"
+            } else if v >= 1_048_576.0 {
+                "${std.text.fmt_f64_fixed(v / 1_048_576.0, 1)}M/s"
+            } else if v >= 1024.0 {
+                "${std.text.fmt_f64_fixed(v / 1024.0, 0)}K/s"
+            } else {
+                "${v.to_u64()}B/s"
+            }
+        },
+        _ => "n/a",
+    }
+}
+
+priv fn dash_fmt_pct(pct: Option<f64>) -> str {
+    match pct {
+        .Some(v) if std.f64.is_finite(v) && v >= 0.0 => {
+            "${std.text.fmt_f64_fixed(v, 1)}%"
+        },
+        _ => "n/a",
+    }
+}
+
+priv fn dash_fmt_restart(value: Option<u64>) -> str {
+    match value {
+        .Some(v) => "${v}",
+        .None => "n/a",
+    }
+}
+
+priv fn dash_fmt_mem_pair(usage: Option<u64>, limit: Option<u64>) -> str {
+    match (usage, limit) {
+        (.Some(u), .Some(l)) => "${dash_fmt_bytes_short(u)}/${dash_fmt_bytes_short(l)}",
+        (.Some(u), .None) => dash_fmt_bytes_short(u),
+        _ => "n/a",
+    }
+}
+
+priv fn dash_fmt_age_evidence(captured: Option<u64>, now_ns: u64) -> str {
+    match captured {
+        .Some(at) => "age ${dash_fmt_ns_short(dash_age_ns(now_ns, at))}",
+        .None => "n/a",
+    }
+}
+
+priv fn dash_fmt_load(value: Option<f64>) -> str {
+    match value {
+        .Some(v) if std.f64.is_finite(v) && v >= 0.0 => {
+            std.text.fmt_f64_fixed(v, 2)
+        },
+        _ => "n/a",
+    }
+}
+
+priv fn dash_fmt_value(value: f64) -> str {
+    if !std.f64.is_finite(value) {
+        return "n/a"
+    }
+    std.text.fmt_f64_fixed(value, 1)
+}
+
+priv fn dash_sev_high(value: f64, warn: f64, crit: f64) -> Severity {
+    if value >= crit {
+        .Critical
+    } else if value >= warn {
+        .Warning
+    } else {
+        .Ok
+    }
+}
+
+priv fn dash_sev_low(value: f64, warn: f64, crit: f64) -> Severity {
+    if value <= crit {
+        .Critical
+    } else if value <= warn {
+        .Warning
+    } else {
+        .Ok
+    }
+}
+
+priv fn dash_sev_name(sev: Severity) -> str {
+    match sev {
+        .Ok => "OK",
+        .Warning => "WARN",
+        .Critical => "CRIT",
+    }
+}
+
+priv fn dash_bar_plain(pct: f64, width: u64, palette: Palette) -> str {
+    let w = std.num.max(width, 1)
+    let filled = bar_filled(pct, w)
+    let fill_char = if palette == .Ascii { "#" } else { "█" }
+    let empty_char = if palette == .Ascii { "-" } else { "░" }
+    let out = "["
+    out.push(std.text.repeat(fill_char, filled))
+    out.push(std.text.repeat(empty_char, w - filled))
+    out.push("]")
+    out
+}
+
+priv fn dash_window_ns(history: LiveHistory, opts: DashboardOpts, state: NavigationState) -> u64 {
+    let retention = history.cpu_percent.config.retention_ns
+    if state.history_window_ns > 0 {
+        if retention > 0 {
+            std.num.min(state.history_window_ns, retention)
+        } else {
+            state.history_window_ns
+        }
+    } else if opts.window_ns > 0 {
+        opts.window_ns
+    } else {
+        retention
+    }
+}
+
+priv fn dash_window_label(ns: u64) -> str {
+    if ns == HISTORY_1M_NS.to_u64() {
+        "1m"
+    } else if ns == HISTORY_5M_NS.to_u64() {
+        "5m"
+    } else if ns == HISTORY_15M_NS.to_u64() {
+        "15m"
+    } else {
+        dash_fmt_ns_short(ns)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sparklines over bounded, gap-aware history
+// ---------------------------------------------------------------------------
+
+priv fn dash_spark_char(level: u64, unicode: bool) -> str {
+    if unicode {
+        match level {
+            0 => "▁",
+            1 => "▂",
+            2 => "▃",
+            3 => "▄",
+            4 => "▅",
+            5 => "▆",
+            6 => "▇",
+            _ => "█",
+        }
+    } else {
+        match level {
+            0 => "_",
+            1 => ".",
+            2 => "-",
+            3 => "=",
+            4 => "+",
+            5 => "*",
+            6 => "#",
+            _ => "@",
+        }
+    }
+}
+
+/// Bucket a history window into a sparkline. Missing samples and empty bins
+/// remain explicit gap markers; partial windows include samples only as far as
+/// they exist.
+priv fn dash_sparkline(
+    window: HistoryWindow<f64>,
+    width: u64,
+    palette: Palette,
+    fixed_max: Option<f64>
+) -> str {
+    if width == 0 {
+        return ""
+    }
+    let unicode = palette != .Ascii
+    let values: Vec<Option<f64>> = []
+    let i0 = 0u64
+    while i0 < width {
+        values.push(.None)
+        i0 += 1
+    }
+    let start = window.window_start_ns
+    let end = window.window_end_ns
+    let span = if end > start { end - start } else { 0 }
+    for sample in window.samples {
+        if sample.at_ns >= start && sample.at_ns <= end {
+            let idx = if span > 0 {
+                ((sample.at_ns - start) * width) / span
+            } else {
+                0
+            }
+            let clamped = std.num.min(idx, width - 1)
+            values[clamped] = sample.value
+        }
+    }
+
+    let max_v = 1.0
+    if fixed_max is .Some(fixed) && std.f64.is_finite(fixed) && fixed > 0.0 {
+        max_v = fixed
+    } else {
+        for v in values {
+            if v is .Some(x) && std.f64.is_finite(x) && x > max_v {
+                max_v = x
+            }
+        }
+    }
+
+    let out = ""
+    let gap = if unicode { "·" } else { "?" }
+    for v in values {
+        match v {
+            .Some(x) if std.f64.is_finite(x) => {
+                let norm = std.num.clamp(x, 0.0, max_v)
+                let level = (norm / max_v * 7.0 + 0.5).to_u64()
+                out.push(dash_spark_char(std.num.min(level, 7), unicode))
+            },
+            _ => out.push(gap),
+        }
+    }
+    out
+}
+
+priv fn dash_trend_text(
+    window: HistoryWindow<f64>,
+    width: u64,
+    palette: Palette,
+    fixed_max: Option<f64>
+) -> str {
+    let spark = dash_sparkline(window, width, palette, fixed_max)
+    let out = spark
+    let gaps = window.gaps.len()
+    if window.present_count == 0 {
+        out.push(" (no data)")
+    } else if window.partial && gaps > 0 {
+        out.push(" (partial, gaps ${gaps})")
+    } else if window.partial {
+        out.push(" (partial)")
+    } else if gaps > 0 {
+        out.push(" (gaps ${gaps})")
+    }
+    out
+}
+
+priv fn dash_trend_fixed(
+    history_window: HistoryWindow<f64>,
+    width: u64,
+    palette: Palette
+) -> str {
+    dash_trend_text(history_window, width, palette, .Some(100.0))
+}
+
+priv fn dash_trend_auto(
+    history_window: HistoryWindow<f64>,
+    width: u64,
+    palette: Palette
+) -> str {
+    dash_trend_text(history_window, width, palette, .None)
+}
+
+// ---------------------------------------------------------------------------
+// Focus, alerts, Docker and process-list shared helpers
+// ---------------------------------------------------------------------------
+
+priv fn dash_focus_mark(state: NavigationState, panel: u64) -> str {
+    if state.focus == panel { ">" } else { " " }
+}
+
+priv fn dash_append_limited(
+    mut out: Vec<str>,
+    rows: Vec<str>,
+    cap: u64,
+    width: u64
+) {
+    if cap == 0 {
+        return
+    }
+    if rows.len() <= cap {
+        for row in rows {
+            out.push(truncate_cells(row, width))
+        }
+        return
+    }
+    if cap == 1 {
+        out.push(truncate_cells("... ${rows.len()} rows omitted", width))
+        return
+    }
+    let show = cap - 1
+    let i = 0u64
+    while i < show && i < rows.len() {
+        out.push(truncate_cells(rows[i], width))
+        i += 1
+    }
+    out.push(truncate_cells("... ${rows.len() - show} more", width))
+}
+
+priv fn dash_lower(s: str) -> str {
+    let out = ""
+    let i = 0u64
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        let c = d.c
+        if c >= 65 && c <= 90 {
+            std.text.push_scalar(mut out, c + 32)
+        } else {
+            std.text.push_scalar(mut out, c)
+        }
+        i += d.len
+    }
+    out
+}
+
+priv fn dash_container_state(status: str) -> str {
+    let s = dash_lower(sanitize(status))
+    if s.is_empty() {
+        "unknown"
+    } else if s.contains("restarting") {
+        "restarting"
+    } else if s.contains("exited") || s.contains("stopped") {
+        "exited"
+    } else if s == "running" || s.starts_with("running") || s.starts_with("up ") || s.contains(" up ") || s == "up" {
+        "running"
+    } else if s.contains("paused") {
+        "paused"
+    } else if s.contains("dead") {
+        "dead"
+    } else if s.contains("created") {
+        "created"
+    } else if s.contains("removing") {
+        "removing"
+    } else {
+        "unknown"
+    }
+}
+
+/// Explicit health only: absent health markers are "none", never unhealthy.
+/// Empty/unavailable status text stays "unknown".
+priv fn dash_container_health(status: str) -> str {
+    let s = dash_lower(sanitize(status))
+    if s.trim().is_empty() {
+        "unknown"
+    } else if s.contains("unhealthy") {
+        "unhealthy"
+    } else if s.contains("health: starting") || s.contains("(starting)") {
+        "starting"
+    } else if s.contains("healthy") {
+        "healthy"
+    } else {
+        "none"
+    }
+}
+
+priv fn dash_health_from_status(status: str) -> ContainerHealth {
+    let h = dash_container_health(status)
+    if h == "unhealthy" {
+        .Unhealthy
+    } else if h == "healthy" {
+        .Healthy
+    } else if h == "starting" {
+        .Starting
+    } else if h == "none" {
+        .None
+    } else {
+        .Unknown
+    }
+}
+
+priv fn dash_item_state(item: ContainerItem) -> str {
+    let explicit = dash_lower(sanitize(item.state))
+    if explicit.is_empty() {
+        dash_container_state(item.status)
+    } else {
+        dash_container_state(item.state)
+    }
+}
+
+priv fn dash_item_health(item: ContainerItem) -> str {
+    match item.health {
+        .Unknown => "unknown",
+        .None => "none",
+        .Healthy => "healthy",
+        .Starting => "starting",
+        .Unhealthy => "unhealthy",
+    }
+}
+
+priv fn dash_hex_digit(n: u64) -> str {
+    match n {
+        0 => "0",
+        1 => "1",
+        2 => "2",
+        3 => "3",
+        4 => "4",
+        5 => "5",
+        6 => "6",
+        7 => "7",
+        8 => "8",
+        9 => "9",
+        10 => "a",
+        11 => "b",
+        12 => "c",
+        13 => "d",
+        14 => "e",
+        _ => "f",
+    }
+}
+
+/// Stable bounded short tag derived from the full sanitized name, used only
+/// when truncation collides and no container ID is available. It is not a
+/// Docker container ID.
+priv fn dash_name_tag(name: str) -> str {
+    let h = 5381u64
+    let i = 0u64
+    while i < name.len() {
+        h = ((h * 33) + name.byte(i).to_u64()) % 65_536
+        i += 1
+    }
+    let out = "~"
+    out.push(dash_hex_digit((h / 4096) % 16))
+    out.push(dash_hex_digit((h / 256) % 16))
+    out.push(dash_hex_digit((h / 16) % 16))
+    out.push(dash_hex_digit(h % 16))
+    out
+}
+
+priv fn dash_short_id(id: str) -> str {
+    let clean = sanitize(id)
+    if clean.trim().is_empty() {
+        "n/a"
+    } else {
+        prefix_cells(clean, 12)
+    }
+}
+
+/// Identity tag used only when visible name labels collide: prefer stable ID
+/// evidence, falling back to the bounded name hash when no ID was reported.
+priv fn dash_container_tag(item: ContainerItem, fallback_name: str) -> str {
+    let clean = sanitize(item.id)
+    if clean.trim().is_empty() {
+        return dash_name_tag(fallback_name)
+    }
+    if display_width(clean) <= 9 {
+        return "~${clean}"
+    }
+    let head = prefix_cells(clean, 6)
+    let tail = suffix_cells(clean, 3)
+    "~${head}..${tail}"
+}
+
+priv fn dash_container_labels(containers: Vec<ContainerItem>, width: u64) -> Vec<str> {
+    let raw: Vec<str> = []
+    let ids: Vec<str> = []
+    let labels: Vec<str> = []
+    for c in containers {
+        let clean = sanitize(c.name)
+        raw.push(clean.clone())
+        ids.push(sanitize(c.id))
+        labels.push(short_name(clean, width))
+    }
+    let out: Vec<str> = []
+    let i = 0u64
+    while i < labels.len() {
+        let current = labels[i].clone()
+        let collide = false
+        let j = 0u64
+        while j < labels.len() {
+            if j != i && labels[j] == current && (raw[j] != raw[i] || ids[j] != ids[i]) {
+                collide = true
+                break
+            }
+            j += 1
+        }
+        if collide {
+            let tag = dash_container_tag(containers[i], raw[i])
+            let tag_w = display_width(tag)
+            let budget = if width > tag_w { width - tag_w } else { 0 }
+            let out_label = prefix_cells(raw[i], budget)
+            out_label.push(tag)
+            out.push(truncate_cells(out_label, width))
+        } else {
+            out.push(current)
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn dash_docker_counts(containers: Vec<ContainerItem>) -> (u64, u64, u64, u64, u64) {
+    let running = 0u64
+    let exited = 0u64
+    let restarting = 0u64
+    let healthy = 0u64
+    let unhealthy = 0u64
+    for c in containers {
+        let st = dash_item_state(c)
+        let he = dash_item_health(c)
+        if st == "running" { running += 1 }
+        if st == "exited" { exited += 1 }
+        if st == "restarting" { restarting += 1 }
+        if he == "healthy" { healthy += 1 }
+        if he == "unhealthy" { unhealthy += 1 }
+    }
+    (running, exited, restarting, healthy, unhealthy)
+}
+
+priv fn dash_docker_summary(live: LiveSnapshot, containers: Vec<ContainerItem>, width: u64) -> str {
+    let d = live.snapshot.docker
+    let now = live.snapshot.captured_ns
+    if d.status == .Disabled {
+        return "Docker disabled (docker=off)"
+    }
+    if d.status == .Collecting {
+        return "Docker collecting (no sample yet)"
+    }
+    if d.status == .Unavailable {
+        return "Docker unavailable (no successful sample)"
+    }
+    let (running, exited, restarting, healthy, unhealthy) = dash_docker_counts(containers)
+    let n = containers.len()
+    let base = "Docker ${dash_freshness(d.status, d.captured_ns, now)} ${n}c"
+    if n == 0 {
+        return "${base} empty"
+    }
+    if width < 48 {
+        return "${base} run ${running} unhl ${unhealthy}"
+    }
+    "${base} run ${running} exit ${exited} rst ${restarting} hl ${healthy} unhl ${unhealthy}"
+}
+
+priv fn dash_attention_lines(live: LiveSnapshot, width: u64, max_lines: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if max_lines == 0 {
+        return out
+    }
+    let diags: Vec<Diagnostic> = live.diagnostics.diagnostics.clone()
+    if diags.is_empty() {
+        let waiting = 0u64
+        let stale = 0u64
+        let unavailable = 0u64
+        let disabled = 0u64
+        let evaluated = 0u64
+        let unfresh = 0u64
+        for cov in live.diagnostics.coverage {
+            match cov.status {
+                .Waiting => waiting += 1,
+                .Stale => stale += 1,
+                .Unavailable => unavailable += 1,
+                .Disabled => disabled += 1,
+                .OptionalAbsent => {},
+                .Evaluated => evaluated += 1,
+            }
+            if cov.status == .Evaluated && !cov.fresh {
+                unfresh += 1
+            }
+        }
+        if live.diagnostics.coverage.is_empty() {
+            out.push("Attention: no active findings (coverage unavailable)")
+        } else if waiting > 0 || stale > 0 || unavailable > 0 || unfresh > 0 {
+            let parts = ""
+            if waiting > 0 { parts.push("${waiting} waiting") }
+            if stale > 0 {
+                if !parts.is_empty() { parts.push(", ") }
+                parts.push("${stale} stale")
+            }
+            if unavailable > 0 {
+                if !parts.is_empty() { parts.push(", ") }
+                parts.push("${unavailable} unavailable")
+            }
+            if unfresh > 0 {
+                if !parts.is_empty() { parts.push(", ") }
+                parts.push("${unfresh} not fresh")
+            }
+            out.push("Attention: no active findings; coverage ${parts}")
+        } else if evaluated > 0 {
+            out.push("Attention: no active findings (${evaluated} rules evaluated)")
+        } else if disabled > 0 {
+            out.push("Attention: no active findings (all rules disabled)")
+        } else {
+            out.push("Attention: no active findings (coverage unavailable)")
+        }
+        return out
+    }
+
+    diags.sort_by { a, b =>
+        match a.severity.rank().cmp(b.severity.rank()) {
+            .Equal => match a.resource.cmp(b.resource) {
+                .Equal => a.code.rank().cmp(b.code.rank()),
+                o => o,
+            },
+            o => o,
+        }
+    }
+    let critical = 0u64
+    let warning = 0u64
+    for d in diags {
+        if d.severity is .Critical { critical += 1 }
+        if d.severity is .Warning { warning += 1 }
+    }
+    let remaining_cap = max_lines
+    if max_lines >= 2 {
+        out.push("Attention: ${diags.len()} finding(s): ${critical} critical, ${warning} warning")
+        remaining_cap = max_lines - 1
+    }
+    let overflow_reserve = if remaining_cap > 1 && diags.len() > remaining_cap { 1u64 } else { 0u64 }
+    let show = if overflow_reserve > 0 { remaining_cap - 1 } else { remaining_cap }
+    let i = 0u64
+    while i < diags.len() && i < show {
+        let d = diags[i]
+        let sev = match d.severity {
+            .Critical => "CRIT",
+            .Warning => "WARN",
+            .Info => "INFO",
+        }
+        let unit = sanitize(d.unit)
+        let unit_suffix = if unit.is_empty() {
+            ""
+        } else if unit == "percent" {
+            "%"
+        } else {
+            " ${truncate_cells(unit, 10)}"
+        }
+        let first_age = dash_age_ns(live.snapshot.captured_ns, d.first_observed_ns)
+        let fresh = if d.fresh {
+            match d.age_ns {
+                .Some(age) => "fresh age ${dash_fmt_ns_short(age)}",
+                .None => "fresh",
+            }
+        } else {
+            match d.age_ns {
+                .Some(age) => "stale age ${dash_fmt_ns_short(age)}",
+                .None => "stale",
+            }
+        }
+        let line = "! ${sev} ${d.code.name()} ${sanitize(d.resource)} ${dash_fmt_value(d.observed_value)}${unit_suffix} >= ${dash_fmt_value(d.threshold)}${unit_suffix} w=${dash_fmt_ns_short(d.window_ns)} first=${dash_fmt_ns_short(first_age)} ago ${fresh}"
+        if width >= 100 && !d.suggestion.is_empty() {
+            out.push("${line}  ${sanitize(d.suggestion)}")
+        } else {
+            out.push(line)
+        }
+        i += 1
+    }
+    if overflow_reserve > 0 {
+        out.push("... and ${diags.len() - show} more finding(s)")
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Screen header/footer and styling
+// ---------------------------------------------------------------------------
+
+priv fn dash_header(
+    state: NavigationState,
+    live: LiveSnapshot,
+    opts: DashboardOpts,
+    history: LiveHistory,
+    width: u64
+) -> str {
+    let mode = if state.paused { "PAUSED" } else { "LIVE" }
+    let window = dash_window_label(dash_window_ns(history, opts, state))
+    let host = match live.host.hostname {
+        .Some(name) => "  ${sanitize(name)}",
+        .None => "",
+    }
+    let line = "bloodstat  [${View.number(state.view)} ${View.title(state.view)}]  ${mode}  frame ${opts.frame + 1}  win ${window}${host}"
+    truncate_cells(line, width)
+}
+
+priv fn dash_footer(state: NavigationState, width: u64) -> str {
+    if state.search_mode {
+        if state.view == .Docker {
+            return truncate_cells("/${sanitize(state.search_buffer)}_  Enter accept  Esc cancel (container filter)", width)
+        }
+        return truncate_cells("/${sanitize(state.search_buffer)}_  Enter accept  Esc cancel", width)
+    }
+    if state.help_visible {
+        return truncate_cells("Esc close help  ? toggle  q quit", width)
+    }
+    if state.view == .Processes && state.inspected_process is .Some(_) {
+        return truncate_cells("Esc back  p pause  ? help  q quit", width)
+    }
+    if state.view == .Docker && state.inspected_container is .Some(_) {
+        return truncate_cells("Esc back  p pause  ? help  q quit", width)
+    }
+    let paused = if state.paused { "on" } else { "off" }
+    if state.view == .Processes {
+        let rev = if state.reverse { " rev" } else { "" }
+        return truncate_cells(
+            "1-6  Tab  j/k  Enter  /  s:${SortKey.label(state.sort_key)}${rev}  r  p:${paused}  ?  q",
+            width
+        )
+    }
+    if state.view == .Docker {
+        return truncate_cells(
+            "1-6  Tab  j/k  Enter inspect  / filter  w window  p:${paused}  ?  q",
+            width
+        )
+    }
+    if state.view == .Overview {
+        return truncate_cells("1-6 views  Tab focus  Enter open  p:${paused}  w window  ?  q", width)
+    }
+    let back = if state.history.len() > 0 { "Esc back  " } else { "" }
+    truncate_cells("1-6 views  Tab focus  ${back}p:${paused}  w window  ? help  q quit", width)
+}
+
+priv fn dash_style(palette: Palette, clipped: str, is_header: bool) -> str {
+    if is_header {
+        return dash_wrap(palette, dash_brand_code(palette), clipped)
+    }
+    if clipped.starts_with("! ") {
+        if clipped.contains("CRIT") {
+            return dash_wrap(palette, dash_tone_code(palette, .Critical), clipped)
+        }
+        if clipped.contains("WARN") {
+            return dash_wrap(palette, dash_tone_code(palette, .Warning), clipped)
+        }
+        return dash_wrap(palette, dash_bold_code(palette), clipped)
+    }
+    if clipped.starts_with("> ") {
+        return dash_wrap(palette, dash_brand_code(palette), clipped)
+    }
+    if clipped.contains(" CRIT ") || clipped.ends_with(" CRIT") {
+        return dash_wrap(palette, dash_tone_code(palette, .Critical), clipped)
+    }
+    if clipped.contains(" WARN ") || clipped.ends_with(" WARN") {
+        return dash_wrap(palette, dash_tone_code(palette, .Warning), clipped)
+    }
+    clipped.clone()
+}
+
+// ---------------------------------------------------------------------------
+// Overview
+// ---------------------------------------------------------------------------
+
+priv fn dash_proc_row(item: ProcessItem, selected: bool, width: u64) -> str {
+    let marker = if selected { ">" } else { " " }
+    let user = match item.user {
+        .Some(u) => sanitize(u),
+        .None => "-",
+    }
+    let cpu = dash_fmt_pct(item.cpu_percent)
+    let rss = match item.rss_bytes {
+        .Some(v) => dash_fmt_bytes(v),
+        .None => "n/a",
+    }
+    let name = sanitize(item.name)
+    if width < 34 {
+        "${marker}${item.pid} ${truncate_cells(name, 16)}"
+    } else {
+        "${marker}${dash_pad_left("${item.pid}", 6)} ${dash_cell(user, 9)} ${dash_cell(cpu, 6)} ${dash_cell(rss, 8)} ${name}"
+    }
+}
+
+priv fn dash_overview_proc_block(
+    live: LiveSnapshot,
+    state: NavigationState,
+    max_lines: u64,
+    width: u64
+) -> Vec<str> {
+    let out: Vec<str> = []
+    if max_lines == 0 {
+        return out
+    }
+    let rows = dashboard_process_rows(live)
+    let nav = NavigationState.new()
+    let vis = nav.visible_processes(rows)
+    let status = dash_freshness(
+        live.snapshot.processes.status,
+        live.snapshot.processes.captured_ns,
+        live.snapshot.captured_ns
+    )
+    out.push(truncate_cells("Top processes (${vis.len()})  ${status}", width))
+    if max_lines == 1 {
+        return out
+    }
+    if live.snapshot.processes.status != .Ok && live.snapshot.processes.status != .Stale {
+        out.push(truncate_cells("  ${dash_status(live.snapshot.processes.status)}", width))
+        return out
+    }
+    if vis.is_empty() {
+        out.push(truncate_cells("  (none)", width))
+        return out
+    }
+    let body_cap = max_lines - 1
+    let overflow = vis.len() > body_cap
+    let show = if overflow && body_cap >= 2 { body_cap - 1 } else { body_cap }
+    let i = 0u64
+    while i < vis.len() && i < show {
+        let item = vis[i]
+        let selected = state.selected_process is .Some(id) && id == item.identity()
+        out.push(truncate_cells(dash_proc_row(item, selected, width), width))
+        i += 1
+    }
+    if overflow && body_cap >= 2 {
+        out.push(truncate_cells("  ... ${vis.len() - show} more process(es)", width))
+    }
+    out
+}
+
+priv fn dash_overview_docker_block(
+    live: LiveSnapshot,
+    containers: Vec<ContainerItem>,
+    state: NavigationState,
+    max_lines: u64,
+    width: u64
+) -> Vec<str> {
+    let out: Vec<str> = []
+    if max_lines == 0 {
+        return out
+    }
+    let d = live.snapshot.docker
+    let status = dash_freshness(d.status, d.captured_ns, live.snapshot.captured_ns)
+    out.push(truncate_cells("Containers (${containers.len()})  ${status}", width))
+    if max_lines == 1 {
+        return out
+    }
+    if d.status == .Disabled {
+        out.push(truncate_cells("  disabled (docker=off)", width))
+        return out
+    }
+    if d.status == .Collecting {
+        out.push(truncate_cells("  collecting (no sample yet)", width))
+        return out
+    }
+    if d.status == .Unavailable {
+        out.push(truncate_cells("  unavailable (no successful sample)", width))
+        return out
+    }
+    if containers.is_empty() {
+        out.push(truncate_cells("  (observed empty)", width))
+        return out
+    }
+    let body_cap = max_lines - 1
+    let overflow = containers.len() > body_cap
+    let show = if overflow && body_cap >= 2 { body_cap - 1 } else { body_cap }
+    let name_w = std.num.max(std.num.min(28, width / 2), 8)
+    let labels = dash_container_labels(containers, name_w)
+    let i = 0u64
+    while i < containers.len() && i < show {
+        let c = containers[i]
+        let state_text = dash_item_state(c)
+        let health = dash_item_health(c)
+        let selected = state.selected_container is .Some(key) && key == ContainerItem.key(c)
+        let marker = if selected { ">" } else { " " }
+        let line = "${marker} ${dash_cell(labels[i], name_w)} ${state_text} health=${health}"
+        out.push(truncate_cells(line, width))
+        i += 1
+    }
+    if overflow && body_cap >= 2 {
+        out.push(truncate_cells("  ... ${containers.len() - show} more container(s)", width))
+    }
+    out
+}
+
+priv fn dash_overview_lists(
+    live: LiveSnapshot,
+    containers: Vec<ContainerItem>,
+    state: NavigationState,
+    width: u64,
+    remaining: u64
+) -> Vec<str> {
+    let out: Vec<str> = []
+    if remaining == 0 {
+        return out
+    }
+    if width >= 120 {
+        let left_w = (width - 3) / 2
+        let right_w = width - left_w - 3
+        let left = dash_overview_proc_block(live, state, remaining, left_w)
+        let right = dash_overview_docker_block(live, containers, state, remaining, right_w)
+        let i = 0u64
+        while i < remaining && (i < left.len() || i < right.len()) {
+            let l = if i < left.len() { left[i].clone() } else { "" }
+            let r = if i < right.len() { right[i].clone() } else { "" }
+            let merged = "${dash_cell(l, left_w)} | ${r}"
+            out.push(truncate_cells(merged, width))
+            i += 1
+        }
+        return out
+    }
+    if remaining == 1 {
+        let procs = dashboard_process_rows(live).len()
+        out.push(truncate_cells("Processes ${procs}  Containers ${containers.len()} (more height for lists)", width))
+        return out
+    }
+    let half = remaining / 2
+    let proc_alloc = if half >= 2 { half } else { remaining - 1 }
+    let docker_alloc = remaining - proc_alloc
+    let left = dash_overview_proc_block(live, state, proc_alloc, width)
+    let right = dash_overview_docker_block(live, containers, state, docker_alloc, width)
+    for line in left {
+        out.push(line.clone())
+    }
+    for line in right {
+        out.push(line.clone())
+    }
+    out
+}
+
+priv fn dash_overview_resources(
+    live: LiveSnapshot,
+    history: LiveHistory,
+    state: NavigationState,
+    opts: DashboardOpts,
+    containers: Vec<ContainerItem>,
+    view_ns: u64,
+    width: u64
+) -> Vec<str> {
+    let out: Vec<str> = []
+    let palette = opts.palette
+    let th = opts.thresholds
+    let now = live.snapshot.captured_ns
+    let cpu_pct: Option<f64> = if live.snapshot.cpu.status == .Ok { live.snapshot.cpu.usage_percent } else { .None }
+    let cpu_sev: Severity = match cpu_pct {
+        .Some(v) => dash_sev_high(v, th.cpu_warning, th.cpu_critical),
+        .None => .Ok,
+    }
+    let cpu_trend = dash_trend_fixed(
+        history.cpu_percent.window("cpu:aggregate", now, view_ns),
+        8,
+        palette
+    )
+
+    let mem_avail_pct: Option<f64> = if live.snapshot.memory.status == .Ok {
+        host_memory_available_percent(live.host)
+    } else {
+        .None
+    }
+    let mem_used_pct: Option<f64> = if live.snapshot.memory.status == .Ok {
+        memory_used_percent(live.snapshot.memory)
+    } else {
+        .None
+    }
+    let mem_sev: Severity = match mem_avail_pct {
+        .Some(v) => dash_sev_low(v, th.memory_available_warning, th.memory_available_critical),
+        .None => .Ok,
+    }
+    let mem_trend = dash_trend_fixed(
+        history.memory_available_percent.window("memory:available", now, view_ns),
+        8,
+        palette
+    )
+
+    let disk_pct: Option<f64> = if live.snapshot.root.status == .Ok { disk_used_percent(live.snapshot.root) } else { .None }
+    let disk_sev: Severity = match disk_pct {
+        .Some(v) => dash_sev_high(v, th.disk_warning, th.disk_critical),
+        .None => .Ok,
+    }
+    let disk_trend = dash_trend_fixed(
+        history.disk_percent.window("disk:/", now, view_ns),
+        8,
+        palette
+    )
+
+    let net_rx = dash_trend_auto(
+        history.network_rx_bps.window("network:rx", now, view_ns),
+        6,
+        palette
+    )
+    let net_tx = dash_trend_auto(
+        history.network_tx_bps.window("network:tx", now, view_ns),
+        6,
+        palette
+    )
+
+    if width < 40 {
+        // Compact text fallback; every essential remains labelled.
+        let hostname = match live.host.hostname {
+            .Some(h) => sanitize(h),
+            .None => "n/a",
+        }
+        let uptime = match live.host.uptime_s {
+            .Some(s) => fmt_host_uptime(s),
+            .None => "n/a",
+        }
+        out.push(truncate_cells("Host ${hostname} up ${uptime}", width))
+        let cpu = match cpu_pct {
+            .Some(v) => "${dash_fmt_pct(.Some(v))} ${dash_sev_name(cpu_sev)}",
+            .None => dash_freshness(live.snapshot.cpu.status, live.snapshot.cpu.captured_ns, now),
+        }
+        let load = "${dash_fmt_load(live.host.load1)}/${dash_fmt_load(live.host.load5)}/${dash_fmt_load(live.host.load15)}"
+        out.push(truncate_cells("CPU ${cpu} load ${load}", width))
+        match (live.snapshot.memory.total_bytes, live.snapshot.memory.available_bytes, mem_used_pct) {
+            (.Some(total), .Some(avail), .Some(pct)) => {
+                out.push(truncate_cells(
+                    "Mem ${dash_fmt_pct(.Some(pct))} free ${dash_fmt_bytes_short(avail)}/${dash_fmt_bytes_short(total)} ${dash_sev_name(mem_sev)}",
+                    width
+                ))
+            },
+            _ => out.push(truncate_cells("Mem ${dash_freshness(live.snapshot.memory.status, live.snapshot.memory.captured_ns, now)}", width)),
+        }
+        match (disk_pct, live.snapshot.root.available_bytes, live.snapshot.root.total_bytes) {
+            (.Some(pct), .Some(avail), .Some(total)) => {
+                out.push(truncate_cells(
+                    "Disk / ${dash_fmt_pct(.Some(pct))} free ${dash_fmt_bytes_short(avail)}/${dash_fmt_bytes_short(total)} ${dash_sev_name(disk_sev)}",
+                    width
+                ))
+            },
+            _ => out.push(truncate_cells("Disk / ${dash_freshness(live.snapshot.root.status, live.snapshot.root.captured_ns, now)}", width)),
+        }
+        out.push(truncate_cells(
+            "Net r ${dash_fmt_rate_short(live.network.aggregate_rx_bytes_per_second)} t ${dash_fmt_rate_short(live.network.aggregate_tx_bytes_per_second)}",
+            width
+        ))
+        let (dsr, dsw) = dash_storage_rate_totals(live.storage)
+        out.push(truncate_cells("Disk I/O r ${dash_fmt_rate_short(dsr)} w ${dash_fmt_rate_short(dsw)}", width))
+        out.push(truncate_cells(dash_docker_summary(live, containers, width), width))
+        return out
+    }
+
+    if width >= 120 {
+        let left_w = (width - 3) / 2
+        let right_w = width - left_w - 3
+        let cpu1 = "${dash_focus_mark(state, 0)}CPU ${dash_fmt_pct(cpu_pct)} ${dash_sev_name(cpu_sev)} load ${dash_fmt_load(live.host.load1)}/${dash_fmt_load(live.host.load5)}/${dash_fmt_load(live.host.load15)} ${dash_cores_label(live)}"
+        let cpu2 = "${dash_bar_plain(cpu_pct ?? 0.0, 12, palette)} trend ${cpu_trend}"
+        let mem1 = "${dash_focus_mark(state, 1)}Mem ${dash_fmt_pct(mem_used_pct)} ${dash_sev_name(mem_sev)} ${dash_mem_detail(live.snapshot.memory)} swap ${dash_swap_text(live.host)}"
+        let mem_bar_pct = 100.0 - (mem_avail_pct ?? 0.0)
+        let mem2 = "${dash_bar_plain(mem_bar_pct, 12, palette)} trend avail ${mem_trend}"
+        let disk1 = "${dash_focus_mark(state, 2)}Disk / ${dash_fmt_pct(disk_pct)} ${dash_sev_name(disk_sev)} ${dash_disk_detail(live.snapshot.root)}"
+        let disk2 = "${dash_bar_plain(disk_pct ?? 0.0, 12, palette)} trend ${disk_trend}"
+        let net1 = "${dash_focus_mark(state, 3)}Net rx ${dash_fmt_rate(live.network.aggregate_rx_bytes_per_second)} tx ${dash_fmt_rate(live.network.aggregate_tx_bytes_per_second)} (excl loopback)"
+        let net2 = "trend rx ${net_rx} tx ${net_tx}"
+        let (dsr, dsw) = dash_storage_rate_totals(live.storage)
+        let io1 = "${dash_focus_mark(state, 2)}Disk I/O ${live.storage.devices.len()} dev r ${dash_fmt_rate(dsr)} w ${dash_fmt_rate(dsw)}"
+        let docker1 = "${dash_focus_mark(state, 4)}${dash_docker_summary(live, containers, right_w)}"
+
+        let pairs: Vec<(str, str)> = [
+            (cpu1, mem1),
+            (cpu2, mem2),
+            (disk1, net1),
+            (disk2, net2),
+            (io1, docker1),
+        ]
+        for pair in pairs {
+            let merged = "${dash_cell(pair.0, left_w)} | ${dash_cell(pair.1, right_w)}"
+            out.push(truncate_cells(merged, width))
+        }
+        return out
+    }
+
+    // 40..119 columns: single-column compact resource panels, stable order.
+    let cpu_line = "${dash_focus_mark(state, 0)}CPU ${dash_fmt_pct(cpu_pct)} ${dash_sev_name(cpu_sev)} ${dash_cores_label(live)} load ${dash_fmt_load(live.host.load1)}/${dash_fmt_load(live.host.load5)}/${dash_fmt_load(live.host.load15)}"
+    out.push(truncate_cells(cpu_line, width))
+    if width >= 72 {
+        out.push(truncate_cells("  ${dash_bar_plain(cpu_pct ?? 0.0, 10, palette)} trend ${cpu_trend}", width))
+    }
+    out.push(truncate_cells(
+        "${dash_focus_mark(state, 1)}Mem ${dash_fmt_pct(mem_used_pct)} ${dash_sev_name(mem_sev)} ${dash_mem_detail(live.snapshot.memory)} swap ${dash_swap_text(live.host)}",
+        width
+    ))
+    if width >= 72 {
+        let mem_bar_pct = 100.0 - (mem_avail_pct ?? 0.0)
+        out.push(truncate_cells("  ${dash_bar_plain(mem_bar_pct, 10, palette)} trend avail ${mem_trend}", width))
+    }
+    out.push(truncate_cells(
+        "${dash_focus_mark(state, 2)}Disk / ${dash_fmt_pct(disk_pct)} ${dash_sev_name(disk_sev)} ${dash_disk_detail(live.snapshot.root)}",
+        width
+    ))
+    if width >= 72 {
+        out.push(truncate_cells("  ${dash_bar_plain(disk_pct ?? 0.0, 10, palette)} trend ${disk_trend}", width))
+    }
+    out.push(truncate_cells(
+        "${dash_focus_mark(state, 3)}Net rx ${dash_fmt_rate(live.network.aggregate_rx_bytes_per_second)} tx ${dash_fmt_rate(live.network.aggregate_tx_bytes_per_second)} (excl loopback)",
+        width
+    ))
+    if width >= 72 {
+        out.push(truncate_cells("  trend rx ${net_rx} tx ${net_tx}", width))
+    }
+    let (dsr, dsw) = dash_storage_rate_totals(live.storage)
+    out.push(truncate_cells(
+        "${dash_focus_mark(state, 2)}Disk I/O ${live.storage.devices.len()} dev r ${dash_fmt_rate(dsr)} w ${dash_fmt_rate(dsw)}",
+        width
+    ))
+    out.push(truncate_cells(
+        "${dash_focus_mark(state, 4)}${dash_docker_summary(live, containers, width)}",
+        width
+    ))
+    out
+}
+
+priv fn dash_cores_label(live: LiveSnapshot) -> str {
+    match live.host.logical_cores {
+        .Some(n) => if n == 1 { "1 core" } else { "${n} cores" },
+        .None => "cores n/a",
+    }
+}
+
+priv fn dash_mem_detail(m: MemorySource) -> str {
+    match (m.total_bytes, memory_used_bytes(m), m.available_bytes) {
+        (.Some(total), .Some(used), .Some(avail)) => {
+            "used ${dash_fmt_bytes(used)}/${dash_fmt_bytes(total)} avail ${dash_fmt_bytes(avail)}"
+        },
+        (.Some(total), _, _) => "total ${dash_fmt_bytes(total)} usage unavailable",
+        _ => "unavailable",
+    }
+}
+
+priv fn dash_disk_detail(d: DiskSource) -> str {
+    match (disk_used_percent(d), d.used_bytes, d.available_bytes, d.total_bytes) {
+        (.Some(_), .Some(used), .Some(avail), .Some(total)) => {
+            "used ${dash_fmt_bytes(used)}/${dash_fmt_bytes(total)} free ${dash_fmt_bytes(avail)}"
+        },
+        _ => match d.status {
+            .Ok => "capacity unavailable",
+            _ => dash_status(d.status),
+        },
+    }
+}
+
+priv fn dash_swap_text(host: HostMetrics) -> str {
+    match (host.swap_total_bytes, host.swap_used_bytes, host.swap_free_bytes) {
+        (.Some(total), _, _) if total == 0 => "none",
+        (.Some(total), .Some(used), _) => "${dash_fmt_bytes(used)}/${dash_fmt_bytes(total)}",
+        (.Some(total), .None, _) => "${dash_fmt_bytes(total)} usage n/a",
+        _ => "unavailable",
+    }
+}
+
+priv fn dash_storage_rate_totals(storage: StorageMetrics) -> (Option<f64>, Option<f64>) {
+    if storage.devices_status != .Ok || storage.devices.is_empty() {
+        return (.None, .None)
+    }
+    let read = 0.0
+    let write = 0.0
+    for d in storage.devices {
+        let .Some(r) = d.read_bytes_per_second else { return (.None, .None) }
+        let .Some(w) = d.write_bytes_per_second else { return (.None, .None) }
+        if !std.f64.is_finite(r) || !std.f64.is_finite(w) || r < 0.0 || w < 0.0 {
+            return (.None, .None)
+        }
+        read += r
+        write += w
+    }
+    (.Some(read), .Some(write))
+}
+
+priv fn dash_render_overview(
+    live: LiveSnapshot,
+    history: LiveHistory,
+    state: NavigationState,
+    opts: DashboardOpts,
+    containers: Vec<ContainerItem>,
+    view_ns: u64,
+    width: u64,
+    content_cap: u64
+) -> Vec<str> {
+    let out: Vec<str> = []
+    if content_cap == 0 {
+        return out
+    }
+    let hostname = match live.host.hostname {
+        .Some(h) => sanitize(h),
+        .None => "unavailable",
+    }
+    let kernel = match live.host.kernel {
+        .Some(k) => sanitize(k),
+        .None => "unavailable",
+    }
+    let arch = match live.host.architecture {
+        .Some(a) => sanitize(a),
+        .None => "unavailable",
+    }
+    let uptime = match live.host.uptime_s {
+        .Some(s) => fmt_host_uptime(s),
+        .None => "n/a",
+    }
+    let host_line = if width >= 60 {
+        "Host ${hostname}  ${kernel}  ${arch}  up ${uptime}"
+    } else {
+        "Host ${hostname} up ${uptime}"
+    }
+    out.push(truncate_cells(host_line, width))
+
+    let alert_budget = if content_cap >= 18 { 3u64 } else if content_cap >= 10 { 2u64 } else { 1u64 }
+    let alerts = dash_attention_lines(live, width, alert_budget)
+    for line in alerts {
+        if out.len() < content_cap {
+            out.push(truncate_cells(line, width))
+        }
+    }
+    let resources = dash_overview_resources(live, history, state, opts, containers, view_ns, width)
+    for line in resources {
+        if out.len() < content_cap {
+            out.push(truncate_cells(line, width))
+        }
+    }
+    if out.len() >= content_cap {
+        return out
+    }
+    let remaining = content_cap - out.len()
+    let lists = dash_overview_lists(live, containers, state, width, remaining)
+    for line in lists {
+        if out.len() < content_cap {
+            out.push(truncate_cells(line, width))
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Processes and full-screen process inspection
+// ---------------------------------------------------------------------------
+
+priv fn dash_process_detail(
+    live: LiveSnapshot,
+    history: LiveHistory,
+    state: NavigationState,
+    opts: DashboardOpts,
+    view_ns: u64,
+    width: u64,
+    content_cap: u64
+) -> Vec<str> {
+    let out: Vec<str> = []
+    if content_cap == 0 {
+        return out
+    }
+    let .Some(id) = state.inspected_process else {
+        out.push(truncate_cells("No process inspected.", width))
+        return out
+    }
+    let rows = dashboard_process_rows(live)
+    let item_opt = NavigationState.inspected_item(state, rows)
+    if state.inspected_missing || item_opt is .None {
+        out.push(truncate_cells("Process ${ProcessIdentity.describe(id)} is no longer present.", width))
+        out.push(truncate_cells("Inspected identity disappeared; selection and filter are preserved.", width))
+        out.push(truncate_cells("  Identity: PID ${id.pid}, start ticks ${id.start_time_ticks}", width))
+        return out
+    }
+    let .Some(item) = item_opt else { return out }
+    let status = dash_freshness(
+        live.snapshot.processes.status,
+        live.snapshot.processes.captured_ns,
+        live.snapshot.captured_ns
+    )
+    let user = match item.user {
+        .Some(u) => sanitize(u),
+        .None => "n/a",
+    }
+    let rss = match item.rss_bytes {
+        .Some(v) => "${dash_fmt_bytes(v)} (${v} bytes)",
+        .None => "n/a",
+    }
+    let cpu = match item.cpu_percent {
+        .Some(v) => dash_fmt_pct(.Some(v)),
+        .None => "n/a",
+    }
+    out.push(truncate_cells("Process ${item.pid}  ${sanitize(item.name)}", width))
+    if width < 40 {
+        out.push(truncate_cells("PID ${item.pid} start ${item.start_time_ticks}", width))
+        out.push(truncate_cells("Name ${sanitize(item.name)}", width))
+        out.push(truncate_cells("User ${user}", width))
+        out.push(truncate_cells("CPU ${cpu}", width))
+        out.push(truncate_cells("RSS ${rss}", width))
+        out.push(truncate_cells("Source ${status}", width))
+    } else {
+        out.push(truncate_cells("  PID:      ${item.pid}", width))
+        out.push(truncate_cells("  Identity: PID ${item.pid}, start ticks ${item.start_time_ticks}", width))
+        out.push(truncate_cells("  Name:     ${sanitize(item.name)}", width))
+        out.push(truncate_cells("  User:     ${user}", width))
+        out.push(truncate_cells("  CPU:      ${cpu}", width))
+        out.push(truncate_cells("  RSS:      ${rss}", width))
+        out.push(truncate_cells("  Source:   ${status}", width))
+    }
+    if out.len() < content_cap {
+        let key = "${item.pid}:${item.start_time_ticks}"
+        let now = live.snapshot.captured_ns
+        let cpu_trend = dash_trend_auto(
+            history.process_cpu_percent.window(key, now, view_ns),
+            12,
+            opts.palette
+        )
+        let rss_trend = dash_trend_auto(
+            history.process_rss_bytes.window(key, now, view_ns),
+            12,
+            opts.palette
+        )
+        out.push(truncate_cells("  CPU trend (${dash_window_label(view_ns)}): ${cpu_trend}", width))
+        out.push(truncate_cells("  RSS trend (${dash_window_label(view_ns)}): ${rss_trend}", width))
+    }
+    out
+}
+
+priv fn dash_render_processes(
+    live: LiveSnapshot,
+    history: LiveHistory,
+    state: NavigationState,
+    opts: DashboardOpts,
+    view_ns: u64,
+    width: u64,
+    content_cap: u64
+) -> Vec<str> {
+    if state.inspected_process is .Some(_) {
+        return dash_process_detail(live, history, state, opts, view_ns, width, content_cap)
+    }
+    let out: Vec<str> = []
+    if content_cap == 0 {
+        return out
+    }
+    let rows = dashboard_process_rows(live)
+    let vis = NavigationState.visible_processes(state, rows)
+    let status = dash_freshness(
+        live.snapshot.processes.status,
+        live.snapshot.processes.captured_ns,
+        live.snapshot.captured_ns
+    )
+    let rev = if state.reverse { " rev" } else { "" }
+    let filter = if state.process_filter.is_empty() {
+        ""
+    } else {
+        " filter=\"${sanitize(state.process_filter)}\""
+    }
+    let summary = "${dash_focus_mark(state, 0)}Processes  ${status}  rows ${vis.len()}/${rows.len()}  sort ${SortKey.label(state.sort_key)}${rev}${filter}"
+    out.push(truncate_cells(summary, width))
+
+    if live.snapshot.processes.status != .Ok
+        && live.snapshot.processes.status != .Stale
+        && vis.is_empty()
+    {
+        out.push(truncate_cells("  ${dash_status(live.snapshot.processes.status)}", width))
+        return out
+    }
+    let has_more = vis.len() > 0
+    let bottom_reserve = if has_more && content_cap >= 4 { 1u64 } else { 0u64 }
+    let body_cap = if content_cap > 1 + bottom_reserve {
+        content_cap - 1 - bottom_reserve
+    } else {
+        0u64
+    }
+    if body_cap == 0 {
+        return out
+    }
+    if width < 40 {
+        out.push(truncate_cells("  PID NAME", width))
+    } else if width < 80 {
+        out.push(truncate_cells(" PID USER CPU RSS NAME", width))
+    } else {
+        out.push(truncate_cells("  PID    USER       CPU%   RSS       NAME", width))
+    }
+    if vis.is_empty() {
+        if !state.process_filter.is_empty() {
+            out.push(truncate_cells("  (no processes match filter: ${sanitize(state.process_filter)})", width))
+        } else {
+            out.push(truncate_cells("  (no readable processes)", width))
+        }
+        return out
+    }
+    let table_cap = if body_cap > 1 { body_cap - 1 } else { 0u64 }
+    if table_cap == 0 {
+        return out
+    }
+    let selected_idx = NavigationState.selected_index(state, rows)
+    let mut_start = state.scroll
+    if selected_idx is .Some(idx) {
+        if idx < mut_start {
+            mut_start = idx
+        } else if idx >= mut_start + table_cap {
+            mut_start = idx + 1 - table_cap
+        }
+    }
+    let max_start = if vis.len() > table_cap { vis.len() - table_cap } else { 0 }
+    if mut_start > max_start {
+        mut_start = max_start
+    }
+    let start = mut_start
+    let end = std.num.min(vis.len(), start + table_cap)
+    let i = start
+    while i < end {
+        let item = vis[i]
+        let selected = state.selected_process is .Some(id) && id == item.identity()
+        let marker = if selected { ">" } else { " " }
+        let user = match item.user {
+            .Some(u) => sanitize(u),
+            .None => "-",
+        }
+        let cpu = dash_fmt_pct(item.cpu_percent)
+        let rss = match item.rss_bytes {
+            .Some(v) => dash_fmt_bytes(v),
+            .None => "n/a",
+        }
+        let name = sanitize(item.name)
+        let line = if width < 40 {
+            "${marker}${item.pid} ${name}"
+        } else if width < 80 {
+            "${marker}${dash_pad_left("${item.pid}", 5)} ${dash_cell(user, 8)} ${dash_cell(cpu, 6)} ${dash_cell(rss, 7)} ${name}"
+        } else {
+            let head = "${marker} ${dash_pad_left("${item.pid}", 7)} ${dash_cell(user, 10)} ${dash_cell(cpu, 6)} ${dash_cell(rss, 9)} "
+            let used = display_width(head)
+            let name_w = if width > used { width - used } else { 6 }
+            "${head}${truncate_cells(name, name_w)}"
+        }
+        out.push(truncate_cells(line, width))
+        i += 1
+    }
+    if bottom_reserve > 0 || vis.len() > table_cap || start > 0 {
+        if out.len() < content_cap {
+            out.push(truncate_cells("  rows ${start + 1}-${end} of ${vis.len()}", width))
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Docker view
+// ---------------------------------------------------------------------------
+
+priv fn dash_wrap_cells(value: str, width: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let clean = sanitize(value)
+    if clean.is_empty() {
+        out.push("")
+        return out
+    }
+    let w = std.num.max(width, 1)
+    let i = 0u64
+    while i < clean.len() {
+        let chunk = ""
+        let used = 0u64
+        while i < clean.len() {
+            let d = std.text.decode_char(clean, i)
+            let cw = char_cells(d.c)
+            if !chunk.is_empty() && used + cw > w {
+                break
+            }
+            std.text.push_scalar(mut chunk, d.c)
+            used += cw
+            i += d.len
+            if used >= w {
+                break
+            }
+        }
+        out.push(chunk)
+    }
+    out
+}
+
+priv fn dash_push_line(mut out: Vec<str>, line: str, width: u64, cap: u64) {
+    if out.len() < cap {
+        out.push(truncate_cells(line, width))
+    }
+}
+
+priv fn dash_push_wrapped(
+    mut out: Vec<str>,
+    prefix: str,
+    value: str,
+    width: u64,
+    cap: u64
+) {
+    let p = sanitize(prefix)
+    let pw = display_width(p)
+    let avail = if width > pw { width - pw } else { 1 }
+    let chunks = dash_wrap_cells(value, avail)
+    let i = 0u64
+    while i < chunks.len() && out.len() < cap {
+        let line = ""
+        if i == 0 {
+            line.push(p)
+        } else {
+            line.push(std.text.repeat(" ", std.num.min(pw, width)))
+        }
+        line.push(chunks[i])
+        out.push(truncate_cells(line, width))
+        i += 1
+    }
+}
+
+priv fn dash_docker_name_width(width: u64) -> u64 {
+    if width >= 120 {
+        std.num.clamp(width - 62, 12, 48)
+    } else if width >= 80 {
+        std.num.clamp(width - 50, 10, 24)
+    } else if width >= 40 {
+        std.num.clamp(width - 24, 6, 16)
+    } else {
+        std.num.max(std.num.min(width, 10), 4)
+    }
+}
+
+priv fn dash_docker_heading(width: u64) -> str {
+    let name_w = dash_docker_name_width(width)
+    if width >= 120 {
+        return "  ${dash_cell("NAME", name_w)} ${dash_cell("ID", 12)} ${dash_cell("STATE", 10)} ${dash_cell("HEALTH", 9)} ${dash_cell("RST", 5)} ${dash_cell("CPU", 6)} ${dash_cell("MEM", 12)} STATUS"
+    }
+    if width >= 80 {
+        return "  ${dash_cell("NAME", name_w)} ${dash_cell("ID", 8)} ${dash_cell("STATE", 9)} ${dash_cell("HEALTH", 8)} ${dash_cell("RST", 3)} ${dash_cell("CPU", 6)} ${dash_cell("MEM", 8)}"
+    }
+    if width >= 40 {
+        return "  ${dash_cell("NAME", name_w)} ${dash_cell("STATE", 8)} ${dash_cell("HEALTH", 7)} RST"
+    }
+    " NAME STATE"
+}
+
+priv fn dash_docker_row(item: ContainerItem, label: str, selected: bool, width: u64) -> str {
+    let marker = if selected { ">" } else { " " }
+    let st = dash_item_state(item)
+    let he = dash_item_health(item)
+    let id = dash_short_id(item.id)
+    let rst = dash_fmt_restart(item.restart_count)
+    let cpu = dash_fmt_pct(item.cpu_percent)
+    let mem = dash_fmt_mem_pair(item.memory_usage_bytes, item.memory_limit_bytes)
+    let status = sanitize(item.status)
+    if width >= 80 {
+        let wide = width >= 120
+        let name_w = dash_docker_name_width(width)
+        let id_w = if wide { 12u64 } else { 8u64 }
+        let st_w = if wide { 10u64 } else { 9u64 }
+        let he_w = if wide { 9u64 } else { 8u64 }
+        let rst_w = if wide { 5u64 } else { 3u64 }
+        let mem_w = if wide { 12u64 } else { 8u64 }
+        let line = "${marker} ${dash_cell(label, name_w)} ${dash_cell(id, id_w)} ${dash_cell(st, st_w)} ${dash_cell(he, he_w)} ${dash_cell(rst, rst_w)} ${dash_cell(cpu, 6)} ${dash_cell(mem, mem_w)}"
+        if wide && !status.is_empty() {
+            let used = display_width(line)
+            if width > used + 1 {
+                line.push(" ")
+                line.push(truncate_cells(status, width - used - 1))
+            }
+        }
+        return truncate_cells(line, width)
+    }
+    if width >= 40 {
+        let name_w = dash_docker_name_width(width)
+        return truncate_cells(
+            "${marker} ${dash_cell(label, name_w)} ${dash_cell(st, 8)} ${dash_cell(he, 7)} ${truncate_cells(rst, 3)}",
+            width
+        )
+    }
+    truncate_cells("${marker} ${label} ${st}", width)
+}
+
+priv fn dash_container_detail(
+    live: LiveSnapshot,
+    state: NavigationState,
+    containers: Vec<ContainerItem>,
+    width: u64,
+    content_cap: u64
+) -> Vec<str> {
+    let out: Vec<str> = []
+    if content_cap == 0 {
+        return out
+    }
+    let .Some(key) = state.inspected_container else {
+        dash_push_line(mut out, "No container inspected.", width, content_cap)
+        return out
+    }
+    let d = live.snapshot.docker
+    let now = live.snapshot.captured_ns
+    let item_opt = NavigationState.inspected_container_item(state, containers)
+    if state.inspected_container_missing || item_opt is .None {
+        dash_push_wrapped(mut out, "Container ", sanitize(key), width, content_cap)
+        dash_push_line(mut out, "  Container is no longer present.", width, content_cap)
+        dash_push_line(mut out, "  Inspected identity disappeared; selection and filter are preserved.", width, content_cap)
+        dash_push_wrapped(mut out, "  Identity: ", sanitize(key), width, content_cap)
+        dash_push_line(mut out, "  Source: ${dash_freshness(d.status, d.captured_ns, now)}", width, content_cap)
+        return out
+    }
+    let .Some(item) = item_opt else { return out }
+    let id_text = if sanitize(item.id).trim().is_empty() {
+        "n/a (not reported)"
+    } else {
+        sanitize(item.id)
+    }
+    let status_text = if sanitize(item.status).trim().is_empty() {
+        "n/a"
+    } else {
+        sanitize(item.status)
+    }
+    let inv_age = dash_fmt_age_evidence(item.captured_ns, now)
+    let stats_age = dash_fmt_age_evidence(item.stats_captured_ns, now)
+    let inspect_age = dash_fmt_age_evidence(item.inspect_captured_ns, now)
+    dash_push_wrapped(mut out, "Container ", sanitize(item.name), width, content_cap)
+    dash_push_wrapped(mut out, "  Name: ", sanitize(item.name), width, content_cap)
+    dash_push_wrapped(mut out, "  ID: ", id_text, width, content_cap)
+    dash_push_line(mut out, "  State: ${dash_item_state(item)}  Health: ${dash_item_health(item)}", width, content_cap)
+    dash_push_wrapped(mut out, "  Status: ", status_text, width, content_cap)
+    dash_push_line(mut out, "  Source: ${dash_freshness(d.status, d.captured_ns, now)}", width, content_cap)
+    dash_push_line(mut out, "  Inventory: ${inv_age}  Stats: ${stats_age}  Inspect: ${inspect_age}", width, content_cap)
+    dash_push_line(mut out, "  Restarts: ${dash_fmt_restart(item.restart_count)}  (inspect ${inspect_age})", width, content_cap)
+    dash_push_line(mut out, "  CPU: ${dash_fmt_pct(item.cpu_percent)}  (stats ${stats_age})", width, content_cap)
+    dash_push_line(mut out, "  Memory usage: ${dash_fmt_opt_bytes(item.memory_usage_bytes)}  limit: ${dash_fmt_opt_bytes(item.memory_limit_bytes)}", width, content_cap)
+    out
+}
+
+priv fn dash_render_docker(
+    live: LiveSnapshot,
+    state: NavigationState,
+    containers: Vec<ContainerItem>,
+    width: u64,
+    content_cap: u64
+) -> Vec<str> {
+    let out: Vec<str> = []
+    if content_cap == 0 {
+        return out
+    }
+    if state.inspected_container is .Some(_) {
+        return dash_container_detail(live, state, containers, width, content_cap)
+    }
+    let d = live.snapshot.docker
+    let now = live.snapshot.captured_ns
+    let status = dash_freshness(d.status, d.captured_ns, now)
+    dash_push_line(mut out, "${dash_focus_mark(state, 0)}Docker: ${status}", width, content_cap)
+    if d.status == .Disabled {
+        dash_push_line(mut out, "  disabled (docker=off); no inventory displayed", width, content_cap)
+        return out
+    }
+    if d.status == .Collecting {
+        dash_push_line(mut out, "  collecting; waiting for the first successful sample", width, content_cap)
+        return out
+    }
+    if d.status == .Unavailable {
+        dash_push_line(mut out, "  unavailable: missing access or no successful sample (not zero containers)", width, content_cap)
+        return out
+    }
+    if d.status == .Stale {
+        if containers.is_empty() {
+            dash_push_line(mut out, "  stale without retained container data", width, content_cap)
+        } else {
+            dash_push_line(mut out, "  stale age shown above; displaying last successful sample", width, content_cap)
+        }
+    }
+    if containers.is_empty() {
+        dash_push_line(mut out, "  0 containers (successfully observed empty)", width, content_cap)
+        return out
+    }
+    let (running, exited, restarting, healthy, unhealthy) = dash_docker_counts(containers)
+    dash_push_line(mut out,
+        "  ${containers.len()} total  running ${running}  exited ${exited}  restarting ${restarting}  healthy ${healthy}  unhealthy ${unhealthy}",
+        width,
+        content_cap
+    )
+    let filter = if state.docker_filter.is_empty() {
+        ""
+    } else {
+        " filter=\"${sanitize(state.docker_filter)}\""
+    }
+    let vis = NavigationState.visible_containers(state, containers)
+    if out.len() >= content_cap {
+        return out
+    }
+    dash_push_line(mut out, "${dash_focus_mark(state, 1)}Containers (${vis.len()}/${containers.len()})${filter}", width, content_cap)
+    if vis.is_empty() {
+        dash_push_line(mut out, "  (no containers match filter: ${sanitize(state.docker_filter)})", width, content_cap)
+        return out
+    }
+    if out.len() >= content_cap {
+        return out
+    }
+    if content_cap - out.len() >= 2 {
+        dash_push_line(mut out, dash_docker_heading(width), width, content_cap)
+    }
+    if out.len() >= content_cap {
+        return out
+    }
+    let remaining = content_cap - out.len()
+    let overflow = vis.len() > remaining
+    let show = if overflow && remaining >= 2 { remaining - 1 } else { remaining }
+    if show == 0 {
+        return out
+    }
+    let name_w = dash_docker_name_width(width)
+    let labels = dash_container_labels(vis, name_w)
+    let selected_idx = NavigationState.selected_container_index(state, containers)
+    let mut_start = state.docker_scroll
+    if selected_idx is .Some(idx) {
+        if idx < mut_start {
+            mut_start = idx
+        } else if idx >= mut_start + show {
+            mut_start = idx + 1 - show
+        }
+    }
+    let max_start = if vis.len() > show { vis.len() - show } else { 0 }
+    if mut_start > max_start {
+        mut_start = max_start
+    }
+    let start = mut_start
+    let end = std.num.min(vis.len(), start + show)
+    let i = start
+    while i < end {
+        let c = vis[i]
+        let selected = state.selected_container is .Some(key) && key == ContainerItem.key(c)
+        dash_push_line(mut out, dash_docker_row(c, labels[i], selected, width), width, content_cap)
+        i += 1
+    }
+    if overflow && remaining >= 2 {
+        if start > 0 {
+            dash_push_line(mut out, "  ... rows ${start + 1}-${end} of ${vis.len()}", width, content_cap)
+        } else {
+            dash_push_line(mut out, "  ... ${vis.len() - end} more container(s)", width, content_cap)
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Network view
+// ---------------------------------------------------------------------------
+
+priv fn dash_render_network(
+    live: LiveSnapshot,
+    history: LiveHistory,
+    state: NavigationState,
+    opts: DashboardOpts,
+    view_ns: u64,
+    width: u64,
+    content_cap: u64
+) -> Vec<str> {
+    let out: Vec<str> = []
+    if content_cap == 0 {
+        return out
+    }
+    let n = live.network
+    let palette = opts.palette
+    let now = live.snapshot.captured_ns
+    let window = dash_window_label(view_ns)
+    let net_status = if n.interfaces.is_empty()
+        && n.aggregate_rx_bytes_per_second.is_none()
+        && n.aggregate_tx_bytes_per_second.is_none()
+    {
+        "no current interface sample"
+    } else {
+        dash_freshness(.Ok, .Some(n.captured_ns), now)
+    }
+    out.push(truncate_cells(
+        "${dash_focus_mark(state, 0)}Network aggregate (excludes loopback)  ${net_status}",
+        width
+    ))
+    out.push(truncate_cells(
+        "  rx ${dash_fmt_rate(n.aggregate_rx_bytes_per_second)}  tx ${dash_fmt_rate(n.aggregate_tx_bytes_per_second)}",
+        width
+    ))
+    let agg_rx = dash_trend_auto(
+        history.network_rx_bps.window("network:rx", now, view_ns),
+        if width >= 80 { 12 } else { 8 },
+        palette
+    )
+    let agg_tx = dash_trend_auto(
+        history.network_tx_bps.window("network:tx", now, view_ns),
+        if width >= 80 { 12 } else { 8 },
+        palette
+    )
+    if out.len() < content_cap {
+        if width >= 80 {
+            out.push(truncate_cells("  trend ${window}: rx ${agg_rx}  tx ${agg_tx}", width))
+        } else {
+            out.push(truncate_cells("  rx trend ${window}: ${agg_rx}", width))
+            if out.len() < content_cap {
+                out.push(truncate_cells("  tx trend ${window}: ${agg_tx}", width))
+            }
+        }
+    }
+    if out.len() >= content_cap {
+        return out
+    }
+    out.push(truncate_cells("${dash_focus_mark(state, 1)}Interfaces (${n.interfaces.len()})", width))
+    if out.len() >= content_cap {
+        return out
+    }
+    if n.interfaces.is_empty() {
+        out.push(truncate_cells("  (no interfaces observed)", width))
+    }
+    let rows: Vec<str> = []
+    for iface in n.interfaces {
+        let name = sanitize(iface.name)
+        let scope = if iface.is_loopback { " (loopback)" } else { "" }
+        let rx_trend = dash_trend_auto(
+            history.interface_rx_bps.window(iface.name, now, view_ns),
+            8,
+            palette
+        )
+        let tx_trend = dash_trend_auto(
+            history.interface_tx_bps.window(iface.name, now, view_ns),
+            8,
+            palette
+        )
+        if width >= 80 {
+            rows.push("  ${dash_cell(name, 12)}${scope} rx ${dash_fmt_rate(iface.rx_bytes_per_second)} tx ${dash_fmt_rate(iface.tx_bytes_per_second)} trend rx ${rx_trend} tx ${tx_trend}")
+        } else if width >= 40 {
+            rows.push("  ${name}${scope} rx ${dash_fmt_rate(iface.rx_bytes_per_second)} tx ${dash_fmt_rate(iface.tx_bytes_per_second)}")
+            rows.push("    trend rx ${rx_trend} tx ${tx_trend}")
+        } else {
+            rows.push("  ${name} r ${dash_fmt_rate_short(iface.rx_bytes_per_second)} t ${dash_fmt_rate_short(iface.tx_bytes_per_second)}")
+        }
+    }
+    let current_names: Vec<str> = []
+    for iface in n.interfaces {
+        current_names.push(iface.name.clone())
+    }
+    for key in history.interface_rx_bps.keys() {
+        let present = dash_has_str(current_names, key)
+        if !present {
+            rows.push("  (absent now) ${sanitize(key)} — history retained by interface name")
+        }
+    }
+    let remaining = content_cap - out.len()
+    dash_append_limited(mut out, rows, remaining, width)
+    out
+}
+
+priv fn dash_has_str(items: Vec<str>, needle: str) -> bool {
+    for item in items {
+        if item == needle {
+            return true
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Storage view
+// ---------------------------------------------------------------------------
+
+priv fn dash_render_storage(
+    live: LiveSnapshot,
+    history: LiveHistory,
+    state: NavigationState,
+    opts: DashboardOpts,
+    view_ns: u64,
+    width: u64,
+    content_cap: u64
+) -> Vec<str> {
+    let out: Vec<str> = []
+    if content_cap == 0 {
+        return out
+    }
+    let s = live.storage
+    let now = live.snapshot.captured_ns
+    let mounts_status = dash_freshness(s.mounts_status, s.mounts_captured_ns, now)
+    let devices_status = dash_freshness(s.devices_status, s.devices_captured_ns, now)
+    out.push(truncate_cells(
+        "${dash_focus_mark(state, 0)}Storage mounts: ${mounts_status}  devices: ${devices_status}",
+        width
+    ))
+    if s.mounts_reason is .Some(reason) {
+        out.push(truncate_cells("  mounts reason: ${sanitize(reason)}", width))
+    }
+    if s.devices_reason is .Some(reason) {
+        out.push(truncate_cells("  devices reason: ${sanitize(reason)}", width))
+    }
+    let root_trend = dash_trend_fixed(
+        history.disk_percent.window("disk:/", now, view_ns),
+        if width >= 80 { 12 } else { 8 },
+        opts.palette
+    )
+    if out.len() < content_cap {
+        out.push(truncate_cells(
+            "  root pressure trend (${dash_window_label(view_ns)}): ${root_trend}",
+            width
+        ))
+    }
+    if out.len() >= content_cap {
+        return out
+    }
+    out.push(truncate_cells("${dash_focus_mark(state, 0)}Mounts (${s.mounts.len()})", width))
+    if out.len() >= content_cap {
+        return out
+    }
+    if s.mounts_status != .Ok && s.mounts_status != .Stale {
+        out.push(truncate_cells("  ${dash_status(s.mounts_status)}", width))
+    } else if s.mounts.is_empty() {
+        out.push(truncate_cells("  (no mounted filesystems observed)", width))
+    } else {
+        let rows: Vec<str> = []
+        for mount in s.mounts {
+            let point = sanitize(mount.mount_point)
+            let fs = sanitize(mount.fs_type)
+            let source = sanitize(mount.source)
+            if mount.status != .Ok {
+                rows.push("  ${point} ${dash_status(mount.status)} [${fs}] ${source}")
+            } else {
+                let pct = storage_pressure_percent(mount)
+                let sev: Severity = match pct {
+                    .Some(v) => dash_sev_high(v, opts.thresholds.disk_warning, opts.thresholds.disk_critical),
+                    .None => .Ok,
+                }
+                if width >= 80 {
+                    rows.push("  ${point} ${dash_fmt_pct(pct)} ${dash_sev_name(sev)} used ${dash_fmt_opt_bytes(mount.used_bytes)} free ${dash_fmt_opt_bytes(mount.available_bytes)} of ${dash_fmt_opt_bytes(mount.total_bytes)} [${fs}] ${source}")
+                } else {
+                    rows.push("  ${point} ${dash_fmt_pct(pct)} ${dash_sev_name(sev)} free ${dash_fmt_opt_bytes(mount.available_bytes)}/${dash_fmt_opt_bytes(mount.total_bytes)}")
+                }
+            }
+        }
+        let remaining = content_cap - out.len()
+        let reserve_devices = if content_cap >= 8 { 2u64 } else { 0u64 }
+        let mount_cap = if remaining > reserve_devices { remaining - reserve_devices } else { remaining }
+        dash_append_limited(mut out, rows, mount_cap, width)
+    }
+    if out.len() >= content_cap {
+        return out
+    }
+    out.push(truncate_cells("${dash_focus_mark(state, 1)}Devices (${s.devices.len()})", width))
+    if out.len() >= content_cap {
+        return out
+    }
+    if s.devices_status != .Ok && s.devices_status != .Stale {
+        out.push(truncate_cells("  ${dash_status(s.devices_status)}", width))
+    } else if s.devices.is_empty() {
+        out.push(truncate_cells("  (no block devices observed)", width))
+    } else {
+        let rows: Vec<str> = []
+        for device in s.devices {
+            if width >= 40 {
+                rows.push("  ${sanitize(device.name)} read ${dash_fmt_rate(device.read_bytes_per_second)} write ${dash_fmt_rate(device.write_bytes_per_second)}")
+            } else {
+                rows.push("  ${sanitize(device.name)} r ${dash_fmt_rate_short(device.read_bytes_per_second)} w ${dash_fmt_rate_short(device.write_bytes_per_second)}")
+            }
+        }
+        let remaining = content_cap - out.len()
+        dash_append_limited(mut out, rows, remaining, width)
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// System view
+// ---------------------------------------------------------------------------
+
+priv fn dash_render_system(
+    live: LiveSnapshot,
+    history: LiveHistory,
+    state: NavigationState,
+    opts: DashboardOpts,
+    view_ns: u64,
+    width: u64,
+    content_cap: u64
+) -> Vec<str> {
+    let out: Vec<str> = []
+    if content_cap == 0 {
+        return out
+    }
+    let h = live.host
+    let now = live.snapshot.captured_ns
+    let palette = opts.palette
+    let hostname = match h.hostname {
+        .Some(v) => sanitize(v),
+        .None => "unavailable",
+    }
+    let kernel = match h.kernel {
+        .Some(v) => sanitize(v),
+        .None => "unavailable",
+    }
+    let arch = match h.architecture {
+        .Some(v) => sanitize(v),
+        .None => "unavailable",
+    }
+    let uptime = match h.uptime_s {
+        .Some(s) => fmt_host_uptime(s),
+        .None => "n/a",
+    }
+    if width < 60 {
+        out.push(truncate_cells("${dash_focus_mark(state, 0)}System ${hostname} up ${uptime}", width))
+        if out.len() < content_cap {
+            out.push(truncate_cells("  kernel ${kernel}  ${arch}", width))
+        }
+    } else {
+        out.push(truncate_cells(
+            "${dash_focus_mark(state, 0)}System ${hostname}  kernel ${kernel}  ${arch}  up ${uptime}",
+            width
+        ))
+    }
+    if out.len() >= content_cap {
+        return out
+    }
+    out.push(truncate_cells(
+        "  Load 1m ${dash_fmt_load(h.load1)}  5m ${dash_fmt_load(h.load5)}  15m ${dash_fmt_load(h.load15)}",
+        width
+    ))
+    if out.len() >= content_cap {
+        return out
+    }
+    let cpu_status = dash_freshness(
+        live.snapshot.cpu.status,
+        live.snapshot.cpu.captured_ns,
+        now
+    )
+    let cpu_pct: Option<f64> = if live.snapshot.cpu.status == .Ok { h.cpu_usage_percent } else { .None }
+    let cpu_sev: Severity = match cpu_pct {
+        .Some(v) => dash_sev_high(v, opts.thresholds.cpu_warning, opts.thresholds.cpu_critical),
+        .None => .Ok,
+    }
+    let cpu_trend = dash_trend_fixed(
+        history.cpu_percent.window("cpu:aggregate", now, view_ns),
+        if width >= 80 { 10 } else { 6 },
+        palette
+    )
+    if width >= 80 {
+        out.push(truncate_cells(
+            "  CPU ${dash_fmt_pct(cpu_pct)} ${dash_sev_name(cpu_sev)} ${dash_cores_label(live)}  source ${cpu_status}",
+            width
+        ))
+    } else {
+        out.push(truncate_cells(
+            "  CPU ${dash_fmt_pct(cpu_pct)} ${dash_sev_name(cpu_sev)} ${cpu_status}",
+            width
+        ))
+    }
+    if out.len() < content_cap {
+        let bar = if width >= 60 {
+            " ${dash_bar_plain(cpu_pct ?? 0.0, 10, palette)}"
+        } else {
+            ""
+        }
+        out.push(truncate_cells(
+            "    trend ${dash_window_label(view_ns)}: ${cpu_trend}${bar}",
+            width
+        ))
+    }
+    if out.len() >= content_cap {
+        return out
+    }
+    let mem_status = dash_freshness(
+        live.snapshot.memory.status,
+        live.snapshot.memory.captured_ns,
+        now
+    )
+    let mem_avail: Option<f64> = if live.snapshot.memory.status == .Ok {
+        host_memory_available_percent(h)
+    } else {
+        .None
+    }
+    let mem_used_pct: Option<f64> = if live.snapshot.memory.status == .Ok {
+        memory_used_percent(live.snapshot.memory)
+    } else {
+        .None
+    }
+    let mem_sev: Severity = match mem_avail {
+        .Some(v) => dash_sev_low(v, opts.thresholds.memory_available_warning, opts.thresholds.memory_available_critical),
+        .None => .Ok,
+    }
+    match (h.memory_total_bytes, h.memory_used_bytes, h.memory_available_bytes) {
+        (.Some(total), .Some(used), .Some(avail)) => {
+            out.push(truncate_cells(
+                "  RAM ${dash_fmt_pct(mem_used_pct)} ${dash_sev_name(mem_sev)} used ${dash_fmt_bytes(used)} / ${dash_fmt_bytes(total)}  available ${dash_fmt_bytes(avail)}  avail ${dash_fmt_pct(mem_avail)}  ${mem_status}",
+                width
+            ))
+        },
+        _ => out.push(truncate_cells("  RAM ${mem_status}", width)),
+    }
+    if out.len() < content_cap {
+        let mem_trend = dash_trend_fixed(
+            history.memory_available_percent.window("memory:available", now, view_ns),
+            if width >= 80 { 10 } else { 6 },
+            palette
+        )
+        out.push(truncate_cells(
+            "    available trend ${dash_window_label(view_ns)}: ${mem_trend}",
+            width
+        ))
+    }
+    if out.len() >= content_cap {
+        return out
+    }
+    out.push(truncate_cells("  Swap ${dash_swap_text(h)}", width))
+    if out.len() >= content_cap {
+        return out
+    }
+    out.push(truncate_cells("${dash_focus_mark(state, 1)}Per-core usage (${h.per_core.len()})", width))
+    if out.len() >= content_cap {
+        return out
+    }
+    if h.per_core.is_empty() {
+        out.push(truncate_cells("  (per-core usage unavailable)", width))
+        return out
+    }
+    let core_cells: Vec<str> = []
+    for core in h.per_core {
+        let name = sanitize(core.name)
+        let pct = dash_fmt_pct(core.usage_percent)
+        if width >= 80 {
+            let bar = if core.usage_percent is .Some(v) {
+                " ${dash_bar_plain(v, 6, palette)}"
+            } else {
+                ""
+            }
+            core_cells.push("  ${dash_cell(name, 8)} ${dash_cell(pct, 6)}${bar}")
+        } else {
+            core_cells.push("  ${name} ${pct}")
+        }
+    }
+    let core_rows: Vec<str> = []
+    if width >= 110 {
+        let cell_w = (width - 1) / 2
+        let i = 0u64
+        while i < core_cells.len() {
+            let left = core_cells[i].clone()
+            let right = if i + 1 < core_cells.len() {
+                core_cells[i + 1].clone()
+            } else {
+                ""
+            }
+            core_rows.push("${dash_cell(left, cell_w)} ${right}")
+            i += 2
+        }
+    } else {
+        for cell in core_cells {
+            core_rows.push(cell.clone())
+        }
+    }
+    let remaining = content_cap - out.len()
+    dash_append_limited(mut out, core_rows, remaining, width)
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Help and public entry point
+// ---------------------------------------------------------------------------
+
+priv fn dash_render_help(
+    state: NavigationState,
+    width: u64,
+    content_cap: u64
+) -> Vec<str> {
+    let rows: Vec<str> = [
+        "Help - ${View.title(state.view)}",
+        "  1-6        Select Overview, Processes, Docker, Network, Storage, System",
+        "  Tab/Shift+Tab  Cycle focused panel",
+        "  Up/Down, j/k   Move selection in Processes or Docker",
+        "  g/G, Home/End  First / last row",
+        "  Enter      Inspect selected process/container or open Overview panel",
+        "  Esc        Close help, leave inspection, clear filter, or go back",
+        "  /          Search; printable keys edit query, Enter accepts, Esc cancels",
+        "  s / r      Cycle process sort key / reverse order",
+        "  w          Cycle history window 1m/5m/15m (capped by retention)",
+        "  p          Pause or resume the displayed snapshot",
+        "  ?          Toggle this help",
+        "  q / Ctrl-C Quit and restore the terminal",
+    ]
+    let out: Vec<str> = []
+    for row in rows {
+        if out.len() < content_cap {
+            out.push(truncate_cells(row, width))
+        }
+    }
+    if out.len() < content_cap {
+        if state.view == .Processes {
+            out.push(truncate_cells(
+                "Process sort: ${SortKey.label(state.sort_key)} reverse=${state.reverse} filter=\"${sanitize(state.process_filter)}\"",
+                width
+            ))
+        } else if state.view == .Overview {
+            out.push(truncate_cells("Overview resource order: CPU, Memory, Disk /, Network, Disk I/O, Docker; lists below.", width))
+        } else if state.view == .Docker {
+            out.push(truncate_cells("Docker identity uses the full container ID when reported; missing access and empty inventory are distinct.", width))
+            if out.len() < content_cap {
+                out.push(truncate_cells("Docker filter: \"${sanitize(state.docker_filter)}\"  missing metrics show n/a, never zero.", width))
+            }
+        } else if state.view == .Network {
+            out.push(truncate_cells("Network aggregate excludes loopback; trends are keyed by interface name.", width))
+        } else if state.view == .Storage {
+            out.push(truncate_cells("Storage pressure is used/(used+available); devices exclude partitions and pseudo devices.", width))
+        } else if state.view == .System {
+            out.push(truncate_cells("System shows host identity, load, per-core usage, RAM and swap.", width))
+        }
+    }
+    out
+}
+
+/// Render one complete interactive frame as plain/style-encoded screen lines.
+/// Returns at most `opts.height` lines, each occupying at most `opts.width`
+/// display cells. Never reads host state or writes output.
+pub fn render_dashboard(
+    live: LiveSnapshot,
+    history: LiveHistory,
+    state: NavigationState,
+    opts: DashboardOpts
+) -> Vec<str> {
+    let containers = dashboard_container_items(live)
+    render_dashboard_with_containers(live, history, state, opts, containers)
+}
+
+/// Render with independently supplied Docker rows (for example rich
+/// `DockerMetrics`). Preserves the original `render_dashboard` signature while
+/// allowing container IDs, CPU/memory, restarts and per-command freshness to
+/// reach Docker inspection without inventing absent fields.
+pub fn render_dashboard_with_containers(
+    live: LiveSnapshot,
+    history: LiveHistory,
+    state: NavigationState,
+    opts: DashboardOpts,
+    containers: Vec<ContainerItem>
+) -> Vec<str> {
+    let width = if opts.width == 0 { 1 } else { opts.width }
+    let height = opts.height
+    let out: Vec<str> = []
+    if height == 0 {
+        return out
+    }
+    let header_plain = dash_header(state, live, opts, history, width)
+    let footer_plain = dash_footer(state, width)
+    if height == 1 {
+        out.push(dash_style(opts.palette, truncate_cells(footer_plain, width), false))
+        return out
+    }
+    out.push(dash_style(opts.palette, header_plain, true))
+    let content_cap = height - 2
+    let view_ns = dash_window_ns(history, opts, state)
+    let content = if state.help_visible {
+        dash_render_help(state, width, content_cap)
+    } else {
+        match state.view {
+            .Overview => dash_render_overview(live, history, state, opts, containers, view_ns, width, content_cap),
+            .Processes => dash_render_processes(live, history, state, opts, view_ns, width, content_cap),
+            .Docker => dash_render_docker(live, state, containers, width, content_cap),
+            .Network => dash_render_network(live, history, state, opts, view_ns, width, content_cap),
+            .Storage => dash_render_storage(live, history, state, opts, view_ns, width, content_cap),
+            .System => dash_render_system(live, history, state, opts, view_ns, width, content_cap),
+        }
+    }
+    let i = 0u64
+    while i < content.len() && i < content_cap {
+        let clipped = truncate_cells(content[i], width)
+        out.push(dash_style(opts.palette, clipped, false))
+        i += 1
+    }
+    out.push(dash_style(opts.palette, truncate_cells(footer_plain, width), false))
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Focused fixture tests
+// ---------------------------------------------------------------------------
+
+priv fn dash_test_host() -> HostMetrics {
+    let cores: Vec<HostCoreMetrics> = [
+        HostCoreMetrics { name: "cpu0", usage_percent: .Some(88.0) },
+        HostCoreMetrics { name: "cpu1", usage_percent: .Some(12.0) },
+    ]
+    HostMetrics {
+        captured_ns: 2_000_000_000,
+        hostname: .Some("lab-host"),
+        kernel: .Some("6.8.0"),
+        architecture: .Some("x86_64"),
+        logical_cores: .Some(4),
+        uptime_s: .Some(3_725.0),
+        load1: .Some(1.5),
+        load5: .Some(1.0),
+        load15: .Some(0.5),
+        cpu_usage_percent: .Some(55.0),
+        per_core: cores,
+        memory_total_bytes: .Some(8_000_000_000),
+        memory_available_bytes: .Some(2_000_000_000),
+        memory_used_bytes: .Some(6_000_000_000),
+        swap_total_bytes: .Some(0),
+        swap_free_bytes: .Some(0),
+        swap_used_bytes: .Some(0),
+    }
+}
+
+priv fn dash_test_storage() -> StorageMetrics {
+    let mounts: Vec<StorageMount> = [
+        StorageMount {
+            source: "/dev/sda1",
+            mount_point: "/",
+            fs_type: "ext4",
+            total_bytes: .Some(100_000_000_000),
+            used_bytes: .Some(90_000_000_000),
+            available_bytes: .Some(10_000_000_000),
+            status: .Ok,
+        },
+        StorageMount {
+            source: "/dev/sdb1",
+            mount_point: "/data",
+            fs_type: "xfs",
+            total_bytes: .Some(10_000_000_000),
+            used_bytes: .Some(5_000_000_000),
+            available_bytes: .Some(5_000_000_000),
+            status: .Ok,
+        },
+    ]
+    let devices: Vec<StorageDevice> = [
+        StorageDevice {
+            name: "sda",
+            read_bytes_per_second: .Some(2048.0),
+            write_bytes_per_second: .Some(1024.0),
+        },
+    ]
+    StorageMetrics {
+        mounts_status: .Ok,
+        mounts_captured_ns: .Some(2_000_000_000),
+        mounts_reason: .None,
+        mounts: mounts,
+        devices_status: .Ok,
+        devices_captured_ns: .Some(2_000_000_000),
+        devices_reason: .None,
+        devices: devices,
+    }
+}
+
+priv fn dash_test_processes() -> ProcessMetrics {
+    let records: Vec<ProcessRecord> = [
+        ProcessRecord {
+            pid: 42,
+            start_time_ticks: 777,
+            name: "python3",
+            uid: .Some(1000),
+            user: .Some("ubuntu"),
+            rss_bytes: .Some(1_073_741_824),
+            cpu_percent: .Some(12.5),
+        },
+        ProcessRecord {
+            pid: 7,
+            start_time_ticks: 111,
+            name: "database",
+            uid: .Some(0),
+            user: .Some("root"),
+            rss_bytes: .Some(2_097_152),
+            cpu_percent: .Some(75.0),
+        },
+    ]
+    ProcessMetrics {
+        captured_ns: .Some(2_000_000_000),
+        status: .Ok,
+        reason: .None,
+        records: records,
+    }
+}
+
+priv fn dash_test_network() -> NetworkMetrics {
+    let interfaces: Vec<NetworkInterfaceMetrics> = [
+        NetworkInterfaceMetrics {
+            name: "lo",
+            is_loopback: true,
+            rx_bytes_per_second: .Some(500.0),
+            tx_bytes_per_second: .Some(500.0),
+        },
+        NetworkInterfaceMetrics {
+            name: "eth0",
+            is_loopback: false,
+            rx_bytes_per_second: .Some(2048.0),
+            tx_bytes_per_second: .Some(1024.0),
+        },
+    ]
+    NetworkMetrics {
+        captured_ns: 2_000_000_000,
+        interfaces: interfaces,
+        aggregate_rx_bytes_per_second: .Some(2048.0),
+        aggregate_tx_bytes_per_second: .Some(1024.0),
+    }
+}
+
+priv fn dash_test_live() -> LiveSnapshot {
+    let host = dash_test_host()
+    let storage = dash_test_storage()
+    let processes = dash_test_processes()
+    let containers: Vec<ContainerEntry> = [
+        ContainerEntry {
+            name: "production-api-service-alpha-0001",
+            status: "Up 2 hours (healthy)",
+        },
+        ContainerEntry {
+            name: "production-api-service-alpha-0002",
+            status: "Up 2 minutes (unhealthy)",
+        },
+    ]
+    let docker = DockerSource {
+        status: .Ok,
+        captured_ns: .Some(2_000_000_000),
+        containers: containers,
+    }
+    let snapshot = snapshot_from_live_parts(
+        2_000_000_000,
+        host,
+        storage,
+        processes,
+        docker,
+        .Ok
+    )
+    let diagnostics: Vec<Diagnostic> = [
+        Diagnostic {
+            code: .CpuUsageHigh,
+            severity: .Warning,
+            resource: "cpu:aggregate",
+            observed_value: 91.0,
+            threshold: 90.0,
+            unit: "percent",
+            window_ns: 30_000_000_000,
+            observed_window_ns: 30_000_000_000,
+            first_observed_ns: 2_000_000_000,
+            observed_at_ns: .Some(2_000_000_000),
+            fresh: true,
+            age_ns: .None,
+            state_detail: "",
+            suggestion: "Open the Processes view sorted by CPU usage",
+        },
+        Diagnostic {
+            code: .DiskUsageHigh,
+            severity: .Critical,
+            resource: "disk:/",
+            observed_value: 97.0,
+            threshold: 95.0,
+            unit: "percent",
+            window_ns: 0,
+            observed_window_ns: 0,
+            first_observed_ns: 2_000_000_000,
+            observed_at_ns: .Some(2_000_000_000),
+            fresh: true,
+            age_ns: .None,
+            state_detail: "",
+            suggestion: "Open the Storage view to inspect filesystem capacity",
+        },
+    ]
+    let coverage: Vec<CoverageEntry> = [
+        CoverageEntry {
+            rule: .CpuUsageHigh,
+            resource: "cpu:aggregate",
+            status: .Waiting,
+            fresh: true,
+            observed_window_ns: 2_000_000_000,
+            required_window_ns: 30_000_000_000,
+            reason: "window_incomplete",
+        },
+    ]
+    LiveSnapshot {
+        snapshot: snapshot,
+        host: host,
+        network: dash_test_network(),
+        storage: storage,
+        processes: processes,
+        diagnostics: DiagnosticReport { diagnostics: diagnostics, coverage: coverage },
+    }
+}
+
+priv fn dash_test_history(live: LiveSnapshot) -> LiveHistory {
+    let cfg = default_config()
+    let h = LiveHistory.new(cfg)
+    let first = live.clone()
+    h.record(first)
+    let second = live.clone()
+    second.snapshot.captured_ns = 4_000_000_000
+    second.host.captured_ns = 4_000_000_000
+    second.network.captured_ns = 4_000_000_000
+    h.record(second)
+    h
+}
+
+priv fn dash_test_opts(palette: Palette, width: u64, height: u64, window_ns: u64) -> DashboardOpts {
+    DashboardOpts {
+        palette: palette,
+        width: width,
+        height: height,
+        frame: 0,
+        window_ns: window_ns,
+        thresholds: default_config().thresholds,
+    }
+}
+
+priv fn dash_test_assert_frame(lines: Vec<str>, width: u64, height: u64, ascii: bool) {
+    assert lines.len() <= height
+    let e = std.text.from_scalar(27)
+    for line in lines {
+        assert display_width(line) <= width
+        if ascii {
+            assert !line.contains(e)
+        }
+    }
+}
+
+test "dashboard renders all six views responsively without wrapping" {
+    let live = dash_test_live()
+    let history = dash_test_history(live)
+    let views: Vec<View> = [
+        .Overview, .Processes, .Docker, .Network, .Storage, .System,
+    ]
+    for view in views {
+        for size in [(120u64, 30u64), (80u64, 24u64), (40u64, 16u64), (32u64, 12u64)] {
+            let state = NavigationState.new()
+            state.view = view
+            let lines = render_dashboard(
+                live,
+                history,
+                state,
+                dash_test_opts(.Ascii, size.0, size.1, 60_000_000_000)
+            )
+            dash_test_assert_frame(lines, size.0, size.1, true)
+        }
+    }
+
+    let state = NavigationState.new()
+    let overview = render_dashboard(
+        live,
+        history,
+        state,
+        dash_test_opts(.Ascii, 80, 24, 300_000_000_000)
+    )
+    let text = ""
+    for line in overview {
+        text.push(line)
+        text.push("\n")
+    }
+    assert text.contains("Host lab-host")
+    assert text.contains("CPU")
+    assert text.contains("Mem")
+    assert text.contains("Disk /")
+    assert text.contains("Net")
+    assert text.contains("Docker")
+    assert text.contains("DISK_USAGE_HIGH")
+    assert text.contains("CRIT")
+    assert text.contains("Attention: 2 finding")
+    assert text.contains("Top processes")
+
+    let wide = render_dashboard(
+        live,
+        history,
+        NavigationState.new(),
+        dash_test_opts(.Ascii, 120, 30, 300_000_000_000)
+    )
+    let wide_text = ""
+    for line in wide {
+        wide_text.push(line)
+        wide_text.push("\n")
+    }
+    assert wide_text.contains("|")
+    assert wide_text.contains("CPU")
+    assert wide_text.contains("Mem")
+    assert wide_text.contains("Containers")
+
+    let narrow = render_dashboard(
+        live,
+        history,
+        NavigationState.new(),
+        dash_test_opts(.Ascii, 40, 16, 300_000_000_000)
+    )
+    let narrow_text = ""
+    for line in narrow {
+        narrow_text.push(line)
+        narrow_text.push("\n")
+    }
+    assert narrow_text.contains("CPU")
+    assert narrow_text.contains("Mem")
+    assert narrow_text.contains("Disk /")
+    assert narrow_text.contains("Docker")
+    assert narrow_text.contains("Attention")
+}
+
+test "dashboard preserves trends partial windows and selected history window" {
+    let live = dash_test_live()
+    let history = LiveHistory.new(default_config())
+    let first = live.clone()
+    history.record(first)
+    let second = live.clone()
+    second.snapshot.captured_ns = 4_000_000_000
+    second.host.captured_ns = 4_000_000_000
+    second.network.captured_ns = 4_000_000_000
+    history.record(second)
+    // A missing sample makes a gap explicit in the history window.
+    history.cpu_percent.mark_missing("cpu:aggregate", 6_000_000_000)
+    live.snapshot.captured_ns = 6_000_000_000
+
+    let overview = render_dashboard(
+        live,
+        history,
+        NavigationState.new(),
+        dash_test_opts(.Ascii, 80, 24, 60_000_000_000)
+    )
+    let overview_text = ""
+    for line in overview {
+        overview_text.push(line)
+        overview_text.push("\n")
+    }
+    assert overview_text.contains("win 1m")
+    assert overview_text.contains("trend")
+    assert overview_text.contains("partial")
+    assert overview_text.contains("gap")
+
+    let network = NavigationState.new()
+    network.view = .Network
+    let net_lines = render_dashboard(
+        live,
+        history,
+        network,
+        dash_test_opts(.Ascii, 100, 24, 900_000_000_000)
+    )
+    let net_text = ""
+    for line in net_lines {
+        net_text.push(line)
+        net_text.push("\n")
+    }
+    assert net_text.contains("win 15m")
+    assert net_text.contains("aggregate (excludes loopback)")
+    assert net_text.contains("eth0")
+    assert net_text.contains("trend")
+    assert net_text.contains("partial")
+
+    let system = NavigationState.new()
+    system.view = .System
+    let system_lines = render_dashboard(
+        live,
+        history,
+        system,
+        dash_test_opts(.Ascii, 120, 24, 300_000_000_000)
+    )
+    let system_text = ""
+    for line in system_lines {
+        system_text.push(line)
+        system_text.push("\n")
+    }
+    assert system_text.contains("win 5m")
+    assert system_text.contains("kernel 6.8.0")
+    assert system_text.contains("x86_64")
+    assert system_text.contains("Load 1m 1.50")
+    assert system_text.contains("cpu0")
+    assert system_text.contains("cpu1")
+    assert system_text.contains("Swap none")
+    assert system_text.contains("trend")
+}
+
+test "dashboard docker distinguishes prefixes states freshness and hostile text" {
+    let live = dash_test_live()
+    let history = dash_test_history(live)
+    let state = NavigationState.new()
+    state.view = .Docker
+    let lines = render_dashboard(
+        live,
+        history,
+        state,
+        dash_test_opts(.Ascii, 120, 24, 300_000_000_000)
+    )
+    let text = ""
+    for line in lines {
+        text.push(line)
+        text.push("\n")
+    }
+    assert text.contains("production-api-service-alpha-0001")
+    assert text.contains("production-api-service-alpha-0002")
+    assert text.contains("healthy")
+    assert text.contains("unhealthy")
+    assert text.contains("running")
+    assert text.contains("n/a")
+    assert text.contains("age")
+    assert display_width("production-api-service-alpha-0001") <= 120
+
+    // Two names with identical visible prefix/suffix get stable distinct tags.
+    let tricky: Vec<ContainerItem> = [
+        ContainerItem.new(ContainerFields {
+            id: "",
+            name: "abcdefghijkAAAA0123456789",
+            state: "running",
+            status: "Up 1 minute",
+        }),
+        ContainerItem.new(ContainerFields {
+            id: "",
+            name: "abcdefghijkBBBB0123456789",
+            state: "restarting",
+            status: "Restarting (1) 2 seconds ago",
+        }),
+    ]
+    let labels = dash_container_labels(tricky, 24)
+    assert labels.len() == 2
+    assert labels[0] != labels[1]
+    assert display_width(labels[0]) <= 24
+    assert display_width(labels[1]) <= 24
+
+    let empty_live = dash_test_live()
+    empty_live.snapshot.docker = DockerSource {
+        status: .Ok,
+        captured_ns: .Some(2_000_000_000),
+        containers: [],
+    }
+    let empty = render_dashboard(
+        empty_live,
+        history,
+        state,
+        dash_test_opts(.Ascii, 80, 24, 300_000_000_000)
+    )
+    let empty_text = ""
+    for line in empty {
+        empty_text.push(line)
+        empty_text.push("\n")
+    }
+    assert empty_text.contains("0 containers (successfully observed empty)")
+    assert !empty_text.contains("unavailable")
+
+    let disabled_live = dash_test_live()
+    disabled_live.snapshot.docker = DockerSource { status: .Disabled, captured_ns: .None, containers: [] }
+    let disabled = render_dashboard(
+        disabled_live,
+        history,
+        state,
+        dash_test_opts(.Ascii, 80, 24, 300_000_000_000)
+    )
+    let disabled_text = ""
+    for line in disabled {
+        disabled_text.push(line)
+        disabled_text.push("\n")
+    }
+    assert disabled_text.contains("disabled (docker=off)")
+
+    let unavailable_live = dash_test_live()
+    unavailable_live.snapshot.docker = DockerSource { status: .Unavailable, captured_ns: .None, containers: [] }
+    let unavailable = render_dashboard(
+        unavailable_live,
+        history,
+        state,
+        dash_test_opts(.Ascii, 80, 24, 300_000_000_000)
+    )
+    let unavailable_text = ""
+    for line in unavailable {
+        unavailable_text.push(line)
+        unavailable_text.push("\n")
+    }
+    assert unavailable_text.contains("unavailable")
+
+    let stale_live = dash_test_live()
+    stale_live.snapshot.docker.status = .Stale
+    stale_live.snapshot.docker.captured_ns = .Some(1_000_000_000)
+    let stale = render_dashboard(
+        stale_live,
+        history,
+        state,
+        dash_test_opts(.Ascii, 80, 24, 300_000_000_000)
+    )
+    let stale_text = ""
+    for line in stale {
+        stale_text.push(line)
+        stale_text.push("\n")
+    }
+    assert stale_text.contains("stale age 1.0s")
+    assert stale_text.contains("last successful sample")
+
+    let e = std.text.from_scalar(27)
+    let hostile: Vec<ContainerEntry> = [
+        ContainerEntry {
+            name: "bad${e}[31m${e}]0;title${std.text.from_scalar(7)}name",
+            status: "Up 1m ${e}[2J",
+        },
+    ]
+    let hostile_live = dash_test_live()
+    hostile_live.snapshot.docker = DockerSource {
+        status: .Ok,
+        captured_ns: .Some(2_000_000_000),
+        containers: hostile,
+    }
+    let hostile_lines = render_dashboard(
+        hostile_live,
+        history,
+        state,
+        dash_test_opts(.Ascii, 80, 24, 300_000_000_000)
+    )
+    for line in hostile_lines {
+        assert !line.contains(e)
+        assert display_width(line) <= 80
+    }
+}
+
+test "dashboard process view filters sorts selects and inspects by identity" {
+    let live = dash_test_live()
+    let history = dash_test_history(live)
+    let rows = dashboard_process_rows(live)
+    assert rows.len() == 2
+    assert rows[0].start_time_ticks == 777 && rows[0].user == .Some("ubuntu")
+
+    let state = NavigationState.new()
+    state.view = .Processes
+    state.process_filter = "data"
+    state.sort_key = .Rss
+    let lines = render_dashboard(
+        live,
+        history,
+        state,
+        dash_test_opts(.Ascii, 80, 24, 300_000_000_000)
+    )
+    let text = ""
+    for line in lines {
+        text.push(line)
+        text.push("\n")
+    }
+    assert text.contains("filter=\"data\"")
+    assert text.contains("database")
+    assert !text.contains("python3")
+    assert text.contains("sort rss")
+
+    let inspected = NavigationState.new()
+    inspected.view = .Processes
+    inspected.selected_process = .Some(ProcessIdentity { pid: 42, start_time_ticks: 777 })
+    inspected.inspected_process = .Some(ProcessIdentity { pid: 42, start_time_ticks: 777 })
+    let detail = render_dashboard(
+        live,
+        history,
+        inspected,
+        dash_test_opts(.Ascii, 80, 24, 300_000_000_000)
+    )
+    let detail_text = ""
+    for line in detail {
+        detail_text.push(line)
+        detail_text.push("\n")
+    }
+    assert detail_text.contains("Process 42")
+    assert detail_text.contains("python3")
+    assert detail_text.contains("start ticks 777")
+    assert detail_text.contains("ubuntu")
+    assert detail_text.contains("1.0GiB")
+    assert detail_text.contains("CPU trend")
+    assert detail_text.contains("RSS trend")
+    // Detail occupies the full screen rather than a side panel.
+    assert !detail_text.contains("Top processes")
+
+    // Same PID with a reused start time is a disappearance, never a retarget.
+    let reused = dash_test_live()
+    reused.processes = ProcessMetrics {
+        captured_ns: .Some(2_000_000_000),
+        status: .Ok,
+        reason: .None,
+        records: [
+            ProcessRecord {
+                pid: 42,
+                start_time_ticks: 999,
+                name: "replacement",
+                uid: .Some(1000),
+                user: .Some("ubuntu"),
+                rss_bytes: .Some(4096),
+                cpu_percent: .Some(1.0),
+            },
+        ],
+    }
+    reused.snapshot.processes = ProcessSource {
+        status: .Ok,
+        captured_ns: .Some(2_000_000_000),
+        entries: [],
+    }
+    let gone = render_dashboard(
+        reused,
+        history,
+        inspected,
+        dash_test_opts(.Ascii, 80, 24, 300_000_000_000)
+    )
+    let gone_text = ""
+    for line in gone {
+        gone_text.push(line)
+        gone_text.push("\n")
+    }
+    assert gone_text.contains("no longer present")
+    assert !gone_text.contains("replacement")
+}
+
+test "dashboard network storage system fields and source states are explicit" {
+    let live = dash_test_live()
+    let history = dash_test_history(live)
+    let network_state = NavigationState.new()
+    network_state.view = .Network
+    let net = render_dashboard(
+        live,
+        history,
+        network_state,
+        dash_test_opts(.Ascii, 100, 24, 300_000_000_000)
+    )
+    let net_text = ""
+    for line in net {
+        net_text.push(line)
+        net_text.push("\n")
+    }
+    assert net_text.contains("Network aggregate (excludes loopback)")
+    assert net_text.contains("2.0KiB/s")
+    assert net_text.contains("eth0")
+    assert net_text.contains("(loopback)")
+    assert net_text.contains("win 5m")
+
+    let storage_state = NavigationState.new()
+    storage_state.view = .Storage
+    let storage = render_dashboard(
+        live,
+        history,
+        storage_state,
+        dash_test_opts(.Ascii, 100, 24, 300_000_000_000)
+    )
+    let storage_text = ""
+    for line in storage {
+        storage_text.push(line)
+        storage_text.push("\n")
+    }
+    assert storage_text.contains("Mounts (2)")
+    assert storage_text.contains("/data")
+    assert storage_text.contains("90.0%")
+    assert storage_text.contains("WARN")
+    assert storage_text.contains("sda")
+    assert storage_text.contains("2.0KiB/s")
+    assert storage_text.contains("1.0KiB/s")
+    assert storage_text.contains("root pressure trend")
+
+    // Missing mount source and unavailable devices are explicit, not empty.
+    let unavailable = dash_test_live()
+    unavailable.storage.mounts_status = .Unavailable
+    unavailable.storage.mounts = []
+    unavailable.storage.devices_status = .Unavailable
+    unavailable.storage.devices = []
+    unavailable.storage.mounts_reason = .Some("df_failed")
+    let missing = render_dashboard(
+        unavailable,
+        history,
+        storage_state,
+        dash_test_opts(.Ascii, 80, 24, 300_000_000_000)
+    )
+    let missing_text = ""
+    for line in missing {
+        missing_text.push(line)
+        missing_text.push("\n")
+    }
+    assert missing_text.contains("unavailable")
+    assert missing_text.contains("df_failed")
+
+    let system_state = NavigationState.new()
+    system_state.view = .System
+    let system = render_dashboard(
+        live,
+        history,
+        system_state,
+        dash_test_opts(.Ascii, 80, 24, 300_000_000_000)
+    )
+    let system_text = ""
+    for line in system {
+        system_text.push(line)
+        system_text.push("\n")
+    }
+    assert system_text.contains("lab-host")
+    assert system_text.contains("6.8.0")
+    assert system_text.contains("x86_64")
+    assert system_text.contains("up 1h 2m 5s")
+    assert system_text.contains("Load 1m 1.50  5m 1.00  15m 0.50")
+    assert system_text.contains("cpu0")
+    assert system_text.contains("88.0%")
+    assert system_text.contains("Swap none")
+    assert system_text.contains("RAM 75.0%")
+}
+
+test "dashboard controls help pause search and palettes remain readable" {
+    let live = dash_test_live()
+    let history = dash_test_history(live)
+    let state = NavigationState.new()
+    state.paused = true
+    state.search_mode = true
+    state.search_buffer = "db"
+    let lines = render_dashboard(
+        live,
+        history,
+        state,
+        dash_test_opts(.Ascii, 80, 24, 300_000_000_000)
+    )
+    let text = ""
+    for line in lines {
+        text.push(line)
+        text.push("\n")
+    }
+    assert text.contains("PAUSED")
+    assert text.contains("/db_")
+    assert text.contains("Enter accept")
+    assert text.contains("Esc cancel")
+
+    let help = NavigationState.new()
+    help.help_visible = true
+    help.view = .Processes
+    let help_lines = render_dashboard(
+        live,
+        history,
+        help,
+        dash_test_opts(.Ascii, 40, 16, 300_000_000_000)
+    )
+    let help_text = ""
+    for line in help_lines {
+        help_text.push(line)
+        help_text.push("\n")
+    }
+    assert help_text.contains("Help - Processes")
+    assert help_text.contains("Enter")
+    assert help_text.contains("1-6")
+
+    let truecolor = render_dashboard(
+        live,
+        history,
+        NavigationState.new(),
+        dash_test_opts(.TrueColor, 80, 24, 300_000_000_000)
+    )
+    let tc_text = ""
+    for line in truecolor {
+        tc_text.push(line)
+        tc_text.push("\n")
+    }
+    assert tc_text.contains("38;2;220;20;60")
+    assert tc_text.contains("CRIT")
+    assert tc_text.contains("WARN")
+
+    let mono = render_dashboard(
+        live,
+        history,
+        NavigationState.new(),
+        dash_test_opts(.Mono, 80, 24, 300_000_000_000)
+    )
+    let mono_text = ""
+    for line in mono {
+        mono_text.push(line)
+        mono_text.push("\n")
+    }
+    assert !mono_text.contains("38;")
+    assert mono_text.contains("CRIT")
+    assert mono_text.contains("WARN")
+
+    // Height-only changes reduce rows but keep header and navigation footer.
+    for height in [24u64, 16, 12, 6, 3, 2, 1] {
+        let frame = render_dashboard(
+            live,
+            history,
+            NavigationState.new(),
+            dash_test_opts(.Ascii, 80, height, 300_000_000_000)
+        )
+        dash_test_assert_frame(frame, 80, height, true)
+        if height >= 2 {
+            assert frame.len() == height || frame.len() > 0
+            let footer = frame[frame.len() - 1]
+            assert footer.contains("1-6")
+        }
+    }
+}
+
+test "dashboard is deterministic pure rendering of a frozen snapshot" {
+    let live = dash_test_live()
+    let history = dash_test_history(live)
+    let opts = dash_test_opts(.Ascii, 80, 24, 300_000_000_000)
+    let first = render_dashboard(live, history, NavigationState.new(), opts)
+    let second = render_dashboard(live, history, NavigationState.new(), opts)
+    assert first.len() == second.len()
+    let i = 0u64
+    while i < first.len() {
+        assert first[i] == second[i]
+        i += 1
+    }
+}
+
+test "dashboard rich docker inspection preserves identity partial fields and full-screen layout" {
+    let id_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let id_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    let live = dash_test_live()
+    live.snapshot.docker.captured_ns = .Some(10_000_000_000)
+    live.snapshot.captured_ns = 12_000_000_000
+    live.snapshot.docker.containers = [
+        ContainerEntry { name: "prod-alpha-0001", status: "Up 2 hours (healthy)" },
+        ContainerEntry { name: "prod-alpha-0002", status: "Up 1 minute (unhealthy)" },
+    ]
+    let metrics = DockerMetrics {
+        source: DockerSource { status: .Ok, captured_ns: .Some(10_000_000_000), containers: [] },
+        containers: [
+            DockerContainer {
+                id: id_a.clone(),
+                name: "prod-alpha-0001",
+                state: "running",
+                status: "Up 2 hours (healthy)",
+                health: .Healthy,
+                restart_count: .Some(2),
+                cpu_percent: .Some(1.5),
+                memory_usage_bytes: .Some(13_107_200),
+                memory_limit_bytes: .Some(104_857_600),
+                captured_ns: .Some(8_000_000_000),
+                stats_captured_ns: .Some(9_000_000_000),
+                inspect_captured_ns: .Some(10_000_000_000),
+            },
+            DockerContainer {
+                id: id_b.clone(),
+                name: "prod-alpha-0002",
+                state: "running",
+                status: "Up 1 minute (unhealthy)",
+                health: .Unhealthy,
+                restart_count: .None,
+                cpu_percent: .None,
+                memory_usage_bytes: .None,
+                memory_limit_bytes: .None,
+                captured_ns: .Some(9_000_000_000),
+                stats_captured_ns: .None,
+                inspect_captured_ns: .None,
+            },
+        ],
+        reason: .None,
+        age_ns: .Some(2_000_000_000),
+    }
+    let containers = dashboard_container_items_from_metrics(metrics)
+    let history = dash_test_history(live)
+
+    let state = NavigationState.new()
+    state.view = .Docker
+    let list = render_dashboard_with_containers(
+        live,
+        history,
+        state,
+        dash_test_opts(.Ascii, 120, 24, 300_000_000_000),
+        containers
+    )
+    let list_text = ""
+    for line in list {
+        list_text.push(line)
+        list_text.push("\n")
+    }
+    assert list_text.contains("aaaaaaaaaaaa")
+    assert list_text.contains("healthy")
+    assert list_text.contains("unhealthy")
+    assert list_text.contains("1.5%")
+    assert list_text.contains("2")
+
+    let inspected = NavigationState.new()
+    inspected.view = .Docker
+    inspected.selected_container = .Some(id_a.clone())
+    inspected.inspected_container = .Some(id_a.clone())
+    let detail = render_dashboard_with_containers(
+        live,
+        history,
+        inspected,
+        dash_test_opts(.Ascii, 80, 24, 300_000_000_000),
+        containers
+    )
+    let detail_text = ""
+    for line in detail {
+        detail_text.push(line)
+        detail_text.push("\n")
+        assert display_width(line) <= 80
+    }
+    assert detail.len() <= 24
+    assert detail_text.contains("Name: prod-alpha-0001")
+    assert detail_text.contains(id_a)
+    assert detail_text.contains("State: running  Health: healthy")
+    assert detail_text.contains("Restarts: 2")
+    assert detail_text.contains("CPU: 1.5%")
+    assert detail_text.contains("Memory usage: 12.5MiB  limit: 100.0MiB")
+    assert detail_text.contains("Stats: age")
+    assert detail_text.contains("Inspect: age")
+    assert !detail_text.contains("Containers (")
+    assert !detail_text.contains("Top processes")
+
+    // Partial data keeps absent fields explicit instead of inventing zeros.
+    let partial = NavigationState.new()
+    partial.view = .Docker
+    partial.selected_container = .Some(id_b.clone())
+    partial.inspected_container = .Some(id_b.clone())
+    let partial_lines = render_dashboard_with_containers(
+        live,
+        history,
+        partial,
+        dash_test_opts(.Ascii, 80, 24, 300_000_000_000),
+        containers
+    )
+    let partial_text = ""
+    for line in partial_lines {
+        partial_text.push(line)
+        partial_text.push("\n")
+    }
+    assert partial_text.contains(id_b)
+    assert partial_text.contains("Health: unhealthy")
+    assert partial_text.contains("Restarts: n/a")
+    assert partial_text.contains("CPU: n/a")
+    assert partial_text.contains("Memory usage: n/a  limit: n/a")
+    assert partial_text.contains("Stats: n/a")
+    assert !partial_text.contains("Restarts: 0")
+    assert !partial_text.contains("CPU: 0.0%")
+
+    // A recreated container with a new ID cannot inherit selection or inspection.
+    let id_c = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+    let recreated = docker_test_rich_one(id_c, "prod-alpha-0001")
+    NavigationState.refresh_containers(mut inspected, recreated)
+    assert inspected.selected_container.is_none()
+    let kept = match inspected.inspected_container {
+        .Some(k) => k == id_a,
+        .None => false,
+    }
+    assert kept
+    assert inspected.inspected_container_missing
+    let gone = render_dashboard_with_containers(
+        live,
+        history,
+        inspected,
+        dash_test_opts(.Ascii, 80, 24, 300_000_000_000),
+        recreated
+    )
+    let gone_text = ""
+    for line in gone {
+        gone_text.push(line)
+        gone_text.push("\n")
+    }
+    assert gone_text.contains("no longer present")
+    assert gone_text.contains(id_a)
+    assert !gone_text.contains(id_c)
+}
+
+priv fn docker_test_rich_one(id: str, name: str) -> Vec<ContainerItem> {
+    let items: Vec<ContainerItem> = [
+        ContainerItem.new(ContainerFields {
+            id: id.clone(),
+            name: name.clone(),
+            state: "running",
+            status: "Up 1 minute (healthy)",
+        }),
+    ]
+    items
+}
+
+test "dashboard extreme sizes keep every view inside terminal bounds" {
+    let live = dash_test_live()
+    // Many rows and findings stress short heights and narrow widths.
+    let many_procs: Vec<ProcessRecord> = []
+    let i = 0u64
+    while i < 80 {
+        many_procs.push(ProcessRecord {
+            pid: 1000 + i,
+            start_time_ticks: i + 1,
+            name: "worker-${i}",
+            uid: .Some(1000),
+            user: .Some("ubuntu"),
+            rss_bytes: .Some(i * 1024),
+            cpu_percent: .Some(i.to_f64()),
+        })
+        i += 1
+    }
+    live.processes = ProcessMetrics {
+        captured_ns: .Some(2_000_000_000),
+        status: .Ok,
+        reason: .None,
+        records: many_procs,
+    }
+    let many_entries: Vec<ContainerEntry> = []
+    let j = 0u64
+    while j < 60 {
+        many_entries.push(ContainerEntry {
+            name: "very-long-container-name-prefix-${j}-suffix",
+            status: "Up 2 hours (healthy)",
+        })
+        j += 1
+    }
+    live.snapshot.docker.containers = many_entries
+    let history = dash_test_history(live)
+    let views: Vec<View> = [
+        .Overview, .Processes, .Docker, .Network, .Storage, .System,
+    ]
+    let sizes: Vec<(u64, u64)> = [
+        (160, 40), (120, 40), (120, 24), (80, 24), (80, 12),
+        (72, 16), (40, 16), (40, 8), (39, 12), (32, 12), (20, 6), (10, 4), (1, 1),
+    ]
+    for view in views {
+        for size in sizes {
+            let state = NavigationState.new()
+            state.view = view
+            let lines = render_dashboard(
+                live,
+                history,
+                state,
+                dash_test_opts(.Ascii, size.0, size.1, 300_000_000_000)
+            )
+            dash_test_assert_frame(lines, size.0, size.1, true)
+        }
+    }
+    // Docker detail also stays bounded at every width and short height.
+    for width in [120u64, 80, 40, 32, 10] {
+        let state = NavigationState.new()
+        state.view = .Docker
+        state.selected_container = .Some(ContainerItem.key(dashboard_container_items(live)[0]))
+        state.inspected_container = state.selected_container.clone()
+        for height in [24u64, 12, 6, 2] {
+            let lines = render_dashboard(
+                live,
+                history,
+                state,
+                dash_test_opts(.Ascii, width, height, 300_000_000_000)
+            )
+            dash_test_assert_frame(lines, width, height, true)
+        }
+    }
+}

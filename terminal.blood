@@ -1,0 +1,873 @@
+/// Reusable raw-mode terminal lifecycle, input decoding and resize events.
+///
+/// The lifecycle deliberately owns only terminal state: raw mode, alternate
+/// screen, cursor visibility, style reset, signal watching and descriptor
+/// polling. Dashboard widgets and command-line selection live elsewhere.
+namespace main
+
+priv const TOKEN_INPUT: u64 = 1
+priv const TOKEN_SIGNAL: u64 = 2
+
+/// Longest sleep between resize checks while waiting for input.
+pub const RESIZE_TICK_NS: u64 = 50_000_000
+/// How long a possibly incomplete escape sequence may wait for more bytes.
+pub const ESCAPE_TIMEOUT_NS: u64 = 60_000_000
+/// Maximum bytes requested from a single stdin read.
+pub const INPUT_CHUNK: u64 = 256
+
+@derive(Copy, Eq)
+pub struct TerminalSize {
+    pub cols: u16
+    pub rows: u16
+}
+
+@derive(Copy, Eq)
+pub enum TerminalSignal {
+    Interrupt
+    Terminate
+    Hangup
+    Quit
+    User1
+    User2
+}
+
+@derive(Copy, Eq)
+pub enum Key {
+    Char(u32)
+    Enter
+    Tab
+    BackTab
+    Backspace
+    Escape
+    Up
+    Down
+    Left
+    Right
+    Home
+    End
+    PageUp
+    PageDown
+    Insert
+    Delete
+    CtrlC
+    CtrlD
+    CtrlL
+    CtrlU
+    CtrlW
+    CtrlZ
+    Unknown
+}
+
+@derive(Copy, Eq)
+pub enum TerminalEvent {
+    None
+    Key(Key)
+    Resize(TerminalSize)
+    Signal(TerminalSignal)
+    Hangup
+    Failure
+}
+
+@derive(Copy, Eq)
+pub enum TerminalError {
+    NotInteractive
+    UnsupportedTerm
+    SizeFailed
+    RawModeFailed
+    OutputFailed
+    SignalFailed
+    PollFailed
+}
+
+/// A live interactive terminal session. Close it with `Terminal.close` so
+/// raw mode, cursor, alternate screen and signal dispositions are restored.
+pub linear struct Terminal {
+    priv saved_mode: std.sys.TtyMode
+    priv cols: u16
+    priv rows: u16
+    priv pending: Vec<u8>
+    priv pending_at: u64
+    priv poller: std.sys.Poller
+    priv watcher: std.sys.SignalWatcher
+}
+
+pub fn TerminalError.message(e: TerminalError) -> str {
+    match e {
+        .NotInteractive => "stdin and stdout must both be terminals",
+        .UnsupportedTerm => "TERM=dumb is not an interactive terminal",
+        .SizeFailed => "cannot query terminal size",
+        .RawModeFailed => "cannot enable terminal raw mode",
+        .OutputFailed => "cannot initialize terminal screen",
+        .SignalFailed => "cannot watch termination signals",
+        .PollFailed => "cannot watch terminal input",
+    }
+}
+
+pub fn TerminalSignal.name(s: TerminalSignal) -> str {
+    match s {
+        .Interrupt => "SIGINT",
+        .Terminate => "SIGTERM",
+        .Hangup => "SIGHUP",
+        .Quit => "SIGQUIT",
+        .User1 => "SIGUSR1",
+        .User2 => "SIGUSR2",
+    }
+}
+
+pub fn Key.name(k: Key) -> str {
+    match k {
+        .Char(c) => {
+            let out = "char:"
+            out.push(std.text.from_scalar(c))
+            out
+        }
+        .Enter => "enter",
+        .Tab => "tab",
+        .BackTab => "backtab",
+        .Backspace => "backspace",
+        .Escape => "escape",
+        .Up => "up",
+        .Down => "down",
+        .Left => "left",
+        .Right => "right",
+        .Home => "home",
+        .End => "end",
+        .PageUp => "pageup",
+        .PageDown => "pagedown",
+        .Insert => "insert",
+        .Delete => "delete",
+        .CtrlC => "ctrl-c",
+        .CtrlD => "ctrl-d",
+        .CtrlL => "ctrl-l",
+        .CtrlU => "ctrl-u",
+        .CtrlW => "ctrl-w",
+        .CtrlZ => "ctrl-z",
+        .Unknown => "unknown",
+    }
+}
+
+/// Escape sequence that enters the alternate screen, hides the cursor and
+/// clears the visible screen.
+pub fn enter_screen_sequence() -> str {
+    let e = std.text.from_scalar(27)
+    let out = ""
+    out.push(e)
+    out.push("[?1049h")
+    out.push(e)
+    out.push("[?25l")
+    out.push(e)
+    out.push("[2J")
+    out.push(e)
+    out.push("[H")
+    out
+}
+
+/// Escape sequence that resets style, shows the cursor and restores the prior
+/// screen and cursor position.
+pub fn leave_screen_sequence() -> str {
+    let e = std.text.from_scalar(27)
+    let out = ""
+    out.push(e)
+    out.push("[0m")
+    out.push(e)
+    out.push("[?25h")
+    out.push(e)
+    out.push("[?1049l")
+    out
+}
+
+priv fn terminal_env_error() -> Option<TerminalError> needs { std.sys.Stdio, std.sys.Env } {
+    if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) {
+        return .Some(.NotInteractive)
+    }
+    let term = std.sys.Env.var("TERM") ?? ""
+    if term == "dumb" {
+        return .Some(.UnsupportedTerm)
+    }
+    .None
+}
+
+/// True when stdin and stdout are terminals with cursor-capable output.
+pub fn usable_terminal() -> bool needs { std.sys.Stdio, std.sys.Env } {
+    terminal_env_error().is_none()
+}
+
+priv fn query_size() -> Option<TerminalSize> needs { std.sys.Tty } {
+    let fd = std.os.from_raw(1)
+    let got: Option<std.sys.Winsize> = try {
+        .Some(std.sys.Tty.winsize(fd)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let _ = std.os.into_raw(move fd)
+    match got {
+        .Some(w) => .Some(TerminalSize { cols: w.cols, rows: w.rows }),
+        .None => .None,
+    }
+}
+
+/// Current terminal size, or none when stdout is not a terminal.
+pub fn current_size() -> Option<TerminalSize> needs { std.sys.Tty } {
+    query_size()
+}
+
+priv fn raw_enable() -> Option<std.sys.TtyMode> needs { std.sys.Tty } {
+    let fd = std.os.from_raw(0)
+    let mode: Option<std.sys.TtyMode> = try {
+        .Some(std.sys.Tty.raw_mode(fd)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let _ = std.os.into_raw(move fd)
+    mode
+}
+
+priv fn raw_restore(mode: std.sys.TtyMode) -> bool needs { std.sys.Tty } {
+    let fd = std.os.from_raw(0)
+    let ok = try {
+        std.sys.Tty.restore(fd, mode)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let _ = std.os.into_raw(move fd)
+    ok
+}
+
+priv fn write_raw(text: str) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out_no_sigpipe(text)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn signal_list() -> Vec<std.sys.Signal> {
+    let signals: Vec<std.sys.Signal> = [.Int, .Term, .Hup, .Quit, .Usr1, .Usr2]
+    signals
+}
+
+priv fn close_signals_quiet(move w: std.sys.SignalWatcher) -> bool needs { std.sys.Signals } {
+    try {
+        std.sys.Signals.close(move w)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn close_poller_quiet(mut p: std.sys.Poller) -> bool needs { std.sys.Poll } {
+    try {
+        std.sys.Poll.close(mut p)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn map_signal(s: std.sys.Signal) -> TerminalSignal {
+    match s {
+        .Int => .Interrupt,
+        .Term => .Terminate,
+        .Hup => .Hangup,
+        .Quit => .Quit,
+        .Usr1 => .User1,
+        .Usr2 => .User2,
+    }
+}
+
+priv fn recv_signal(watcher: std.sys.SignalWatcher) -> Option<TerminalSignal> needs { std.sys.Signals } {
+    let got = try {
+        std.sys.Signals.try_recv(watcher)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    match got {
+        .Some(sig) => .Some(map_signal(sig)),
+        .None => .None,
+    }
+}
+
+priv fn register_descriptors(mut poller: std.sys.Poller, watcher: std.sys.SignalWatcher) -> bool needs { std.sys.Poll, std.sys.Signals } {
+    let ready = std.sys.Interest.of(.Readable)
+    try {
+        std.sys.Poll.register(mut poller, 0, std.sys.Token { raw: TOKEN_INPUT }, ready)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    let .Some(wfd) = std.sys.Signals.poll_fd(watcher) else { return false }
+    let raw = wfd.raw_fd()
+    try {
+        std.sys.Poll.register(mut poller, raw, std.sys.Token { raw: TOKEN_SIGNAL }, ready)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    true
+}
+
+/// Enter raw mode, alternate screen and signal watching. Every failure rolls
+/// back whatever earlier stage already changed.
+pub fn Terminal.enter() -> Terminal needs { std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Signals, std.sys.Poll } fails { TerminalError } {
+    terminal_enter_stage(0)?
+}
+
+/// Package-internal seam used by the PTY lifecycle harness to prove rollback
+/// after raw mode, after screen entry and after signal setup. Production
+/// callers use `Terminal.enter` (stage 0).
+priv fn terminal_enter_stage(stop_after: u64) -> Terminal needs { std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Signals, std.sys.Poll } fails { TerminalError } {
+    match terminal_env_error() {
+        .Some(err) => fail err,
+        .None => {}
+    }
+    let size = match query_size() {
+        .Some(value) => value,
+        .None => fail .SizeFailed,
+    }
+    let mode = match raw_enable() {
+        .Some(value) => value,
+        .None => fail .RawModeFailed,
+    }
+
+    if stop_after == 1 {
+        let _ = raw_restore(mode)
+        fail .OutputFailed
+    }
+
+    if !write_raw(enter_screen_sequence()) {
+        let _ = raw_restore(mode)
+        fail .OutputFailed
+    }
+
+    if stop_after == 2 {
+        let _ = write_raw(leave_screen_sequence())
+        let _ = raw_restore(mode)
+        fail .SignalFailed
+    }
+
+    let watcher = try {
+        std.sys.Signals.open(signal_list())?
+    } catch {
+        std.sys.IoError { .. } => {
+            let _ = write_raw(leave_screen_sequence())
+            let _ = raw_restore(mode)
+            fail .SignalFailed
+        }
+    }
+
+    if stop_after == 3 {
+        let _ = close_signals_quiet(move watcher)
+        let _ = write_raw(leave_screen_sequence())
+        let _ = raw_restore(mode)
+        fail .PollFailed
+    }
+
+    let poller = try {
+        std.sys.Poll.open()?
+    } catch {
+        std.sys.IoError { .. } => {
+            let _ = close_signals_quiet(move watcher)
+            let _ = write_raw(leave_screen_sequence())
+            let _ = raw_restore(mode)
+            fail .PollFailed
+        }
+    }
+
+    if !register_descriptors(mut poller, watcher) {
+        let _ = close_poller_quiet(mut poller)
+        let _ = close_signals_quiet(move watcher)
+        let _ = write_raw(leave_screen_sequence())
+        let _ = raw_restore(mode)
+        fail .PollFailed
+    }
+
+    Terminal {
+        saved_mode: mode,
+        cols: size.cols,
+        rows: size.rows,
+        pending: [],
+        pending_at: 0,
+        poller: poller,
+        watcher: watcher,
+    }
+}
+
+/// Restore style, cursor, screen, raw mode and signal dispositions. Best
+/// effort: failures during teardown do not trap or block exit.
+pub fn Terminal.close(move t: Terminal) needs { std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.sys.Tty } {
+    let Terminal { saved_mode, poller, watcher, .. } = move t
+    let _ = close_poller_quiet(mut poller)
+    let _ = write_raw(leave_screen_sequence())
+    let _ = raw_restore(saved_mode)
+    let _ = close_signals_quiet(move watcher)
+}
+
+/// Last observed terminal size.
+pub fn Terminal.size(t: Terminal) -> TerminalSize {
+    TerminalSize { cols: t.cols, rows: t.rows }
+}
+
+/// Query stdout size and update the cached value, returning the new size only
+/// when it changed.
+pub fn Terminal.refresh_size(mut t: Terminal) -> Option<TerminalSize> needs { std.sys.Tty } {
+    let .Some(size) = query_size() else { return .None }
+    if size.cols == t.cols && size.rows == t.rows {
+        return .None
+    }
+    t.cols = size.cols
+    t.rows = size.rows
+    .Some(size)
+}
+
+/// Write raw terminal output without a shell; false means output is gone.
+pub fn Terminal.write(t: Terminal, text: str) -> bool needs { std.sys.Stdio } {
+    write_raw(text)
+}
+
+@derive(Copy)
+priv enum InputRead {
+    Got
+    NoData
+    Hangup
+}
+
+priv fn read_chunk(mut t: Terminal) -> InputRead needs { std.sys.Stdio, std.sys.Clock } {
+    let buf = std.bytes.Bytes.new()
+    let got = try {
+        std.sys.Stdio.read_in_max(mut buf, INPUT_CHUNK)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            match kind {
+                .WouldBlock => return .NoData,
+                _ => return .Hangup,
+            }
+        }
+    }
+    if got == 0 {
+        return .Hangup
+    }
+    if t.pending.len() == 0 {
+        t.pending_at = std.sys.Clock.now()
+    }
+    let view = buf.view_of()
+    let i = 0
+    while i < view.len() {
+        t.pending.push(view[i])
+        i += 1
+    }
+    .Got
+}
+
+@derive(Copy)
+priv enum Decoded {
+    Empty
+    Incomplete
+    One { key: Key, used: u64 }
+}
+
+priv fn utf8_width(b: u8) -> u64 {
+    if b >= 0xC2 && b <= 0xDF {
+        return 2
+    }
+    if b >= 0xE0 && b <= 0xEF {
+        return 3
+    }
+    if b >= 0xF0 && b <= 0xF4 {
+        return 4
+    }
+    0
+}
+
+priv fn csi_number(bytes: Vec<u8>, start: u64, end: u64) -> u64 {
+    let value: u64 = 0
+    let i = start
+    while i < end {
+        let b = bytes[i]
+        if b >= 48 && b <= 57 {
+            value = value * 10 + (b - 48).to_u64()
+            i += 1
+        } else {
+            break
+        }
+    }
+    value
+}
+
+priv fn csi_key(bytes: Vec<u8>, last: u8, end: u64) -> Key {
+    if last == 65 { return .Up }
+    if last == 66 { return .Down }
+    if last == 67 { return .Right }
+    if last == 68 { return .Left }
+    if last == 72 { return .Home }
+    if last == 70 { return .End }
+    if last == 90 { return .BackTab }
+    if last == 126 {
+        let num = csi_number(bytes, 2, end)
+        if num == 1 || num == 7 { return .Home }
+        if num == 4 || num == 8 { return .End }
+        if num == 2 { return .Insert }
+        if num == 3 { return .Delete }
+        if num == 5 { return .PageUp }
+        if num == 6 { return .PageDown }
+    }
+    .Unknown
+}
+
+priv fn ss3_key(last: u8) -> Key {
+    if last == 65 { return .Up }
+    if last == 66 { return .Down }
+    if last == 67 { return .Right }
+    if last == 68 { return .Left }
+    if last == 72 { return .Home }
+    if last == 70 { return .End }
+    if last == 80 { return .PageUp }
+    if last == 81 { return .PageDown }
+    if last == 82 { return .Insert }
+    if last == 83 { return .Delete }
+    .Unknown
+}
+
+priv fn decode_key(bytes: Vec<u8>, flush: bool) -> Decoded {
+    let n = bytes.len()
+    if n == 0 {
+        return .Empty
+    }
+    let b0 = bytes[0]
+    if b0 == 27 {
+        if n == 1 {
+            if flush {
+                return .One { key: .Escape, used: 1 }
+            }
+            return .Incomplete
+        }
+        let b1 = bytes[1]
+        if b1 == 91 {
+            let i: u64 = 2
+            while i < n {
+                let b = bytes[i]
+                if b >= 0x40 && b <= 0x7e {
+                    let key = csi_key(bytes, b, i)
+                    return .One { key: key, used: i + 1 }
+                }
+                if b >= 0x20 && b <= 0x3f {
+                    i += 1
+                } else {
+                    return .One { key: .Unknown, used: i + 1 }
+                }
+            }
+            if flush {
+                return .One { key: .Unknown, used: n }
+            }
+            return .Incomplete
+        }
+        if b1 == 79 {
+            if n == 2 {
+                if flush {
+                    return .One { key: .Unknown, used: 2 }
+                }
+                return .Incomplete
+            }
+            let key = ss3_key(bytes[2])
+            return .One { key: key, used: 3 }
+        }
+        return .One { key: .Escape, used: 1 }
+    }
+    if b0 == 0x03 { return .One { key: .CtrlC, used: 1 } }
+    if b0 == 0x04 { return .One { key: .CtrlD, used: 1 } }
+    if b0 == 0x0c { return .One { key: .CtrlL, used: 1 } }
+    if b0 == 0x1a { return .One { key: .CtrlZ, used: 1 } }
+    if b0 == 0x15 { return .One { key: .CtrlU, used: 1 } }
+    if b0 == 0x17 { return .One { key: .CtrlW, used: 1 } }
+    if b0 == 0x7f || b0 == 0x08 { return .One { key: .Backspace, used: 1 } }
+    if b0 == 0x0d || b0 == 0x0a { return .One { key: .Enter, used: 1 } }
+    if b0 == 0x09 { return .One { key: .Tab, used: 1 } }
+    if b0 >= 0x20 && b0 <= 0x7e {
+        return .One { key: .Char(b0.to_u32()), used: 1 }
+    }
+    if b0 < 0x20 || b0 == 0x7f {
+        return .One { key: .Unknown, used: 1 }
+    }
+    let width = utf8_width(b0)
+    if width == 0 {
+        return .One { key: .Char(0xFFFD), used: 1 }
+    }
+    if n < width {
+        if flush {
+            return .One { key: .Char(0xFFFD), used: 1 }
+        }
+        return .Incomplete
+    }
+    let piece = bytes.slice(0, width)
+    let text = try {
+        std.text.from_utf8(piece)?
+    } catch {
+        std.Malformed { .. } => return .One { key: .Char(0xFFFD), used: 1 },
+    }
+    let decoded = std.text.decode_char(text, 0)
+    .One { key: .Char(decoded.c), used: width }
+}
+
+priv fn drop_front(mut pending: Vec<u8>, used: u64) {
+    if used >= pending.len() {
+        pending.clear()
+        return
+    }
+    let rest: Vec<u8> = []
+    let i = used
+    while i < pending.len() {
+        rest.push(pending[i])
+        i += 1
+    }
+    pending.clear()
+    let j = 0
+    while j < rest.len() {
+        pending.push(rest[j])
+        j += 1
+    }
+}
+
+/// Wait up to `timeout_ms` for one input, resize, signal or hangup event.
+/// Resize is checked at least every `RESIZE_TICK_NS` even while blocked.
+pub fn Terminal.poll(mut t: Terminal, timeout_ms: u64) -> TerminalEvent needs { std.sys.Tty, std.sys.Stdio, std.sys.Signals, std.sys.Poll, std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    let extra = if timeout_ms > std.u64.MAX / 1_000_000 { std.u64.MAX } else { timeout_ms * 1_000_000 }
+    let deadline = if start > std.u64.MAX - extra { std.u64.MAX } else { start + extra }
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        if query_size() is .Some(size) {
+            if size.cols != t.cols || size.rows != t.rows {
+                t.cols = size.cols
+                t.rows = size.rows
+                return .Resize(size)
+            }
+        }
+        match recv_signal(t.watcher) {
+            .Some(signal) => return .Signal(signal),
+            .None => {}
+        }
+        let now = std.sys.Clock.now()
+        if t.pending.len() > 0 {
+            let elapsed = if now >= t.pending_at { now - t.pending_at } else { 0 }
+            let flush = elapsed >= ESCAPE_TIMEOUT_NS
+            match decode_key(t.pending, flush) {
+                .One { key, used } => {
+                    drop_front(mut t.pending, used)
+                    if t.pending.len() == 0 {
+                        t.pending_at = 0
+                    }
+                    return .Key(key)
+                }
+                .Incomplete => {}
+                .Empty => {}
+            }
+        }
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            if t.pending.len() > 0 {
+                let elapsed = if now >= t.pending_at { now - t.pending_at } else { 0 }
+                if timeout_ms > 0 || elapsed >= ESCAPE_TIMEOUT_NS {
+                    match decode_key(t.pending, true) {
+                        .One { key, used } => {
+                            drop_front(mut t.pending, used)
+                            if t.pending.len() == 0 {
+                                t.pending_at = 0
+                            }
+                            return .Key(key)
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            return .None
+        }
+        let wait_ns = deadline - now
+        if wait_ns > RESIZE_TICK_NS {
+            wait_ns = RESIZE_TICK_NS
+        }
+        if t.pending.len() > 0 {
+            let elapsed = if now >= t.pending_at { now - t.pending_at } else { 0 }
+            if elapsed < ESCAPE_TIMEOUT_NS {
+                let remain = ESCAPE_TIMEOUT_NS - elapsed
+                if remain < wait_ns {
+                    wait_ns = remain
+                }
+            }
+        }
+        if wait_ns > 0 {
+            let got = try {
+                std.sys.Poll.wait(mut t.poller, mut events, .Some(wait_ns))?
+            } catch {
+                std.sys.IoError { .. } => return .Failure,
+            }
+            if got > 0 {
+                let wants_read = false
+                let saw_hangup = false
+                for ev in events {
+                    if ev.token.raw == TOKEN_INPUT {
+                        if ev.readable {
+                            wants_read = true
+                        }
+                        if ev.hangup || ev.error {
+                            saw_hangup = true
+                        }
+                    }
+                }
+                if wants_read {
+                    match read_chunk(mut t) {
+                        .Got => {}
+                        .NoData => {}
+                        .Hangup => return .Hangup,
+                    }
+                } else if saw_hangup {
+                    return .Hangup
+                }
+            }
+        }
+    }
+}
+
+test "enter and leave sequences reset style, cursor and screen" {
+    let enter = enter_screen_sequence()
+    let leave = leave_screen_sequence()
+    let e = std.text.from_scalar(27)
+    assert enter.contains("${e}[?1049h")
+    assert enter.contains("${e}[?25l")
+    assert leave.contains("${e}[0m")
+    assert leave.contains("${e}[?25h")
+    assert leave.contains("${e}[?1049l")
+    assert leave.starts_with("${e}[0m")
+}
+
+priv fn bytes_of(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i = 0
+    while i < text.len() {
+        out.push(text.byte(i))
+        i += 1
+    }
+    out
+}
+
+test "decode ascii and control keys" {
+    match decode_key(bytes_of("q"), false) {
+        .One { key, used } => {
+            assert key == .Char(113)
+            assert used == 1
+        }
+        _ => assert false,
+    }
+    match decode_key(bytes_of("\x03"), false) {
+        .One { key, used } => {
+            assert key == .CtrlC
+            assert used == 1
+        }
+        _ => assert false,
+    }
+    match decode_key(bytes_of("\r"), false) {
+        .One { key, used } => {
+            assert key == .Enter
+            assert used == 1
+        }
+        _ => assert false,
+    }
+    match decode_key(bytes_of("\x7f"), false) {
+        .One { key, used } => {
+            assert key == .Backspace
+            assert used == 1
+        }
+        _ => assert false,
+    }
+    match decode_key(bytes_of("\t"), false) {
+        .One { key, used } => {
+            assert key == .Tab
+            assert used == 1
+        }
+        _ => assert false,
+    }
+}
+
+test "decode csi and ss3 keys" {
+    match decode_key(bytes_of("\x1b[A"), false) {
+        .One { key, used } => {
+            assert key == .Up
+            assert used == 3
+        }
+        _ => assert false,
+    }
+    match decode_key(bytes_of("\x1b[Z"), false) {
+        .One { key, used } => {
+            assert key == .BackTab
+            assert used == 3
+        }
+        _ => assert false,
+    }
+    match decode_key(bytes_of("\x1b[5~"), false) {
+        .One { key, used } => {
+            assert key == .PageUp
+            assert used == 4
+        }
+        _ => assert false,
+    }
+    match decode_key(bytes_of("\x1b[3~"), false) {
+        .One { key, used } => {
+            assert key == .Delete
+            assert used == 4
+        }
+        _ => assert false,
+    }
+    match decode_key(bytes_of("\x1bOA"), false) {
+        .One { key, used } => {
+            assert key == .Up
+            assert used == 3
+        }
+        _ => assert false,
+    }
+}
+
+test "incomplete escape and utf8 wait, then flush" {
+    match decode_key(bytes_of("\x1b"), false) {
+        .Incomplete => {}
+        _ => assert false,
+    }
+    match decode_key(bytes_of("\x1b"), true) {
+        .One { key, used } => {
+            assert key == .Escape
+            assert used == 1
+        }
+        _ => assert false,
+    }
+    let partial: Vec<u8> = [0xc3]
+    match decode_key(partial, false) {
+        .Incomplete => {}
+        _ => assert false,
+    }
+    let pair: Vec<u8> = [0xc3, 0xa9]
+    match decode_key(pair, false) {
+        .One { key, used } => {
+            assert key == .Char(0xe9)
+            assert used == 2
+        }
+        _ => assert false,
+    }
+    let invalid: Vec<u8> = [0xff]
+    match decode_key(invalid, false) {
+        .One { key, used } => {
+            assert key == .Char(0xfffd)
+            assert used == 1
+        }
+        _ => assert false,
+    }
+}
+
+test "usable terminal requires both ttys and non-dumb TERM" {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+        std.sys.Env.Test.set("TERM", "xterm-256color")
+        std.sys.Stdio.Capture.set_tty(true)
+        assert usable_terminal()
+        std.sys.Stdio.Capture.set_tty(false)
+        assert !usable_terminal()
+        std.sys.Stdio.Capture.set_tty(true)
+        std.sys.Env.Test.set("TERM", "dumb")
+        assert !usable_terminal()
+    }
+}

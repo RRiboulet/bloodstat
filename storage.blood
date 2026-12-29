@@ -1,0 +1,756 @@
+/// Storage acquisition, delta math and plain report helpers.
+///
+/// Policy:
+/// - Capacities come from fixed-argument `df -Pk` (POSIX one-line rows, 1024-byte
+///   blocks), enriched with source and filesystem type metadata from `/proc/mounts`.
+///   The `df` Capacity column is ignored: pressure is
+///   `used / (used + available) * 100` using unprivileged available space before
+///   rounding, so reserved blocks are respected and a full mount is 100%. A zero
+///   denominator yields no pressure instead of 0%.
+/// - `/dev/`-backed mounts and `/` from `/proc/mounts` that `df` does not report
+///   stay listed as unavailable with no capacities, and a missing or failed `df`
+///   makes the mount source unavailable rather than a successful empty list.
+/// - Throughput comes from `/proc/diskstats` sector deltas times 512 bytes divided
+///   by monotonic elapsed seconds. Only whole block devices are retained, so a disk
+///   and its partitions are never summed. Stacked/virtual whole devices (`dm-*`,
+///   `md*`) are reported as separate identities and never aggregated with backing
+///   disks; pseudo `loop`, `ram`, `zram` and `fd` devices are omitted. Missing
+///   baselines, zero elapsed time and counter resets produce `None`, never zero or
+///   a spike.
+namespace main
+
+pub const STORAGE_SECTOR_BYTES: u64 = 512
+pub const STORAGE_COMMAND_TIMEOUT_NS: u64 = 1_500_000_000
+
+pub struct StorageMount {
+    pub source: str
+    pub mount_point: str
+    pub fs_type: str
+    pub total_bytes: Option<u64>
+    pub used_bytes: Option<u64>
+    pub available_bytes: Option<u64>
+    pub status: SourceStatus
+}
+
+pub struct StorageDevice {
+    pub name: str
+    pub read_bytes_per_second: Option<f64>
+    pub write_bytes_per_second: Option<f64>
+}
+
+pub struct StorageDiskCounters {
+    pub name: str
+    pub read_sectors: u64
+    pub write_sectors: u64
+}
+
+pub struct StorageMetrics {
+    pub mounts_status: SourceStatus
+    pub mounts_captured_ns: Option<u64>
+    pub mounts_reason: Option<str>
+    pub mounts: Vec<StorageMount>
+    pub devices_status: SourceStatus
+    pub devices_captured_ns: Option<u64>
+    pub devices_reason: Option<str>
+    pub devices: Vec<StorageDevice>
+}
+
+pub struct StorageCollector {
+    prev_ns: Option<u64>
+    prev_devices: Vec<StorageDiskCounters>
+}
+
+pub fn StorageCollector.new() -> StorageCollector {
+    StorageCollector { prev_ns: .None, prev_devices: [] }
+}
+
+priv fn storage_read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn storage_parse_u64(text: str) -> Option<u64> {
+    try {
+        .Some(std.num.parse_u64(text)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow {} => .None,
+    }
+}
+
+priv fn storage_kb_to_bytes(kb: u64) -> Option<u64> {
+    if kb > std.u64.MAX / 1024 {
+        return .None
+    }
+    .Some(kb * 1024)
+}
+
+/// Decode the octal path escapes used by `/proc/mounts` for space and separators.
+priv fn storage_unescape_mount(text: str) -> str {
+    let a = text.replace("\\040", " ")
+    let b = a.replace("\\011", " ")
+    let c = b.replace("\\012", " ")
+    c.replace("\\134", "\\")
+}
+
+pub fn storage_parse_df(text: str) -> Vec<StorageMount> {
+    let rows: Vec<StorageMount> = []
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() || trimmed.starts_with("Filesystem") {
+            continue
+        }
+        let fields = trimmed.split_whitespace()
+        if fields.len() < 6 {
+            continue
+        }
+        let .Some(blocks) = storage_parse_u64(fields[1]) else { continue }
+        let .Some(used_kb) = storage_parse_u64(fields[2]) else { continue }
+        let .Some(avail_kb) = storage_parse_u64(fields[3]) else { continue }
+        let .Some(total_bytes) = storage_kb_to_bytes(blocks) else { continue }
+        let .Some(used_bytes) = storage_kb_to_bytes(used_kb) else { continue }
+        let .Some(available_bytes) = storage_kb_to_bytes(avail_kb) else { continue }
+        let mount_point = ""
+        let i = 5u64
+        while i < fields.len() {
+            if i > 5 {
+                mount_point.push(" ")
+            }
+            mount_point.push(fields[i])
+            i += 1
+        }
+        let source = storage_unescape_mount(fields[0])
+        let mount = storage_unescape_mount(mount_point)
+        let mount_clean = sanitize(mount)
+        if mount_clean.is_empty() {
+            continue
+        }
+        rows.push(StorageMount {
+            source: sanitize(source),
+            mount_point: mount_clean,
+            fs_type: "",
+            total_bytes: .Some(total_bytes),
+            used_bytes: .Some(used_bytes),
+            available_bytes: .Some(available_bytes),
+            status: .Ok,
+        })
+    }
+    rows
+}
+
+pub fn storage_parse_mounts(text: str) -> Vec<StorageMount> {
+    let rows: Vec<StorageMount> = []
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() || trimmed.starts_with("#") {
+            continue
+        }
+        let fields = trimmed.split_whitespace()
+        if fields.len() < 3 {
+            continue
+        }
+        let mount_point = sanitize(storage_unescape_mount(fields[1]))
+        if mount_point.is_empty() {
+            continue
+        }
+        rows.push(StorageMount {
+            source: sanitize(storage_unescape_mount(fields[0])),
+            mount_point: mount_point,
+            fs_type: sanitize(fields[2]),
+            total_bytes: .None,
+            used_bytes: .None,
+            available_bytes: .None,
+            status: .Unavailable,
+        })
+    }
+    rows
+}
+
+priv fn storage_lookup_fs_type(mounts: Vec<StorageMount>, mount_point: str) -> str {
+    for m in mounts {
+        if m.mount_point == mount_point {
+            return m.fs_type.clone()
+        }
+    }
+    ""
+}
+
+priv fn storage_has_mount(mounts: Vec<StorageMount>, mount_point: str) -> bool {
+    for m in mounts {
+        if m.mount_point == mount_point {
+            return true
+        }
+    }
+    false
+}
+
+priv fn storage_is_backing_mount(m: StorageMount) -> bool {
+    m.source.starts_with("/dev/") || m.mount_point == "/"
+}
+
+priv fn storage_compare_mounts(a: StorageMount, b: StorageMount) -> std.Ordering {
+    if a.mount_point == "/" && b.mount_point == "/" {
+        return a.source.cmp(b.source)
+    }
+    if a.mount_point == "/" {
+        return .Less
+    }
+    if b.mount_point == "/" {
+        return .Greater
+    }
+    match a.mount_point.cmp(b.mount_point) {
+        .Equal => a.source.cmp(b.source),
+        o => o,
+    }
+}
+
+/// Merge `df` capacity rows with `/proc/mounts` metadata. A failed `df` still leaves
+/// root and `/dev/` mounts visible as unavailable instead of silently missing.
+pub fn storage_merge_mounts(meta: Vec<StorageMount>, df_rows: Vec<StorageMount>, df_ok: bool) -> Vec<StorageMount> {
+    let merged: Vec<StorageMount> = []
+    if df_ok {
+        for row in df_rows {
+            let fs_type = storage_lookup_fs_type(meta, row.mount_point)
+            merged.push(StorageMount {
+                source: row.source.clone(),
+                mount_point: row.mount_point.clone(),
+                fs_type: fs_type,
+                total_bytes: row.total_bytes,
+                used_bytes: row.used_bytes,
+                available_bytes: row.available_bytes,
+                status: .Ok,
+            })
+        }
+    }
+    for m in meta {
+        if storage_is_backing_mount(m) && !storage_has_mount(merged, m.mount_point) {
+            merged.push(m.clone())
+        }
+    }
+    merged.sort_by { a, b => storage_compare_mounts(a, b) }
+    merged
+}
+
+/// Pressure uses unprivileged available space: used / (used + available). A full
+/// filesystem is 100%, while a zero denominator has no defined value.
+pub fn storage_pressure_percent(m: StorageMount) -> Option<f64> {
+    let .Some(used) = m.used_bytes else { return .None }
+    let .Some(available) = m.available_bytes else { return .None }
+    if used == 0 && available == 0 {
+        return .None
+    }
+    let denom = used.to_f64() + available.to_f64()
+    if denom == 0.0 {
+        return .None
+    }
+    .Some(std.num.clamp((used.to_f64() * 100.0) / denom, 0.0, 100.0))
+}
+
+/// Parse `/proc/diskstats`: sectors read are field 6, sectors written field 10.
+pub fn storage_parse_diskstats(text: str) -> Vec<StorageDiskCounters> {
+    let devices: Vec<StorageDiskCounters> = []
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        let fields = trimmed.split_whitespace()
+        if fields.len() < 10 {
+            continue
+        }
+        let name = sanitize(fields[2])
+        if name.is_empty() {
+            continue
+        }
+        let .Some(read_sectors) = storage_parse_u64(fields[5]) else { continue }
+        let .Some(write_sectors) = storage_parse_u64(fields[9]) else { continue }
+        devices.push(StorageDiskCounters {
+            name: name,
+            read_sectors: read_sectors,
+            write_sectors: write_sectors,
+        })
+    }
+    devices
+}
+
+priv fn storage_trailing_digits(name: str) -> u64 {
+    let n = name.len()
+    let count = 0u64
+    while count < n {
+        let b = name.byte(n - 1 - count)
+        if b < 48 || b > 57 {
+            break
+        }
+        count += 1
+    }
+    count
+}
+
+/// Whole-device families whose names legitimately end in digits (`nvme0n1`,
+/// `mmcblk0`, `md0`, `dm-0`, `loop0`). Partitions use a `pN` suffix or are
+/// classic `sd*`/`vd*`/`hd*` names with trailing digits.
+pub fn storage_is_partition_name(name: str) -> bool {
+    if name.is_empty() {
+        return false
+    }
+    let digits = storage_trailing_digits(name)
+    if digits == 0 {
+        return false
+    }
+    let p_index = name.len() - digits - 1
+    if name.byte(p_index) == 112 && p_index > 0 {
+        let before = name.byte(p_index - 1)
+        if before >= 48 && before <= 57 {
+            return true
+        }
+    }
+    if name.starts_with("nvme") ||
+        name.starts_with("mmcblk") ||
+        name.starts_with("loop") ||
+        name.starts_with("ram") ||
+        name.starts_with("zram") ||
+        name.starts_with("md") ||
+        name.starts_with("dm-") ||
+        name.starts_with("sr") ||
+        name.starts_with("fd") ||
+        name.starts_with("nbd") ||
+        name.starts_with("rbd") {
+        return false
+    }
+    true
+}
+
+priv fn storage_is_pseudo_device(name: str) -> bool {
+    name.starts_with("loop") ||
+        name.starts_with("ram") ||
+        name.starts_with("zram") ||
+        name.starts_with("fd") ||
+        name.starts_with("sr")
+}
+
+pub fn storage_is_tracked_device(name: str) -> bool {
+    !name.is_empty() && !storage_is_pseudo_device(name) && !storage_is_partition_name(name)
+}
+
+pub fn storage_filter_counters(counters: Vec<StorageDiskCounters>) -> Vec<StorageDiskCounters> {
+    let kept: Vec<StorageDiskCounters> = []
+    for d in counters {
+        if storage_is_tracked_device(d.name) {
+            kept.push(StorageDiskCounters {
+                name: d.name.clone(),
+                read_sectors: d.read_sectors,
+                write_sectors: d.write_sectors,
+            })
+        }
+    }
+    kept
+}
+
+/// Bytes/second from a sector counter delta, keeping resets and zero intervals as
+/// unavailable instead of reporting zero activity or a spike.
+pub fn storage_rate_bps(previous_sectors: u64, current_sectors: u64, elapsed_ns: u64) -> Option<f64> {
+    if elapsed_ns == 0 || current_sectors < previous_sectors {
+        return .None
+    }
+    let delta = current_sectors - previous_sectors
+    let bytes = delta.to_f64() * STORAGE_SECTOR_BYTES.to_f64()
+    let seconds = elapsed_ns.to_f64() / 1_000_000_000.0
+    if seconds <= 0.0 {
+        return .None
+    }
+    .Some(bytes / seconds)
+}
+
+priv fn storage_previous_sectors(previous: Vec<StorageDiskCounters>, name: str) -> Option<(u64, u64)> {
+    for p in previous {
+        if p.name == name {
+            return .Some((p.read_sectors, p.write_sectors))
+        }
+    }
+    .None
+}
+
+pub fn storage_compute_rates(
+    previous: Vec<StorageDiskCounters>,
+    current: Vec<StorageDiskCounters>,
+    elapsed_ns: u64
+) -> Vec<StorageDevice> {
+    let devices: Vec<StorageDevice> = []
+    for cur in current {
+        let previous_pair = storage_previous_sectors(previous, cur.name)
+        let read_rate: Option<f64> = .None
+        let write_rate: Option<f64> = .None
+        if previous_pair is .Some(pair) {
+            read_rate = storage_rate_bps(pair.0, cur.read_sectors, elapsed_ns)
+            write_rate = storage_rate_bps(pair.1, cur.write_sectors, elapsed_ns)
+        }
+        devices.push(StorageDevice {
+            name: cur.name.clone(),
+            read_bytes_per_second: read_rate,
+            write_bytes_per_second: write_rate,
+        })
+    }
+    devices
+}
+
+priv fn storage_exit_ok(exit: std.sys.Exit) -> bool {
+    match exit {
+        .Code { code } => code == 0,
+        _ => false,
+    }
+}
+
+priv fn storage_read_df() -> Option<Vec<StorageMount>> needs { std.sys.Process } {
+    let cmd = std.sys.command("df")
+    std.sys.arg(mut cmd, "-P")
+    std.sys.arg(mut cmd, "-k")
+    std.sys.timeout(mut cmd, STORAGE_COMMAND_TIMEOUT_NS)
+    let out: Option<std.sys.Output> = try {
+        .Some(std.sys.Process.run_status(cmd)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(o) = out else { return .None }
+    if !storage_exit_ok(o.status) {
+        return .None
+    }
+    .Some(storage_parse_df(o.stdout))
+}
+
+/// Read mounts and disk throughput once, updating the collector's baseline.
+pub fn StorageCollector.collect(mut c: StorageCollector, now_ns: u64) -> StorageMetrics needs { std.sys.Fs, std.sys.Process } {
+    let meta_text = storage_read_text_opt("/proc/mounts")
+    let meta_ok = meta_text.is_some()
+    let meta = match meta_text {
+        .Some(text) => storage_parse_mounts(text),
+        .None => [],
+    }
+    let df_opt = storage_read_df()
+    let df_ok = df_opt.is_some()
+    let df_rows = match df_opt {
+        .Some(rows) => rows,
+        .None => [],
+    }
+    let mounts = storage_merge_mounts(meta, df_rows, df_ok)
+    let mounts_status: SourceStatus = if df_ok { .Ok } else { .Unavailable }
+    let mounts_reason: Option<str> = if df_ok {
+        .None
+    } else if meta_ok {
+        .Some("df_unavailable")
+    } else {
+        .Some("mounts_unavailable")
+    }
+    let mounts_captured_ns: Option<u64> = if df_ok { .Some(now_ns) } else { .None }
+
+    let disk_text = storage_read_text_opt("/proc/diskstats")
+    let devices: Vec<StorageDevice> = []
+    let devices_status: SourceStatus = .Unavailable
+    let devices_captured_ns: Option<u64> = .None
+    let devices_reason: Option<str> = .Some("diskstats_unavailable")
+    if disk_text is .Some(text) {
+        let current = storage_filter_counters(storage_parse_diskstats(text))
+        let elapsed: u64 = match c.prev_ns {
+            .Some(prev_ns) => if now_ns > prev_ns { now_ns - prev_ns } else { 0 },
+            .None => 0,
+        }
+        let rates = storage_compute_rates(c.prev_devices, current, elapsed)
+        for rate in move rates {
+            devices.push(rate)
+        }
+        let update_baseline = match c.prev_ns {
+            .Some(prev_ns) => now_ns > prev_ns,
+            .None => true,
+        }
+        if update_baseline {
+            c.prev_ns = .Some(now_ns)
+            c.prev_devices = current
+        }
+        devices_status = .Ok
+        devices_captured_ns = .Some(now_ns)
+        devices_reason = .None
+    } else {
+        c.prev_ns = .None
+        c.prev_devices = []
+    }
+
+    StorageMetrics {
+        mounts_status: mounts_status,
+        mounts_captured_ns: mounts_captured_ns,
+        mounts_reason: mounts_reason,
+        mounts: mounts,
+        devices_status: devices_status,
+        devices_captured_ns: devices_captured_ns,
+        devices_reason: devices_reason,
+        devices: devices,
+    }
+}
+
+priv fn storage_status_name(status: SourceStatus) -> str {
+    match status {
+        .Collecting => "collecting",
+        .Ok => "ok",
+        .Stale => "stale",
+        .Unavailable => "unavailable",
+        .Disabled => "disabled",
+    }
+}
+
+priv fn storage_fmt_bytes(bytes: u64) -> str {
+    let b = bytes.to_f64()
+    if b >= 1_073_741_824.0 {
+        let tenths = (b * 10.0 / 1_073_741_824.0 + 0.5).to_u64()
+        "${tenths / 10}.${tenths % 10} GiB"
+    } else if b >= 1_048_576.0 {
+        let tenths = (b * 10.0 / 1_048_576.0 + 0.5).to_u64()
+        "${tenths / 10}.${tenths % 10} MiB"
+    } else if b >= 1024.0 {
+        let tenths = (b * 10.0 / 1024.0 + 0.5).to_u64()
+        "${tenths / 10}.${tenths % 10} KiB"
+    } else {
+        "${bytes} B"
+    }
+}
+
+priv fn storage_fmt_opt_bytes(bytes: Option<u64>) -> str {
+    match bytes {
+        .Some(v) => storage_fmt_bytes(v),
+        .None => "n/a",
+    }
+}
+
+priv fn storage_fmt_percent(pct: Option<f64>) -> str {
+    match pct {
+        .Some(v) if std.f64.is_finite(v) => {
+            let tenths = (v * 10.0 + 0.5).to_u64()
+            "${tenths / 10}.${tenths % 10}%"
+        }
+        _ => "n/a",
+    }
+}
+
+priv fn storage_fmt_rate(rate: Option<f64>) -> str {
+    match rate {
+        .Some(v) if std.f64.is_finite(v) && v >= 0.0 => {
+            if v >= 1_073_741_824.0 {
+                let tenths = (v * 10.0 / 1_073_741_824.0 + 0.5).to_u64()
+                "${tenths / 10}.${tenths % 10} GiB/s"
+            } else if v >= 1_048_576.0 {
+                let tenths = (v * 10.0 / 1_048_576.0 + 0.5).to_u64()
+                "${tenths / 10}.${tenths % 10} MiB/s"
+            } else if v >= 1024.0 {
+                let tenths = (v * 10.0 / 1024.0 + 0.5).to_u64()
+                "${tenths / 10}.${tenths % 10} KiB/s"
+            } else {
+                let rounded = (v + 0.5).to_u64()
+                "${rounded} B/s"
+            }
+        }
+        _ => "n/a",
+    }
+}
+
+/// Self-contained plain-text report fragment (no ANSI, sanitized external text).
+pub fn storage_plain_report(m: StorageMetrics) -> str {
+    let out = "Storage\n"
+    out.push("Filesystems: ${storage_status_name(m.mounts_status)}\n")
+    if m.mounts_reason is .Some(reason) {
+        out.push("  reason: ${sanitize(reason)}\n")
+    }
+    if m.mounts.is_empty() {
+        if m.mounts_status is .Ok {
+            out.push("  no mounted filesystems reported\n")
+        }
+    } else {
+        for mount in m.mounts {
+            out.push("  ${sanitize(mount.mount_point)}")
+            if !mount.fs_type.is_empty() {
+                out.push(" [${sanitize(mount.fs_type)}]")
+            }
+            if mount.status is .Ok {
+                out.push(": ")
+                out.push("${storage_fmt_opt_bytes(mount.used_bytes)} used, ")
+                out.push("${storage_fmt_opt_bytes(mount.available_bytes)} available, ")
+                out.push("${storage_fmt_opt_bytes(mount.total_bytes)} total, ")
+                out.push("${storage_fmt_percent(storage_pressure_percent(mount))}")
+            } else {
+                out.push(": unavailable")
+            }
+            out.push("\n")
+        }
+    }
+    out.push("Disk throughput: ${storage_status_name(m.devices_status)}\n")
+    if m.devices_reason is .Some(reason) {
+        out.push("  reason: ${sanitize(reason)}\n")
+    }
+    if m.devices.is_empty() {
+        if m.devices_status is .Ok {
+            out.push("  no block devices reported\n")
+        }
+    } else {
+        for device in m.devices {
+            out.push("  ${sanitize(device.name)}: read ")
+            out.push("${storage_fmt_rate(device.read_bytes_per_second)}")
+            out.push(", write ")
+            out.push("${storage_fmt_rate(device.write_bytes_per_second)}\n")
+        }
+    }
+    out
+}
+
+priv fn storage_fixture_mount(point: str, used: u64, avail: u64) -> StorageMount {
+    StorageMount {
+        source: "/dev/test",
+        mount_point: point.clone(),
+        fs_type: "ext4",
+        total_bytes: .Some(used + avail),
+        used_bytes: .Some(used),
+        available_bytes: .Some(avail),
+        status: .Ok,
+    }
+}
+
+test "storage df parsing preserves reserved blocks, full mounts and mount paths with spaces" {
+    let text = "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/sda1 1000 750 150 84% /\n/dev/sdb1 100 100 0 100% /full\n/dev/sdc1 500 100 400 20% /mnt/my\\040disk\n"
+    let rows = storage_parse_df(text)
+    assert rows.len() == 3
+    assert rows[0].mount_point == "/"
+    assert rows[0].total_bytes == .Some(1_024_000)
+    assert rows[0].used_bytes == .Some(768_000)
+    assert rows[0].available_bytes == .Some(153_600)
+    let p = storage_pressure_percent(rows[0]) ?? -1.0
+    assert p > 83.3 && p < 83.4
+    assert storage_pressure_percent(rows[1]) == .Some(100.0)
+    assert rows[2].mount_point == "/mnt/my disk"
+    assert storage_parse_df("Filesystem 1024-blocks Used Available Capacity Mounted on\n").is_empty()
+    assert storage_parse_df("not a df row\n/dev/sda1 bad 1 1 1% /\n").is_empty()
+    let zero = StorageMount {
+        source: "x",
+        mount_point: "/zero",
+        fs_type: "",
+        total_bytes: .Some(0),
+        used_bytes: .Some(0),
+        available_bytes: .Some(0),
+        status: .Ok,
+    }
+    assert storage_pressure_percent(zero).is_none()
+}
+
+test "mount merging keeps root first, distinct mounts and unavailable mounts explicit" {
+    let meta_text = "/dev/sda1 / ext4 rw 0 0\n/dev/sdb1 /mnt ext4 rw 0 0\nproc /proc proc rw 0 0\n/dev/sdc1 /denied xfs ro 0 0\n"
+    let meta = storage_parse_mounts(meta_text)
+    let df_text = "Filesystem 1024-blocks Used Available Capacity Mounted on\ntmpfs 100 1 99 1% /run\n/dev/sda1 1000 500 500 50% /\n"
+    let df_rows = storage_parse_df(df_text)
+    let merged = storage_merge_mounts(meta, df_rows, true)
+    assert merged.len() == 4
+    assert merged[0].mount_point == "/"
+    assert merged[0].fs_type == "ext4"
+    assert merged[1].mount_point == "/denied"
+    assert merged[1].status is .Unavailable && merged[1].used_bytes.is_none()
+    assert merged[2].mount_point == "/mnt"
+    assert merged[3].mount_point == "/run"
+    assert !storage_has_mount(merged, "/proc")
+
+    let absent_meta = storage_parse_mounts("/dev/sda1 / ext4 rw 0 0\n/dev/sdb1 /mnt ext4 rw 0 0\n")
+    let absent = storage_merge_mounts(absent_meta, [], false)
+    assert absent.len() == 2
+    assert absent[0].mount_point == "/"
+    assert absent[0].status is .Unavailable
+    assert absent[0].total_bytes.is_none()
+    assert absent[1].mount_point == "/mnt"
+}
+
+test "diskstats rates use 512 byte sectors and expose resets, gaps and zero elapsed" {
+    let prev_text = "   8 0 sda 10 0 100 0 20 0 200 0 0 0 0 0 0 0 0 0\n"
+    let cur_text = "   8 0 sda 11 0 108 0 20 0 200 0 0 0 0 0 0 0 0 0\n"
+    let prev = storage_parse_diskstats(prev_text)
+    let cur = storage_parse_diskstats(cur_text)
+    assert prev.len() == 1 && prev[0].read_sectors == 100 && prev[0].write_sectors == 200
+    let devices = storage_compute_rates(prev, cur, 2_000_000_000)
+    assert devices.len() == 1
+    assert devices[0].read_bytes_per_second == .Some(2048.0)
+    assert devices[0].write_bytes_per_second == .Some(0.0)
+
+    assert storage_rate_bps(100, 100, 0).is_none()
+    assert storage_rate_bps(100, 99, 2_000_000_000).is_none()
+    assert storage_rate_bps(5, 5, 2_000_000_000) == .Some(0.0)
+    let fresh = storage_compute_rates([], cur, 2_000_000_000)
+    assert fresh.len() == 1
+    assert fresh[0].read_bytes_per_second.is_none()
+    assert fresh[0].write_bytes_per_second.is_none()
+    let reset = storage_compute_rates(prev, storage_parse_diskstats(cur_text), 2_000_000_000)
+    assert reset.len() == 1
+    assert reset[0].write_bytes_per_second == .Some(0.0)
+    assert storage_parse_diskstats("bad\n8 0 sda 1 2\n").is_empty()
+}
+
+test "device policy excludes partitions and pseudo devices without summing stacked disks" {
+    assert !storage_is_partition_name("sda")
+    assert storage_is_partition_name("sda1")
+    assert storage_is_partition_name("sda16")
+    assert storage_is_partition_name("xvda2")
+    assert storage_is_partition_name("nvme0n1p1")
+    assert !storage_is_partition_name("nvme0n1")
+    assert storage_is_partition_name("mmcblk0p2")
+    assert !storage_is_partition_name("mmcblk0")
+    assert !storage_is_partition_name("dm-0")
+    assert !storage_is_partition_name("md0")
+    assert storage_is_tracked_device("sda")
+    assert storage_is_tracked_device("nvme0n1")
+    assert storage_is_tracked_device("dm-0")
+    assert storage_is_tracked_device("md0")
+    assert !storage_is_tracked_device("sda1")
+    assert !storage_is_tracked_device("loop0")
+    assert !storage_is_tracked_device("zram0")
+    assert !storage_is_tracked_device("ram1")
+
+    let counters = storage_parse_diskstats(
+        "8 0 sda 1 0 1 0 1 0 1 0 0 0 0\n8 1 sda1 1 0 2 0 1 0 3 0 0 0 0\n253 0 dm-0 1 0 4 0 1 0 5 0 0 0 0\n9 0 md0 1 0 6 0 1 0 7 0 0 0 0\n7 0 loop0 1 0 8 0 1 0 9 0 0 0 0\n"
+    )
+    let kept = storage_filter_counters(counters)
+    assert kept.len() == 3
+    assert kept[0].name == "sda"
+    assert kept[1].name == "dm-0"
+    assert kept[2].name == "md0"
+}
+
+test "storage plain report is sanitized, explicit and includes full mounts" {
+    let mounts: Vec<StorageMount> = [
+        storage_fixture_mount("/", 900, 0),
+        StorageMount {
+            source: "/dev/x",
+            mount_point: "/bad${std.text.from_scalar(27)}[31m",
+            fs_type: "xfs",
+            total_bytes: .None,
+            used_bytes: .None,
+            available_bytes: .None,
+            status: .Unavailable,
+        },
+    ]
+    let devices: Vec<StorageDevice> = [
+        StorageDevice {
+            name: "sda",
+            read_bytes_per_second: .Some(2048.0),
+            write_bytes_per_second: .None,
+        },
+    ]
+    let m = StorageMetrics {
+        mounts_status: .Ok,
+        mounts_captured_ns: .Some(10),
+        mounts_reason: .None,
+        mounts: mounts,
+        devices_status: .Ok,
+        devices_captured_ns: .Some(10),
+        devices_reason: .None,
+        devices: devices,
+    }
+    let text = storage_plain_report(m)
+    assert text.contains("100.0%")
+    assert text.contains("unavailable")
+    assert text.contains("2.0 KiB/s")
+    assert text.contains("n/a")
+    assert !text.contains(std.text.from_scalar(27))
+}

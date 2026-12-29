@@ -1,0 +1,895 @@
+/// bloodstat configuration: load, validate and merge optional monitoring settings.
+///
+/// The loader is read-only and never creates a configuration file. Precedence is:
+/// CLI overrides (applied by the caller) > optional TOML file > built-in defaults.
+/// Invalid settings fail with a safe `ConfigError` carrying the config path, line,
+/// offending key and a fixed reason; raw values are never stored or echoed.
+namespace main
+
+pub const REFRESH_DEFAULT_NS: i64 = 2_000_000_000
+pub const REFRESH_MIN_NS: i64 = 100_000_000
+pub const REFRESH_MAX_NS: i64 = 3_600_000_000_000
+
+pub const HISTORY_DEFAULT_NS: i64 = 300_000_000_000
+pub const HISTORY_1M_NS: i64 = 60_000_000_000
+pub const HISTORY_5M_NS: i64 = 300_000_000_000
+pub const HISTORY_15M_NS: i64 = 900_000_000_000
+
+pub const DISK_WARNING_DEFAULT: f64 = 80.0
+pub const DISK_CRITICAL_DEFAULT: f64 = 95.0
+pub const MEMORY_WARNING_DEFAULT: f64 = 15.0
+pub const MEMORY_CRITICAL_DEFAULT: f64 = 5.0
+pub const CPU_WARNING_DEFAULT: f64 = 90.0
+pub const CPU_CRITICAL_DEFAULT: f64 = 98.0
+
+@derive(Copy)
+pub enum DockerMode {
+    Auto,
+    Off,
+}
+
+@derive(Copy)
+pub struct Thresholds {
+    pub disk_warning: f64
+    pub disk_critical: f64
+    pub memory_available_warning: f64
+    pub memory_available_critical: f64
+    pub cpu_warning: f64
+    pub cpu_critical: f64
+}
+
+pub struct Config {
+    pub refresh_ns: i64
+    pub history_ns: i64
+    pub docker: DockerMode
+    pub thresholds: Thresholds
+}
+
+pub struct CliOverrides {
+    pub refresh: Option<str>
+    pub history: Option<str>
+    pub docker: Option<str>
+}
+
+@derive(Copy)
+pub enum ConfigErrorKind {
+    Unreadable,
+    MalformedLine,
+    UnknownSection,
+    UnknownKey,
+    DuplicateKey,
+    MissingValue,
+    WrongType,
+    InvalidDuration,
+    InvalidRetention,
+    InvalidDockerMode,
+    OutOfRange,
+    ThresholdOrder,
+}
+
+pub struct ConfigError {
+    pub kind: ConfigErrorKind
+    pub path: str
+    pub key: str
+    pub line: u64
+}
+
+@derive(Copy)
+priv enum Section {
+    Root,
+    General,
+    Collectors,
+    Thresholds,
+}
+
+pub fn default_config() -> Config {
+    Config {
+        refresh_ns: REFRESH_DEFAULT_NS,
+        history_ns: HISTORY_DEFAULT_NS,
+        docker: DockerMode.Auto,
+        thresholds: Thresholds {
+            disk_warning: DISK_WARNING_DEFAULT,
+            disk_critical: DISK_CRITICAL_DEFAULT,
+            memory_available_warning: MEMORY_WARNING_DEFAULT,
+            memory_available_critical: MEMORY_CRITICAL_DEFAULT,
+            cpu_warning: CPU_WARNING_DEFAULT,
+            cpu_critical: CPU_CRITICAL_DEFAULT,
+        },
+    }
+}
+
+pub fn empty_cli_overrides() -> CliOverrides {
+    CliOverrides { refresh: .None, history: .None, docker: .None }
+}
+
+pub fn parse_docker_mode(text: str) -> Option<DockerMode> {
+    if text == "auto" {
+        return .Some(DockerMode.Auto)
+    }
+    if text == "off" {
+        return .Some(DockerMode.Off)
+    }
+    .None
+}
+
+priv fn config_parse_u64(s: str) -> Option<u64> {
+    try {
+        .Some(std.num.parse_u64(s)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow {} => .None,
+    }
+}
+
+/// Parse a positive duration with an explicit `ms`, `s`, `m` or `h` suffix.
+/// Returns nanoseconds, or `None` for zero, negatives, missing/unknown units,
+/// fractional values and values that do not fit in `i64` nanoseconds.
+pub fn parse_duration_ns(text: str) -> Option<i64> {
+    if text.len() < 2 {
+        return .None
+    }
+    let unit_ns: u64 = 0
+    let digits_len: u64 = 0
+    if text.ends_with("ms") {
+        unit_ns = 1_000_000
+        digits_len = text.len() - 2
+    } else if text.ends_with("s") {
+        unit_ns = 1_000_000_000
+        digits_len = text.len() - 1
+    } else if text.ends_with("m") {
+        unit_ns = 60_000_000_000
+        digits_len = text.len() - 1
+    } else if text.ends_with("h") {
+        unit_ns = 3_600_000_000_000
+        digits_len = text.len() - 1
+    } else {
+        return .None
+    }
+    if digits_len == 0 {
+        return .None
+    }
+    let i = 0u64
+    while i < digits_len {
+        let c = text.byte(i)
+        if c < '0' || c > '9' {
+            return .None
+        }
+        i += 1
+    }
+    let digits: str = text[0..digits_len].clone()
+    let .Some(n) = config_parse_u64(digits) else { return .None }
+    if n == 0 {
+        return .None
+    }
+    let max_ns: u64 = 9_223_372_036_854_775_807
+    if n > max_ns / unit_ns {
+        return .None
+    }
+    let ns = n * unit_ns
+    .Some(ns.to_i64())
+}
+
+/// Parse and range-check a refresh interval (`100ms` through `1h`).
+pub fn parse_refresh_ns(text: str) -> Option<i64> {
+    let .Some(ns) = parse_duration_ns(text) else { return .None }
+    if ns < REFRESH_MIN_NS || ns > REFRESH_MAX_NS {
+        return .None
+    }
+    .Some(ns)
+}
+
+/// Parse a retention interval. Only `1m`, `5m` and `15m` (or equivalent
+/// durations such as `60s`, `300s`, `900s`) are accepted.
+priv fn parse_history_ns(text: str) -> Option<i64> {
+    let .Some(ns) = parse_duration_ns(text) else { return .None }
+    if ns == HISTORY_1M_NS || ns == HISTORY_5M_NS || ns == HISTORY_15M_NS {
+        return .Some(ns)
+    }
+    .None
+}
+
+/// Resolve `$XDG_CONFIG_HOME/bloodstat/config.toml` when XDG_CONFIG_HOME is set
+/// and non-empty, otherwise `$HOME/.config/bloodstat/config.toml`, otherwise `None`.
+pub fn resolve_config_path() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(xdg) {
+        if xdg.len() > 0 {
+            return .Some(std.path.join(xdg, "bloodstat/config.toml"))
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        if home.len() > 0 {
+            return .Some(std.path.join(home, ".config/bloodstat/config.toml"))
+        }
+    }
+    .None
+}
+
+/// Load the user's optional configuration. A missing file, a missing XDG/HOME
+/// location, or both, is normal and yields built-in defaults without writing.
+pub fn load_config() -> Config needs { std.sys.Env, std.sys.Fs } fails { ConfigError } {
+    let .Some(path) = resolve_config_path() else { return default_config() }
+    load_config_at(path)?
+}
+
+/// Load optional configuration from an explicit path. A missing file yields
+/// defaults. An existing but unreadable/invalid file fails with `ConfigError`.
+pub fn load_config_at(path: str) -> Config needs { std.sys.Fs } fails { ConfigError } {
+    let exists = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => fail ConfigError { kind: .Unreadable, path: path.clone(), key: "", line: 0 },
+    }
+    if !exists {
+        return default_config()
+    }
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => fail ConfigError { kind: .Unreadable, path: path.clone(), key: "", line: 0 },
+        std.Malformed { .. } => fail ConfigError { kind: .Unreadable, path: path.clone(), key: "", line: 0 },
+    }
+    parse_config_toml(path, text)?
+}
+
+/// Parse and validate the minimal TOML configuration dialect. Unknown sections,
+/// unknown keys, duplicate keys, wrong types, invalid values and inverted
+/// threshold ordering fail with safe path/line/key context.
+pub fn parse_config_toml(path: str, text: str) -> Config fails { ConfigError } {
+    let cfg = default_config()
+    let section = Section.Root
+    let line_no = 0u64
+    let seen_refresh = false
+    let seen_history = false
+    let seen_docker = false
+    let seen_disk_warning = false
+    let seen_disk_critical = false
+    let seen_memory_warning = false
+    let seen_memory_critical = false
+    let seen_cpu_warning = false
+    let seen_cpu_critical = false
+    let disk_warning_line = 0u64
+    let disk_critical_line = 0u64
+    let memory_warning_line = 0u64
+    let memory_critical_line = 0u64
+    let cpu_warning_line = 0u64
+    let cpu_critical_line = 0u64
+
+    for raw in text.lines() {
+        line_no += 1
+        let cleaned = strip_comment(raw)
+        let line = cleaned.trim()
+        if line.len() == 0 {
+            continue
+        }
+        if line.starts_with("[") {
+            if !line.ends_with("]") || line.len() < 3 {
+                fail ConfigError { kind: .MalformedLine, path: path.clone(), key: "line", line: line_no }
+            }
+            let name = line[1..line.len() - 1].trim()
+            if name == "general" {
+                section = Section.General
+            } else if name == "collectors" {
+                section = Section.Collectors
+            } else if name == "thresholds" {
+                section = Section.Thresholds
+            } else if name.len() == 0 {
+                fail ConfigError { kind: .MalformedLine, path: path.clone(), key: "line", line: line_no }
+            } else {
+                fail ConfigError { kind: .UnknownSection, path: path.clone(), key: name.clone(), line: line_no }
+            }
+            continue
+        }
+        let .Some(eq) = find_equals(line) else {
+            fail ConfigError { kind: .MalformedLine, path: path.clone(), key: "line", line: line_no }
+        }
+        let key = line[0..eq].trim()
+        let value = line[eq + 1..line.len()].trim()
+        if key.len() == 0 {
+            fail ConfigError { kind: .MalformedLine, path: path.clone(), key: "line", line: line_no }
+        }
+        match section {
+            .Root => {
+                fail ConfigError { kind: .UnknownKey, path: path.clone(), key: key.clone(), line: line_no }
+            },
+            .General => {
+                if key == "refresh" {
+                    if seen_refresh {
+                        fail ConfigError { kind: .DuplicateKey, path: path.clone(), key: "general.refresh", line: line_no }
+                    }
+                    seen_refresh = true
+                    if value.len() == 0 {
+                        fail ConfigError { kind: .MissingValue, path: path.clone(), key: "general.refresh", line: line_no }
+                    }
+                    let .Some(text_value) = parse_quoted(value) else {
+                        fail ConfigError { kind: .WrongType, path: path.clone(), key: "general.refresh", line: line_no }
+                    }
+                    let .Some(ns) = parse_refresh_ns(text_value) else {
+                        fail ConfigError { kind: .InvalidDuration, path: path.clone(), key: "general.refresh", line: line_no }
+                    }
+                    cfg.refresh_ns = ns
+                } else if key == "history" {
+                    if seen_history {
+                        fail ConfigError { kind: .DuplicateKey, path: path.clone(), key: "general.history", line: line_no }
+                    }
+                    seen_history = true
+                    if value.len() == 0 {
+                        fail ConfigError { kind: .MissingValue, path: path.clone(), key: "general.history", line: line_no }
+                    }
+                    let .Some(text_value) = parse_quoted(value) else {
+                        fail ConfigError { kind: .WrongType, path: path.clone(), key: "general.history", line: line_no }
+                    }
+                    let .Some(ns) = parse_duration_ns(text_value) else {
+                        fail ConfigError { kind: .InvalidDuration, path: path.clone(), key: "general.history", line: line_no }
+                    }
+                    if ns != HISTORY_1M_NS && ns != HISTORY_5M_NS && ns != HISTORY_15M_NS {
+                        fail ConfigError { kind: .InvalidRetention, path: path.clone(), key: "general.history", line: line_no }
+                    }
+                    cfg.history_ns = ns
+                } else {
+                    fail ConfigError { kind: .UnknownKey, path: path.clone(), key: prefixed_key("general", key), line: line_no }
+                }
+            },
+            .Collectors => {
+                if key == "docker" {
+                    if seen_docker {
+                        fail ConfigError { kind: .DuplicateKey, path: path.clone(), key: "collectors.docker", line: line_no }
+                    }
+                    seen_docker = true
+                    if value.len() == 0 {
+                        fail ConfigError { kind: .MissingValue, path: path.clone(), key: "collectors.docker", line: line_no }
+                    }
+                    let .Some(text_value) = parse_quoted(value) else {
+                        fail ConfigError { kind: .WrongType, path: path.clone(), key: "collectors.docker", line: line_no }
+                    }
+                    let .Some(mode) = parse_docker_mode(text_value) else {
+                        fail ConfigError { kind: .InvalidDockerMode, path: path.clone(), key: "collectors.docker", line: line_no }
+                    }
+                    cfg.docker = mode
+                } else {
+                    fail ConfigError { kind: .UnknownKey, path: path.clone(), key: prefixed_key("collectors", key), line: line_no }
+                }
+            },
+            .Thresholds => {
+                let full_key = prefixed_key("thresholds", key)
+                if key == "disk_warning" {
+                    if seen_disk_warning {
+                        fail ConfigError { kind: .DuplicateKey, path: path.clone(), key: full_key, line: line_no }
+                    }
+                    seen_disk_warning = true
+                    disk_warning_line = line_no
+                    cfg.thresholds.disk_warning = parse_percent(path, line_no, full_key, value)?
+                } else if key == "disk_critical" {
+                    if seen_disk_critical {
+                        fail ConfigError { kind: .DuplicateKey, path: path.clone(), key: full_key, line: line_no }
+                    }
+                    seen_disk_critical = true
+                    disk_critical_line = line_no
+                    cfg.thresholds.disk_critical = parse_percent(path, line_no, full_key, value)?
+                } else if key == "memory_available_warning" {
+                    if seen_memory_warning {
+                        fail ConfigError { kind: .DuplicateKey, path: path.clone(), key: full_key, line: line_no }
+                    }
+                    seen_memory_warning = true
+                    memory_warning_line = line_no
+                    cfg.thresholds.memory_available_warning = parse_percent(path, line_no, full_key, value)?
+                } else if key == "memory_available_critical" {
+                    if seen_memory_critical {
+                        fail ConfigError { kind: .DuplicateKey, path: path.clone(), key: full_key, line: line_no }
+                    }
+                    seen_memory_critical = true
+                    memory_critical_line = line_no
+                    cfg.thresholds.memory_available_critical = parse_percent(path, line_no, full_key, value)?
+                } else if key == "cpu_warning" {
+                    if seen_cpu_warning {
+                        fail ConfigError { kind: .DuplicateKey, path: path.clone(), key: full_key, line: line_no }
+                    }
+                    seen_cpu_warning = true
+                    cpu_warning_line = line_no
+                    cfg.thresholds.cpu_warning = parse_percent(path, line_no, full_key, value)?
+                } else if key == "cpu_critical" {
+                    if seen_cpu_critical {
+                        fail ConfigError { kind: .DuplicateKey, path: path.clone(), key: full_key, line: line_no }
+                    }
+                    seen_cpu_critical = true
+                    cpu_critical_line = line_no
+                    cfg.thresholds.cpu_critical = parse_percent(path, line_no, full_key, value)?
+                } else {
+                    fail ConfigError { kind: .UnknownKey, path: path.clone(), key: full_key, line: line_no }
+                }
+            },
+        }
+    }
+
+    if cfg.thresholds.disk_warning >= cfg.thresholds.disk_critical {
+        let line = if disk_critical_line > 0 { disk_critical_line } else { disk_warning_line }
+        fail ConfigError {
+            kind: .ThresholdOrder,
+            path: path.clone(),
+            key: "thresholds.disk_warning/disk_critical",
+            line: line,
+        }
+    }
+    if cfg.thresholds.memory_available_warning <= cfg.thresholds.memory_available_critical {
+        let line = if memory_critical_line > 0 { memory_critical_line } else { memory_warning_line }
+        fail ConfigError {
+            kind: .ThresholdOrder,
+            path: path.clone(),
+            key: "thresholds.memory_available_warning/memory_available_critical",
+            line: line,
+        }
+    }
+    if cfg.thresholds.cpu_warning >= cfg.thresholds.cpu_critical {
+        let line = if cpu_critical_line > 0 { cpu_critical_line } else { cpu_warning_line }
+        fail ConfigError {
+            kind: .ThresholdOrder,
+            path: path.clone(),
+            key: "thresholds.cpu_warning/cpu_critical",
+            line: line,
+        }
+    }
+    cfg
+}
+
+/// Apply CLI overrides over an already loaded configuration. Supported override
+/// spellings mirror the specification: `refresh` / `history` durations and
+/// `docker` = `auto` or `off`.
+pub fn apply_cli_overrides(base: Config, overrides: CliOverrides) -> Config fails { ConfigError } {
+    let cfg = base.clone()
+    if overrides.refresh is .Some(text) {
+        let .Some(ns) = parse_refresh_ns(text) else {
+            fail cli_error("--refresh", .InvalidDuration)
+        }
+        cfg.refresh_ns = ns
+    }
+    if overrides.history is .Some(text) {
+        let .Some(ns) = parse_duration_ns(text) else {
+            fail cli_error("--history", .InvalidDuration)
+        }
+        if ns != HISTORY_1M_NS && ns != HISTORY_5M_NS && ns != HISTORY_15M_NS {
+            fail cli_error("--history", .InvalidRetention)
+        }
+        cfg.history_ns = ns
+    }
+    if overrides.docker is .Some(text) {
+        let .Some(mode) = parse_docker_mode(text) else {
+            fail cli_error("--docker", .InvalidDockerMode)
+        }
+        cfg.docker = mode
+    }
+    cfg
+}
+
+/// Load the optional file and apply CLI overrides in the documented precedence order.
+pub fn load_effective_config(overrides: CliOverrides) -> Config needs { std.sys.Env, std.sys.Fs } fails { ConfigError } {
+    let base = load_config()?
+    apply_cli_overrides(base, overrides)?
+}
+
+/// Render a configuration error as one safe, actionable line. Never includes
+/// the offending value.
+pub fn ConfigError.message(err: ConfigError) -> str {
+    let out = ""
+    if err.path.len() > 0 {
+        out.push(safe_config_text(err.path))
+        out.push(":")
+        if err.line > 0 {
+            std.text.push_u64(mut out, err.line)
+            out.push(":")
+        }
+        out.push(" ")
+    }
+    if err.key.len() > 0 {
+        out.push(safe_config_text(err.key))
+        out.push(": ")
+    }
+    out.push(error_reason(err.kind))
+    out
+}
+
+priv fn cli_error(key: str, kind: ConfigErrorKind) -> ConfigError {
+    ConfigError { kind: kind, path: "", key: key.clone(), line: 0 }
+}
+
+priv fn prefixed_key(prefix: str, key: str) -> str {
+    let out = prefix.clone()
+    out.push(".")
+    out.push(key)
+    out
+}
+
+priv fn find_equals(line: str) -> Option<u64> {
+    let i = 0u64
+    while i < line.len() {
+        if line.byte(i) == '=' {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn strip_comment(line: str) -> str {
+    let out = ""
+    let in_string = false
+    let i = 0u64
+    while i < line.len() {
+        let d = std.text.decode_char(line, i)
+        let c = d.c
+        if c == '"' {
+            in_string = !in_string
+        }
+        if c == '#' && !in_string {
+            break
+        }
+        std.text.push_scalar(mut out, c)
+        i += d.len
+    }
+    out
+}
+
+priv fn parse_quoted(value: str) -> Option<str> {
+    if !value.starts_with("\"") {
+        return .None
+    }
+    if value.len() < 2 || !value.ends_with("\"") {
+        return .None
+    }
+    let inner = value[1..value.len() - 1]
+    if inner.contains("\"") {
+        return .None
+    }
+    .Some(inner.clone())
+}
+
+priv fn parse_number(value: str) -> Option<f64> {
+    if value.len() == 0 {
+        return .None
+    }
+    try {
+        .Some(std.num.parse_f64(value)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn parse_percent(path: str, line: u64, key: str, value: str) -> f64 fails { ConfigError } {
+    if value.len() == 0 {
+        fail ConfigError { kind: .MissingValue, path: path.clone(), key: key.clone(), line: line }
+    }
+    let .Some(parsed) = parse_number(value) else {
+        fail ConfigError { kind: .WrongType, path: path.clone(), key: key.clone(), line: line }
+    }
+    if !std.f64.is_finite(parsed) || parsed < 0.0 || parsed > 100.0 {
+        fail ConfigError { kind: .OutOfRange, path: path.clone(), key: key.clone(), line: line }
+    }
+    parsed
+}
+
+priv fn error_reason(kind: ConfigErrorKind) -> str {
+    match kind {
+        .Unreadable => "cannot read configuration file",
+        .MalformedLine => "malformed configuration line",
+        .UnknownSection => "unknown configuration section",
+        .UnknownKey => "unknown configuration key",
+        .DuplicateKey => "duplicate configuration key",
+        .MissingValue => "missing value",
+        .WrongType => "invalid value type or syntax",
+        .InvalidDuration => "invalid duration (expected a positive integer with ms, s, m or h; refresh 100ms-1h)",
+        .InvalidRetention => "invalid retention (supported: 1m, 5m, 15m)",
+        .InvalidDockerMode => "invalid Docker mode (expected auto or off)",
+        .OutOfRange => "percentage outside 0-100",
+        .ThresholdOrder => "threshold order is invalid (warning and critical are inverted)",
+    }
+}
+
+priv fn safe_config_text(s: str) -> str {
+    let out = ""
+    let i = 0u64
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        let c = d.c
+        if c < 0x20 || c == 0x7f || (c >= 0x80 && c <= 0x9f) {
+            out.push("?")
+        } else {
+            std.text.push_scalar(mut out, c)
+        }
+        i += d.len
+    }
+    out
+}
+
+test "config defaults match the v0.1.0 proposed defaults" {
+    let c = default_config()
+    assert c.refresh_ns == 2_000_000_000
+    assert c.history_ns == 300_000_000_000
+    assert c.docker is .Auto
+    assert c.thresholds.disk_warning == 80.0
+    assert c.thresholds.disk_critical == 95.0
+    assert c.thresholds.memory_available_warning == 15.0
+    assert c.thresholds.memory_available_critical == 5.0
+    assert c.thresholds.cpu_warning == 90.0
+    assert c.thresholds.cpu_critical == 98.0
+}
+
+test "duration, retention and docker parsers accept and reject boundaries" {
+    assert (parse_duration_ns("2s") ?? 0) == 2_000_000_000
+    assert (parse_duration_ns("500ms") ?? 0) == 500_000_000
+    assert (parse_duration_ns("1m") ?? 0) == 60_000_000_000
+    assert (parse_duration_ns("1h") ?? 0) == 3_600_000_000_000
+    assert parse_duration_ns("0s").is_none()
+    assert parse_duration_ns("2").is_none()
+    assert parse_duration_ns("2d").is_none()
+    assert parse_duration_ns("-1s").is_none()
+    assert parse_duration_ns("1.5s").is_none()
+    assert parse_duration_ns("s").is_none()
+    assert parse_duration_ns("999999999999999999999h").is_none()
+
+    assert (parse_refresh_ns("100ms") ?? 0) == 100_000_000
+    assert (parse_refresh_ns("1h") ?? 0) == 3_600_000_000_000
+    assert parse_refresh_ns("99ms").is_none()
+    assert parse_refresh_ns("61m").is_none()
+
+    assert (parse_history_ns("1m") ?? 0) == 60_000_000_000
+    assert (parse_history_ns("5m") ?? 0) == 300_000_000_000
+    assert (parse_history_ns("15m") ?? 0) == 900_000_000_000
+    assert (parse_history_ns("60s") ?? 0) == 60_000_000_000
+    assert parse_history_ns("2m").is_none()
+    assert parse_history_ns("30m").is_none()
+
+    assert parse_docker_mode("auto") is .Some(DockerMode.Auto)
+    assert parse_docker_mode("off") is .Some(DockerMode.Off)
+    assert parse_docker_mode("OFF").is_none()
+    assert parse_docker_mode("").is_none()
+}
+
+test "config path resolution prefers XDG then HOME and handles absent locations" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/xdg")
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        let p = resolve_config_path() ?? ""
+        assert p == "/xdg/bloodstat/config.toml"
+    }
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        let p = resolve_config_path() ?? ""
+        assert p == "/home/tester/.config/bloodstat/config.toml"
+    }
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "")
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        let p = resolve_config_path() ?? ""
+        assert p == "/home/tester/.config/bloodstat/config.toml"
+    }
+    provide { std.sys.Env.Test } {
+        assert resolve_config_path().is_none()
+    }
+}
+
+test "missing config is normal and no file is created" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/xdg")
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        let c = load_config()?
+        assert c.refresh_ns == REFRESH_DEFAULT_NS
+        assert c.history_ns == HISTORY_DEFAULT_NS
+        assert c.docker is .Auto
+        assert !std.sys.Fs.exists("/xdg/bloodstat/config.toml")?
+        let c2 = load_config_at("/no/such/config.toml")?
+        assert c2.thresholds.cpu_critical == CPU_CRITICAL_DEFAULT
+    }
+}
+
+test "valid TOML overrides built-ins and supports comments and fractions" {
+    let text = """
+# monitoring settings
+[general]
+refresh = "3s" # refresh every 3 seconds
+history = "15m"
+
+[collectors]
+docker = "off" # no Docker command may run
+
+[thresholds]
+disk_warning = 70.5
+disk_critical = 90
+memory_available_warning = 20
+memory_available_critical = 10
+cpu_warning = 85
+cpu_critical = 99.5
+"""
+    let c = parse_config_toml("/etc/bloodstat/config.toml", text)?
+    assert c.refresh_ns == 3_000_000_000
+    assert c.history_ns == HISTORY_15M_NS
+    assert c.docker is .Off
+    assert c.thresholds.disk_warning == 70.5
+    assert c.thresholds.disk_critical == 90.0
+    assert c.thresholds.memory_available_warning == 20.0
+    assert c.thresholds.memory_available_critical == 10.0
+    assert c.thresholds.cpu_warning == 85.0
+    assert c.thresholds.cpu_critical == 99.5
+}
+
+test "threshold boundary values zero and one hundred are valid" {
+    let text = "[thresholds]\ndisk_warning = 0\ndisk_critical = 100\nmemory_available_warning = 100\nmemory_available_critical = 0\ncpu_warning = 0\ncpu_critical = 100\n"
+    let c = parse_config_toml("/cfg", text)?
+    assert c.thresholds.disk_warning == 0.0
+    assert c.thresholds.disk_critical == 100.0
+    assert c.thresholds.memory_available_warning == 100.0
+    assert c.thresholds.memory_available_critical == 0.0
+}
+
+test "XDG path loads first and HOME fallback loads, with CLI overrides winning" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/xdg")
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        std.sys.Fs.make_dir_all("/xdg/bloodstat")?
+        std.sys.Fs.make_dir_all("/home/tester/.config/bloodstat")?
+        std.sys.write_text("/xdg/bloodstat/config.toml", "[general]\nrefresh = \"1s\"\nhistory = \"1m\"\n[collectors]\ndocker = \"off\"\n")?
+        std.sys.write_text("/home/tester/.config/bloodstat/config.toml", "[general]\nrefresh = \"9s\"\n")?
+
+        let file_cfg = load_config()?
+        assert file_cfg.refresh_ns == 1_000_000_000
+        assert file_cfg.history_ns == HISTORY_1M_NS
+        assert file_cfg.docker is .Off
+
+        let o = CliOverrides { refresh: .Some("5s"), history: .None, docker: .Some("auto") }
+        let effective = load_effective_config(o)?
+        assert effective.refresh_ns == 5_000_000_000
+        assert effective.history_ns == HISTORY_1M_NS
+        assert effective.docker is .Auto
+        assert effective.thresholds.disk_warning == DISK_WARNING_DEFAULT
+    }
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        std.sys.Fs.make_dir_all("/home/tester/.config/bloodstat")?
+        std.sys.write_text("/home/tester/.config/bloodstat/config.toml", "[general]\nhistory = \"15m\"\n")?
+        let c = load_config()?
+        assert c.history_ns == HISTORY_15M_NS
+        assert c.refresh_ns == REFRESH_DEFAULT_NS
+    }
+}
+
+priv fn parse_failure(path: str, text: str) -> ConfigError {
+    try {
+        let _ = parse_config_toml(path, text)?
+        ConfigError { kind: .MalformedLine, path: "", key: "", line: 0 }
+    } catch {
+        e => e,
+    }
+}
+
+priv fn cli_failure(overrides: CliOverrides) -> ConfigError {
+    try {
+        let _ = apply_cli_overrides(default_config(), overrides)?
+        ConfigError { kind: .MalformedLine, path: "", key: "", line: 0 }
+    } catch {
+        e => e,
+    }
+}
+
+test "unknown sections, keys, duplicates and malformed lines fail safely" {
+    let e1 = parse_failure("/cfg", "[bogus]\nrefresh = \"2s\"\n")
+    assert e1.kind is .UnknownSection && e1.line == 1 && e1.key == "bogus"
+    let e2 = parse_failure("/cfg", "[general]\nrefresh = \"2s\"\nbogus = \"2s\"\n")
+    assert e2.kind is .UnknownKey && e2.key.contains("general.bogus") && e2.line == 3
+    let e3 = parse_failure("/cfg", "[general]\nrefresh = \"2s\"\nrefresh = \"3s\"\n")
+    assert e3.kind is .DuplicateKey && e3.key == "general.refresh" && e3.line == 3
+    let e4 = parse_failure("/cfg", "[general]\nrefresh \"2s\"\n")
+    assert e4.kind is .MalformedLine && e4.line == 2
+    let e5 = parse_failure("/cfg", "refresh = \"2s\"\n")
+    assert e5.kind is .UnknownKey && e5.key == "refresh"
+    let e6 = parse_failure("/cfg", "[general]\nrefresh = \"2s\"\n[collectors]\ndocker = \"auto\"\n[thresholds]\nno_such = 1\n")
+    assert e6.kind is .UnknownKey && e6.key == "thresholds.no_such" && e6.line == 6
+    let e7 = parse_failure("/cfg", "[general]\nrefresh =\n")
+    assert e7.kind is .MissingValue && e7.key == "general.refresh"
+    let e8 = parse_failure("/cfg", "[]\n")
+    assert e8.kind is .MalformedLine && e8.line == 1
+}
+
+test "invalid durations, retention, types and ranges fail with key context" {
+    let d1 = parse_failure("/cfg", "[general]\nrefresh = \"fast\"\n")
+    assert d1.kind is .InvalidDuration && d1.key == "general.refresh" && d1.line == 2
+    let d2 = parse_failure("/cfg", "[general]\nrefresh = \"0s\"\n")
+    assert d2.kind is .InvalidDuration
+    let d3 = parse_failure("/cfg", "[general]\nrefresh = \"2h\"\n")
+    assert d3.kind is .InvalidDuration
+    let r1 = parse_failure("/cfg", "[general]\nhistory = \"2m\"\n")
+    assert r1.kind is .InvalidRetention && r1.key == "general.history"
+    let r2 = parse_failure("/cfg", "[general]\nhistory = \"30m\"\n")
+    assert r2.kind is .InvalidRetention
+    let r3 = parse_failure("/cfg", "[general]\nhistory = \"2h\"\n")
+    assert r3.kind is .InvalidRetention
+    let t1 = parse_failure("/cfg", "[general]\nrefresh = 2\n")
+    assert t1.kind is .WrongType
+    let t2 = parse_failure("/cfg", "[collectors]\ndocker = 5\n")
+    assert t2.kind is .WrongType
+    let t3 = parse_failure("/cfg", "[thresholds]\ncpu_warning = \"90\"\n")
+    assert t3.kind is .WrongType && t3.key == "thresholds.cpu_warning"
+    let t4 = parse_failure("/cfg", "[thresholds]\ncpu_warning = true\n")
+    assert t4.kind is .WrongType
+    let o1 = parse_failure("/cfg", "[thresholds]\ndisk_warning = -1\n")
+    assert o1.kind is .OutOfRange && o1.key == "thresholds.disk_warning"
+    let o2 = parse_failure("/cfg", "[thresholds]\ndisk_critical = 100.5\n")
+    assert o2.kind is .OutOfRange
+    let o3 = parse_failure("/cfg", "[thresholds]\ncpu_warning = nan\n")
+    assert o3.kind is .OutOfRange
+    let o4 = parse_failure("/cfg", "[thresholds]\ncpu_critical = inf\n")
+    assert o4.kind is .OutOfRange
+    let m1 = parse_failure("/cfg", "[collectors]\ndocker = \"sometimes\"\n")
+    assert m1.kind is .InvalidDockerMode && m1.key == "collectors.docker"
+}
+
+test "inverted or equal threshold order fails even with later valid values" {
+    let e1 = parse_failure("/cfg", "[thresholds]\ndisk_warning = 95\ndisk_critical = 95\n")
+    assert e1.kind is .ThresholdOrder && e1.key.contains("disk_warning")
+    let e2 = parse_failure("/cfg", "[thresholds]\ndisk_warning = 96\ndisk_critical = 90\n")
+    assert e2.kind is .ThresholdOrder
+    let e3 = parse_failure("/cfg", "[thresholds]\nmemory_available_warning = 5\nmemory_available_critical = 5\n")
+    assert e3.kind is .ThresholdOrder && e3.key.contains("memory_available")
+    let e4 = parse_failure("/cfg", "[thresholds]\nmemory_available_warning = 4\nmemory_available_critical = 10\n")
+    assert e4.kind is .ThresholdOrder
+    let e5 = parse_failure("/cfg", "[thresholds]\ncpu_warning = 98\ncpu_critical = 98\n")
+    assert e5.kind is .ThresholdOrder && e5.key.contains("cpu_warning")
+    let e6 = parse_failure("/cfg", "[thresholds]\ncpu_warning = 99\ncpu_critical = 98\n")
+    assert e6.kind is .ThresholdOrder
+
+    // A valid final pair must not be rejected just because defaults were
+    // temporarily inconsistent while the file was being read.
+    let ok = parse_config_toml("/cfg", "[thresholds]\ndisk_warning = 96\ndisk_critical = 99\ncpu_warning = 95\ncpu_critical = 97\nmemory_available_warning = 50\nmemory_available_critical = 30\n")?
+    assert ok.thresholds.disk_warning == 96.0
+    assert ok.thresholds.cpu_critical == 97.0
+    assert ok.thresholds.memory_available_critical == 30.0
+}
+
+test "errors never echo secret markers from bad values" {
+    let marker = "TOPSECRET-9f3a-marker"
+    let text = "[general]\nrefresh = \"${marker}\"\n"
+    let e = parse_failure("/etc/bloodstat/config.toml", text)
+    let msg = e.message()
+    assert e.kind is .InvalidDuration
+    assert msg.contains("/etc/bloodstat/config.toml")
+    assert msg.contains("2")
+    assert msg.contains("general.refresh")
+    assert !msg.contains(marker)
+    assert !msg.contains("TOPSECRET")
+
+    let e2 = parse_failure("/etc/bloodstat/config.toml", "[thresholds]\ndisk_warning = \"${marker}\"\n")
+    let msg2 = e2.message()
+    assert e2.kind is .WrongType
+    assert msg2.contains("thresholds.disk_warning") && !msg2.contains(marker)
+
+    let e3 = parse_failure("/etc/bloodstat/config.toml", "[collectors]\ndocker = \"${marker}\"\n")
+    assert !e3.message().contains(marker)
+
+    let e4 = parse_failure("/etc/bloodstat/config.toml", "garbage ${marker}\n")
+    let msg4 = e4.message()
+    assert e4.kind is .MalformedLine && !msg4.contains(marker)
+    assert msg4.contains("/etc/bloodstat/config.toml") && msg4.contains("1")
+
+    let e5 = parse_failure("/etc/bloodstat/config.toml", "[general]\nrefresh = \"${marker}\n")
+    assert !e5.message().contains(marker)
+
+    let e6 = parse_failure("/etc/bloodstat/config.toml", "[collectors]\ndocker = \"${marker}\"\n")
+    assert e6.kind is .InvalidDockerMode && !e6.message().contains(marker)
+}
+
+test "CLI overrides validate and fail safely without echoing values" {
+    let marker = "CLI-SECRET-7b21"
+    let base = parse_config_toml("/cfg", "[general]\nrefresh = \"1s\"\nhistory = \"1m\"\n")?
+    let ok = apply_cli_overrides(base, CliOverrides { refresh: .Some("250ms"), history: .Some("15m"), docker: .Some("off") })?
+    assert ok.refresh_ns == 250_000_000
+    assert ok.history_ns == HISTORY_15M_NS
+    assert ok.docker is .Off
+
+    let bad1 = cli_failure(CliOverrides { refresh: .Some(marker.clone()), history: .None, docker: .None })
+    let m1 = bad1.message()
+    assert bad1.kind is .InvalidDuration && bad1.path == "" && bad1.key == "--refresh"
+    assert m1.contains("--refresh") && !m1.contains(marker)
+
+    let bad2 = cli_failure(CliOverrides { refresh: .None, history: .Some("2m"), docker: .None })
+    assert bad2.kind is .InvalidRetention && bad2.key == "--history"
+
+    let bad3 = cli_failure(CliOverrides { refresh: .None, history: .None, docker: .Some(marker.clone()) })
+    let m3 = bad3.message()
+    assert bad3.kind is .InvalidDockerMode && bad3.key == "--docker" && !m3.contains(marker)
+}

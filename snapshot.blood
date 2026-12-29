@@ -1,0 +1,228 @@
+/// Normalized, unit-bearing snapshot model shared by collectors, renderers and automation.
+///
+/// Canonical units: bytes, seconds (monotonic nanoseconds for timestamps) and percentages.
+/// Each source carries its own status and capture time, separate from the snapshot time.
+namespace main
+
+@derive(Copy, Eq)
+pub enum SourceStatus {
+    Collecting
+    Ok
+    Stale
+    Unavailable
+    Disabled
+}
+
+@derive(Copy)
+pub struct CpuSource {
+    pub status: SourceStatus
+    pub captured_ns: Option<u64>
+    pub usage_percent: Option<f64>
+    pub cores: Option<u64>
+}
+
+@derive(Copy)
+pub struct MemorySource {
+    pub status: SourceStatus
+    pub captured_ns: Option<u64>
+    pub total_bytes: Option<u64>
+    pub available_bytes: Option<u64>
+}
+
+pub struct DiskSource {
+    pub status: SourceStatus
+    pub captured_ns: Option<u64>
+    pub total_bytes: Option<u64>
+    pub used_bytes: Option<u64>
+    pub available_bytes: Option<u64>
+}
+
+pub struct ProcessEntry {
+    pub pid: u64
+    pub rss_bytes: u64
+    pub name: str
+}
+
+pub struct ProcessSource {
+    pub status: SourceStatus
+    pub captured_ns: Option<u64>
+    pub entries: Vec<ProcessEntry>
+}
+
+pub struct ContainerEntry {
+    pub name: str
+    pub status: str
+}
+
+pub struct DockerSource {
+    pub status: SourceStatus
+    pub captured_ns: Option<u64>
+    pub containers: Vec<ContainerEntry>
+}
+
+pub struct Snapshot {
+    pub captured_ns: u64
+    pub cpu: CpuSource
+    pub memory: MemorySource
+    pub root: DiskSource
+    pub processes: ProcessSource
+    pub docker: DockerSource
+}
+
+pub fn memory_used_bytes(m: MemorySource) -> Option<u64> {
+    let .Some(total) = m.total_bytes else { return .None }
+    let .Some(available) = m.available_bytes else { return .None }
+    let avail = std.num.min(available, total)
+    .Some(total - avail)
+}
+
+pub fn memory_used_percent(m: MemorySource) -> Option<f64> {
+    let .Some(total) = m.total_bytes else { return .None }
+    let .Some(available) = m.available_bytes else { return .None }
+    if total == 0 {
+        return .None
+    }
+    // `mem_used_pct` is a unit-free ratio; bytes are passed directly to preserve precision.
+    .Some(mem_used_pct(MemInfo { total_kb: total, available_kb: available }))
+}
+
+pub fn disk_used_percent(d: DiskSource) -> Option<f64> {
+    let .Some(used) = d.used_bytes else { return .None }
+    let .Some(available) = d.available_bytes else { return .None }
+    if used + available == 0 {
+        return .None
+    }
+    // `disk_used_pct` is a unit-free ratio; bytes are passed directly to preserve precision.
+    .Some(disk_used_pct(DiskInfo { total_kb: 0, used_kb: used, available_kb: available }))
+}
+
+test "normalized metrics derive pressure without rounding or zero division" {
+    let m = MemorySource {
+        status: .Ok,
+        captured_ns: .Some(1),
+        total_bytes: .Some(16_000),
+        available_bytes: .Some(4_000),
+    }
+    assert memory_used_bytes(m) == .Some(12_000)
+    assert memory_used_percent(m) == .Some(75.0)
+
+    let d = DiskSource {
+        status: .Ok,
+        captured_ns: .Some(1),
+        total_bytes: .Some(1_000),
+        used_bytes: .Some(750),
+        available_bytes: .Some(250),
+    }
+    assert disk_used_percent(d) == .Some(75.0)
+
+    let empty = DiskSource {
+        status: .Unavailable,
+        captured_ns: .None,
+        total_bytes: .None,
+        used_bytes: .None,
+        available_bytes: .None,
+    }
+    assert disk_used_percent(empty).is_none()
+    assert memory_used_bytes(MemorySource { total_bytes: .Some(0), available_bytes: .Some(0), ..m }).is_none() == false
+}
+
+/// Normalize the live host collector into the shared CPU snapshot source.
+/// `status` lets an incremental caller distinguish a first baseline (`Collecting`)
+/// from a failed or reset sample (`Unavailable`).
+pub fn cpu_source_from_host(host: HostMetrics, status: SourceStatus) -> CpuSource {
+    let cores: Option<u64> = match host.logical_cores {
+        .Some(n) if n > 0 => .Some(n),
+        _ => if host.per_core.is_empty() { .None } else { .Some(host.per_core.len()) },
+    }
+    CpuSource {
+        status: status,
+        captured_ns: if status is .Ok { .Some(host.captured_ns) } else { .None },
+        usage_percent: if status is .Ok { host.cpu_usage_percent } else { .None },
+        cores: cores,
+    }
+}
+
+/// Normalize live host memory into the shared snapshot source. Missing
+/// MemAvailable stays `None`; it is never converted to zero.
+pub fn memory_source_from_host(host: HostMetrics) -> MemorySource {
+    match host.memory_total_bytes {
+        .Some(_) => MemorySource {
+            status: .Ok,
+            captured_ns: .Some(host.captured_ns),
+            total_bytes: host.memory_total_bytes,
+            available_bytes: host.memory_available_bytes,
+        },
+        .None => MemorySource {
+            status: .Unavailable,
+            captured_ns: .None,
+            total_bytes: .None,
+            available_bytes: .None,
+        },
+    }
+}
+
+/// Normalize the root mount from storage metrics. If no root mount entry exists
+/// the source is explicitly unavailable rather than an empty zero capacity.
+pub fn root_disk_source_from_storage(storage: StorageMetrics) -> DiskSource {
+    let status: SourceStatus = .Unavailable
+    let captured: Option<u64> = .None
+    let total: Option<u64> = .None
+    let used: Option<u64> = .None
+    let available: Option<u64> = .None
+    for mount in storage.mounts {
+        if mount.mount_point == "/" {
+            status = mount.status
+            total = mount.total_bytes
+            used = mount.used_bytes
+            available = mount.available_bytes
+            captured = if mount.status is .Ok { storage.mounts_captured_ns } else { .None }
+            break
+        }
+    }
+    DiskSource {
+        status: status,
+        captured_ns: captured,
+        total_bytes: total,
+        used_bytes: used,
+        available_bytes: available,
+    }
+}
+
+/// Normalize sampled process metrics into the legacy snapshot list. Detailed
+/// missing values remain available on `ProcessMetrics` in `LiveSnapshot`.
+pub fn process_source_from_metrics(metrics: ProcessMetrics) -> ProcessSource {
+    let entries: Vec<ProcessEntry> = []
+    for rec in metrics.records {
+        entries.push(ProcessEntry {
+            pid: rec.pid,
+            rss_bytes: rec.rss_bytes ?? 0,
+            name: rec.name.clone(),
+        })
+    }
+    ProcessSource {
+        status: metrics.status,
+        captured_ns: metrics.captured_ns,
+        entries: entries,
+    }
+}
+
+/// Assemble the shared `Snapshot` from normalized live collectors without
+/// re-reading host state. Docker is passed in by the caller (or left disabled /
+/// unavailable) so the live path never invokes the Docker CLI implicitly.
+pub fn snapshot_from_live_parts(
+    captured_ns: u64,
+    host: HostMetrics,
+    storage: StorageMetrics,
+    processes: ProcessMetrics,
+    docker: DockerSource,
+    cpu_status: SourceStatus
+) -> Snapshot {
+    Snapshot {
+        captured_ns: captured_ns,
+        cpu: cpu_source_from_host(host, cpu_status),
+        memory: memory_source_from_host(host),
+        root: root_disk_source_from_storage(storage),
+        processes: process_source_from_metrics(processes),
+        docker: docker.clone(),
+    }
+}

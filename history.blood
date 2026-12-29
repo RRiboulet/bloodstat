@@ -1,0 +1,757 @@
+/// Bounded in-memory history: fixed-capacity generic series keyed by string.
+///
+/// Storage is process-local and never persisted. Samples are evicted by
+/// retention age and a fixed per-series ring capacity; series are evicted when
+/// expired and bounded by a series cap under identity churn. Missing/stale
+/// intervals stay explicit gaps and incomplete windows stay marked partial.
+namespace main
+
+pub const HISTORY_DEFAULT_MAX_SERIES: u64 = 512
+pub const HISTORY_HARD_MAX_SAMPLES: u64 = 32_768
+pub const HISTORY_MIN_SAMPLES: u64 = 4
+
+@derive(Copy)
+pub struct HistoryConfig {
+    pub retention_ns: u64
+    pub max_series: u64
+    pub max_samples_per_series: u64
+    pub gap_after_ns: u64
+}
+
+/// Defaults derived from the built-in configuration: 5m retention, 2s gap
+/// threshold and bounded series/sample capacities.
+priv fn HistoryConfig.default() -> HistoryConfig {
+    HistoryConfig.from_config(default_config())
+}
+
+/// Explicit bounds for tests or callers that do not use config.blood.
+priv fn HistoryConfig.new(
+    retention_ns: u64,
+    max_series: u64,
+    max_samples_per_series: u64
+) -> HistoryConfig {
+    HistoryConfig {
+        retention_ns: retention_ns,
+        max_series: max_series,
+        max_samples_per_series: max_samples_per_series,
+        gap_after_ns: 0,
+    }
+}
+
+/// Derive history bounds from validated configuration. Sampling capacity allows
+/// twice the configured refresh cadence across the whole retention window while
+/// staying under a hard allocation cap.
+pub fn HistoryConfig.from_config(config: Config) -> HistoryConfig {
+    let refresh = if config.refresh_ns > 0 {
+        config.refresh_ns.to_u64()
+    } else {
+        REFRESH_DEFAULT_NS.to_u64()
+    }
+    let retention = if config.history_ns > 0 {
+        config.history_ns.to_u64()
+    } else {
+        HISTORY_DEFAULT_NS.to_u64()
+    }
+    let half_refresh = std.num.max(refresh / 2, 1)
+    let desired = retention / half_refresh + 4
+    HistoryConfig {
+        retention_ns: retention,
+        max_series: HISTORY_DEFAULT_MAX_SERIES,
+        max_samples_per_series: std.num.clamp(desired, HISTORY_MIN_SAMPLES, HISTORY_HARD_MAX_SAMPLES),
+        gap_after_ns: refresh * 2,
+    }
+}
+
+/// One timestamped entry. `None` is an explicit missing/stale marker, never a
+/// fabricated measurement.
+@derive(Copy)
+pub struct HistorySample<T: std.Copy> {
+    pub at_ns: u64
+    pub value: Option<T>
+}
+
+@derive(Copy, Eq)
+pub struct HistoryGap {
+    pub start_ns: u64
+    pub end_ns: u64
+}
+
+/// A bounded view of one series at a point in time.
+pub struct HistoryWindow<T: std.Copy> {
+    pub key: str
+    pub requested_ns: u64
+    pub effective_ns: u64
+    pub window_start_ns: u64
+    pub window_end_ns: u64
+    pub samples: Vec<HistorySample<T>>
+    pub gaps: Vec<HistoryGap>
+    pub partial: bool
+    pub coverage_ns: u64
+    pub present_count: u64
+    pub missing_count: u64
+}
+
+/// Fixed-capacity generic ring for one metric/identity.
+pub struct HistorySeries<T: std.Copy> {
+    priv samples: Vec<HistorySample<T>>
+    priv max_samples: u64
+    priv retention_ns: u64
+    priv gap_after_ns: u64
+    priv touch_seq: u64
+}
+
+pub fn HistorySeries.new<T: std.Copy>(
+    max_samples: u64,
+    retention_ns: u64,
+    gap_after_ns: u64
+) -> HistorySeries<T> {
+    let cap = std.num.clamp(max_samples, 1, HISTORY_HARD_MAX_SAMPLES)
+    let retention = std.num.max(retention_ns, 1)
+    HistorySeries<T> {
+        samples: Vec.with_capacity(cap),
+        max_samples: cap,
+        retention_ns: retention,
+        gap_after_ns: gap_after_ns,
+        touch_seq: 0,
+    }
+}
+
+/// Append a successful or missing sample. Out-of-order timestamps are ignored;
+/// a repeated timestamp replaces the last entry so capacity and order stay
+/// canonical. Age is measured against `now_ns`.
+priv fn trim_series<T: std.Copy>(mut s: HistorySeries<T>, now_ns: u64) {
+    let total = s.samples.len()
+    let drop_count = 0u64
+    while drop_count < total {
+        let oldest = s.samples[drop_count].at_ns
+        if now_ns > oldest && now_ns - oldest > s.retention_ns {
+            drop_count += 1
+        } else {
+            break
+        }
+    }
+    let remaining = total - drop_count
+    if remaining > s.max_samples {
+        drop_count += remaining - s.max_samples
+    }
+    if drop_count > 0 {
+        s.samples.drop_front(drop_count)
+    }
+}
+
+priv fn record_sample<T: std.Copy>(
+    mut s: HistorySeries<T>,
+    at_ns: u64,
+    move value: Option<T>,
+    now_ns: u64
+) {
+    let n = s.samples.len()
+    let append = true
+    if n > 0 {
+        let last_at = s.samples[n - 1].at_ns
+        if at_ns < last_at {
+            append = false
+        } else if at_ns == last_at {
+            s.samples[n - 1] = HistorySample<T> { at_ns: at_ns, value: value }
+            append = false
+        }
+    }
+    if append {
+        s.samples.push(HistorySample<T> { at_ns: at_ns, value: value })
+    }
+    trim_series<T>(mut s, now_ns)
+}
+
+/// Record one successful sample.
+priv fn HistorySeries.push<T: std.Copy>(mut s: HistorySeries<T>, at_ns: u64, move value: T) {
+    record_sample<T>(mut s, at_ns, .Some(value), at_ns)
+}
+
+/// Record an explicit missing/stale interval marker.
+pub fn HistorySeries.mark_missing<T: std.Copy>(mut s: HistorySeries<T>, at_ns: u64) {
+    record_sample<T>(mut s, at_ns, .None, at_ns)
+}
+
+/// Record either a value or a gap marker.
+pub fn HistorySeries.record<T: std.Copy>(mut s: HistorySeries<T>, at_ns: u64, move value: Option<T>) {
+    record_sample<T>(mut s, at_ns, value, at_ns)
+}
+
+/// Drop samples older than retention relative to `now_ns`. Returns removed count.
+pub fn HistorySeries.prune<T: std.Copy>(mut s: HistorySeries<T>, now_ns: u64) -> u64 {
+    let removed = 0u64
+    while s.samples.len() > 0 {
+        let oldest = s.samples[0].at_ns
+        if now_ns > oldest && now_ns - oldest > s.retention_ns {
+            std.Vec.drop_front(mut s.samples, 1)
+            removed += 1
+        } else {
+            break
+        }
+    }
+    removed
+}
+
+pub fn HistorySeries.len<T: std.Copy>(s: HistorySeries<T>) -> u64 {
+    s.samples.len()
+}
+
+priv fn HistorySeries.capacity<T: std.Copy>(s: HistorySeries<T>) -> u64 {
+    s.max_samples
+}
+
+priv fn HistorySeries.retention_ns<T: std.Copy>(s: HistorySeries<T>) -> u64 {
+    s.retention_ns
+}
+
+pub fn HistorySeries.is_empty<T: std.Copy>(s: HistorySeries<T>) -> bool {
+    s.samples.len() == 0
+}
+
+priv fn HistorySeries.first_at<T: std.Copy>(s: HistorySeries<T>) -> Option<u64> {
+    if s.samples.len() == 0 {
+        return .None
+    }
+    .Some(s.samples[0].at_ns)
+}
+
+priv fn HistorySeries.last_at<T: std.Copy>(s: HistorySeries<T>) -> Option<u64> {
+    if s.samples.len() == 0 {
+        return .None
+    }
+    .Some(s.samples[s.samples.len() - 1].at_ns)
+}
+
+priv fn HistorySeries.samples<T: std.Copy>(s: HistorySeries<T>) -> Vec<HistorySample<T>> {
+    let out: Vec<HistorySample<T>> = []
+    let i = 0u64
+    while i < s.samples.len() {
+        let at = s.samples[i].at_ns
+        let value: Option<T> = s.samples[i].value
+        out.push(HistorySample<T> { at_ns: at, value: value })
+        i += 1
+    }
+    out
+}
+
+/// Build a bounded view, marking partial coverage and missing/stale gaps.
+pub fn HistorySeries.window<T: std.Copy>(
+    s: HistorySeries<T>,
+    now_ns: u64,
+    view_ns: u64
+) -> HistoryWindow<T> {
+    window_for_series(s, "", now_ns, view_ns)
+}
+
+priv fn window_for_series<T: std.Copy>(
+    s: view HistorySeries<T>,
+    key: str,
+    now_ns: u64,
+    view_ns: u64
+) -> HistoryWindow<T> {
+    window_from_samples<T>(
+        s.samples,
+        key,
+        now_ns,
+        view_ns,
+        s.retention_ns,
+        s.gap_after_ns
+    )
+}
+
+priv fn window_from_samples<T: std.Copy>(
+    samples: Vec<HistorySample<T>>,
+    key: str,
+    now_ns: u64,
+    view_ns: u64,
+    retention_ns: u64,
+    gap_after_ns: u64
+) -> HistoryWindow<T> {
+    let requested = if view_ns == 0 { retention_ns } else { view_ns }
+    let effective = std.num.min(requested, retention_ns)
+    let start_ns = if now_ns > effective { now_ns - effective } else { 0 }
+    let out_samples: Vec<HistorySample<T>> = []
+    let gaps: Vec<HistoryGap> = []
+    let present_count = 0u64
+    let missing_count = 0u64
+    let first_seen: Option<u64> = .None
+    let last_seen: Option<u64> = .None
+    let first_present: Option<u64> = .None
+    let last_present: Option<u64> = .None
+    let run_start: Option<u64> = .None
+
+    let i = 0u64
+    while i < samples.len() {
+        let at = samples[i].at_ns
+        let value: Option<T> = samples[i].value
+        if at >= start_ns && at <= now_ns {
+            if first_seen.is_none() {
+                first_seen = .Some(at)
+            }
+            last_seen = .Some(at)
+            out_samples.push(HistorySample<T> { at_ns: at, value: value })
+            match value {
+                .Some(_) => {
+                    if first_present.is_none() {
+                        first_present = .Some(at)
+                    }
+                    present_count += 1
+                    if run_start is .Some(rs) {
+                        let gap_start = match last_present {
+                            .Some(lp) => lp,
+                            .None => rs,
+                        }
+                        gaps.push(HistoryGap { start_ns: gap_start, end_ns: at })
+                        run_start = .None
+                    } else if last_present is .Some(lp) {
+                        if gap_after_ns > 0 && at > lp && at - lp > gap_after_ns {
+                            gaps.push(HistoryGap { start_ns: lp, end_ns: at })
+                        }
+                    }
+                    last_present = .Some(at)
+                },
+                .None => {
+                    missing_count += 1
+                    if run_start.is_none() {
+                        run_start = .Some(at)
+                    }
+                },
+            }
+        }
+        i += 1
+    }
+
+    if run_start is .Some(rs) {
+        let gap_start = match last_present {
+            .Some(lp) => lp,
+            .None => rs,
+        }
+        let gap_end = if now_ns >= rs { now_ns } else { rs }
+        gaps.push(HistoryGap { start_ns: gap_start, end_ns: gap_end })
+    } else if last_present is .Some(lp) {
+        if gap_after_ns > 0 && now_ns > lp && now_ns - lp > gap_after_ns {
+            gaps.push(HistoryGap { start_ns: lp, end_ns: now_ns })
+        }
+    }
+
+    let partial = effective < requested || now_ns < effective || present_count == 0
+    if first_seen is .Some(fs) {
+        if fs > start_ns {
+            partial = true
+        }
+    } else {
+        partial = true
+    }
+    if last_seen is .Some(ls) {
+        if ls < now_ns {
+            partial = true
+        }
+    } else {
+        partial = true
+    }
+
+    let coverage_ns = match (first_present, last_present) {
+        (.Some(fp), .Some(lp)) => if lp >= fp { lp - fp } else { 0 },
+        _ => 0,
+    }
+    HistoryWindow<T> {
+        key: key.clone(),
+        requested_ns: requested,
+        effective_ns: effective,
+        window_start_ns: start_ns,
+        window_end_ns: now_ns,
+        samples: out_samples,
+        gaps: gaps,
+        partial: partial,
+        coverage_ns: coverage_ns,
+        present_count: present_count,
+        missing_count: missing_count,
+    }
+}
+
+/// Process-local history store mapping string identities to bounded series.
+pub struct History<T: std.Copy> {
+    pub config: HistoryConfig
+    priv series: Map<str, HistorySeries<T>>
+    priv seq: u64
+    priv now_ns: u64
+}
+
+pub fn History.new<T: std.Copy>(config: HistoryConfig) -> History<T> {
+    let retention = std.num.max(config.retention_ns, 1)
+    let max_series = std.num.max(config.max_series, 1)
+    let max_samples = std.num.clamp(
+        config.max_samples_per_series,
+        1,
+        HISTORY_HARD_MAX_SAMPLES
+    )
+    History<T> {
+        config: HistoryConfig {
+            retention_ns: retention,
+            max_series: max_series,
+            max_samples_per_series: max_samples,
+            gap_after_ns: config.gap_after_ns,
+        },
+        series: Map.new<str, HistorySeries<T>>(),
+        seq: 0,
+        now_ns: 0,
+    }
+}
+
+pub fn History.from_config<T: std.Copy>(config: Config) -> History<T> {
+    History.new<T>(HistoryConfig.from_config(config))
+}
+
+priv fn evict_oldest<T: std.Copy>(mut h: History<T>) {
+    let keys = h.series.keys_view()
+    let vals = h.series.values_view()
+    let n = keys.len
+    if n == 0 {
+        return
+    }
+    let oldest_key = keys[0].clone()
+    let oldest_seq = vals[0].touch_seq
+    let i = 1u64
+    while i < n {
+        let seq = vals[i].touch_seq
+        if seq < oldest_seq || (seq == oldest_seq && keys[i].cmp(oldest_key) == .Less) {
+            oldest_seq = seq
+            oldest_key = keys[i].clone()
+        }
+        i += 1
+    }
+    let _ = h.series.remove(oldest_key)
+}
+
+/// Drop samples older than retention and evict empty/expired series.
+/// Returns the number of removed samples.
+pub fn History.prune<T: std.Copy>(mut h: History<T>, now_ns: u64) -> u64 {
+    let now = std.num.max(h.now_ns, now_ns)
+    h.now_ns = now
+    let removed = 0u64
+    let vals = h.series.values_view_mut()
+    for ser in mut vals {
+        removed += ser.prune(now)
+    }
+    let stale: Vec<str> = []
+    let keys = h.series.keys_view()
+    let current = h.series.values_view()
+    let i = 0u64
+    while i < keys.len {
+        if current[i].is_empty() {
+            stale.push(keys[i].clone())
+        }
+        i += 1
+    }
+    for key in move stale {
+        let _ = h.series.remove(key)
+    }
+    removed
+}
+
+/// Record one value or missing marker for a string key. The store keeps both
+/// sample count and series count bounded even under identity churn.
+pub fn History.record<T: std.Copy>(mut h: History<T>, key: str, at_ns: u64, move value: Option<T>) {
+    let now = std.num.max(h.now_ns, at_ns)
+    h.now_ns = now
+    let _ = h.prune(now)
+    if now > at_ns && now - at_ns > h.config.retention_ns {
+        return
+    }
+    let idx = if h.contains(key) {
+        h.series.index_of_str_opt(key) ?? 0
+    } else {
+        if h.series.len() >= h.config.max_series {
+            evict_oldest(mut h)
+        }
+        let ser = HistorySeries.new<T>(
+            h.config.max_samples_per_series,
+            h.config.retention_ns,
+            h.config.gap_after_ns
+        )
+        h.series.insert(key.clone(), move ser)
+        h.series.index_of_str_opt(key) ?? 0
+    }
+    h.seq += 1
+    let seq = h.seq
+    let vals = h.series.values_view_mut()
+    record_sample<T>(mut vals[idx], at_ns, value, now)
+    vals[idx].touch_seq = seq
+}
+
+priv fn History.push<T: std.Copy>(mut h: History<T>, key: str, at_ns: u64, move value: T) {
+    h.record(key, at_ns, .Some(value))
+}
+
+pub fn History.mark_missing<T: std.Copy>(mut h: History<T>, key: str, at_ns: u64) {
+    h.record(key, at_ns, .None)
+}
+
+priv fn History.series_count<T: std.Copy>(h: History<T>) -> u64 {
+    h.series.len()
+}
+
+pub fn History.contains<T: std.Copy>(h: History<T>, key: str) -> bool {
+    h.series.contains_str(key)
+}
+
+pub fn History.sample_count<T: std.Copy>(h: History<T>, key: str) -> u64 {
+    if h.series.get_view_str(key) is .Some(ser) {
+        return ser.len()
+    }
+    0
+}
+
+pub fn History.samples<T: std.Copy>(h: History<T>, key: str) -> Vec<HistorySample<T>> {
+    let out: Vec<HistorySample<T>> = []
+    if h.series.get_cloned_str(key) is .Some(ser) {
+        let i = 0u64
+        while i < ser.samples.len() {
+            let at = ser.samples[i].at_ns
+            let value: Option<T> = ser.samples[i].value
+            out.push(HistorySample<T> { at_ns: at, value: value })
+            i += 1
+        }
+    }
+    out
+}
+
+pub fn History.keys<T: std.Copy>(h: History<T>) -> Vec<str> {
+    let out: Vec<str> = []
+    for key in h.series.keys_view() {
+        out.push(key.clone())
+    }
+    out
+}
+
+/// Query a key at `now_ns` for `view_ns` (0 means configured retention). A
+/// missing key still returns an explicit partial empty window.
+pub fn History.window<T: std.Copy>(
+    h: History<T>,
+    key: str,
+    now_ns: u64,
+    view_ns: u64
+) -> HistoryWindow<T> {
+    if h.sample_count(key) > 0 {
+        let samples = h.samples(key)
+        return window_from_samples<T>(
+            samples,
+            key,
+            now_ns,
+            view_ns,
+            h.config.retention_ns,
+            h.config.gap_after_ns
+        )
+    }
+    let requested = if view_ns == 0 { h.config.retention_ns } else { view_ns }
+    let effective = std.num.min(requested, h.config.retention_ns)
+    let start_ns = if now_ns > effective { now_ns - effective } else { 0 }
+    let out: Vec<HistorySample<T>> = []
+    let gaps: Vec<HistoryGap> = []
+    HistoryWindow<T> {
+        key: key.clone(),
+        requested_ns: requested,
+        effective_ns: effective,
+        window_start_ns: start_ns,
+        window_end_ns: now_ns,
+        samples: out,
+        gaps: gaps,
+        partial: true,
+        coverage_ns: 0,
+        present_count: 0,
+        missing_count: 0,
+    }
+}
+
+pub fn History.clear<T: std.Copy>(mut h: History<T>) {
+    h.series.clear()
+    h.seq = 0
+    h.now_ns = 0
+}
+
+test "history config derives bounded options for every retention" {
+    let d = HistoryConfig.default()
+    assert d.retention_ns == HISTORY_DEFAULT_NS.to_u64()
+    assert d.max_series == HISTORY_DEFAULT_MAX_SERIES
+    assert d.max_samples_per_series >= 8 && d.max_samples_per_series <= HISTORY_HARD_MAX_SAMPLES
+    assert d.gap_after_ns == REFRESH_DEFAULT_NS.to_u64() * 2
+
+    let retentions: Vec<i64> = [HISTORY_1M_NS, HISTORY_5M_NS, HISTORY_15M_NS]
+    for ret in retentions {
+        let cfg = default_config()
+        cfg.history_ns = ret
+        let hc = HistoryConfig.from_config(cfg)
+        assert hc.retention_ns == ret.to_u64()
+        assert hc.max_series > 0
+        assert hc.max_samples_per_series >= 4 && hc.max_samples_per_series <= HISTORY_HARD_MAX_SAMPLES
+        assert hc.max_samples_per_series >= ret.to_u64() / 2_000_000_000 + 1
+        assert hc.gap_after_ns == 4_000_000_000
+    }
+    let tiny = HistoryConfig.new(60_000_000_000, 3, 2)
+    assert tiny.retention_ns == 60_000_000_000
+    assert tiny.max_series == 3 && tiny.max_samples_per_series == 2 && tiny.gap_after_ns == 0
+}
+
+test "generic series enforces fixed capacity, ordering and replacement" {
+    let s: HistorySeries<u64> = HistorySeries.new(4, 1_000_000, 0)
+    assert s.capacity() == 4 && s.retention_ns() == 1_000_000
+    let i = 0u64
+    while i < 10 {
+        s.push(i * 100, i * 10)
+        i += 1
+    }
+    assert s.len() == 4
+    assert s.first_at() is .Some(600)
+    assert s.last_at() is .Some(900)
+    let sm = s.samples()
+    assert sm.len() == 4
+    assert sm[0].at_ns == 600 && sm[0].value == .Some(60)
+    assert sm[3].at_ns == 900 && sm[3].value == .Some(90)
+
+    s.push(900, 91)
+    assert s.len() == 4 && s.samples()[3].value == .Some(91)
+    s.push(500, 1)
+    assert s.len() == 4 && s.last_at() is .Some(900)
+    assert s.samples()[0].at_ns == 600
+
+    let f: HistorySeries<f64> = HistorySeries.new(2, 1000, 0)
+    f.push(0, 1.5)
+    f.push(10, 2.5)
+    f.push(20, 3.5)
+    assert f.len() == 2 && f.samples()[0].value == .Some(2.5)
+    assert f.samples()[1].value == .Some(3.5)
+}
+
+test "fake clock beyond 15m evicts expired samples and identities for each retention" {
+    let retentions: Vec<i64> = [HISTORY_1M_NS, HISTORY_5M_NS, HISTORY_15M_NS]
+    for ret in retentions {
+        let cfg = default_config()
+        cfg.history_ns = ret
+        let hc = HistoryConfig.from_config(cfg)
+        let h: History<u64> = History.new(hc)
+        let step = 5_000_000_000u64
+        let end = 16 * 60_000_000_000u64
+        let now = 0u64
+        while now <= end {
+            h.push("cpu", now, now / 1_000_000_000)
+            now += step
+        }
+        let retention = ret.to_u64()
+        let expected = retention / step + 1
+        let sm = h.samples("cpu")
+        assert sm.len() == expected
+        assert sm.len() <= hc.max_samples_per_series
+        assert sm[0].at_ns >= end - retention
+        assert sm[sm.len() - 1].at_ns == end
+
+        let late = end + retention + 1
+        let removed = h.prune(late)
+        assert removed == expected
+        assert h.sample_count("cpu") == 0
+        assert h.series_count() == 0
+    }
+}
+
+test "series capacity and identity churn evict bounded samples and series" {
+    let cfg = HistoryConfig {
+        retention_ns: 60_000_000_000,
+        max_series: 16,
+        max_samples_per_series: 4,
+        gap_after_ns: 0,
+    }
+    let s: History<u64> = History.new(cfg)
+    let j = 0u64
+    while j < 10 {
+        s.push("hot", j * 1000, j)
+        j += 1
+    }
+    assert s.sample_count("hot") == 4
+    assert s.samples("hot")[0].at_ns == 6000
+
+    let h: History<u64> = History.new(cfg)
+    let i = 0u64
+    while i < 5000 {
+        let key = "pid:${i}"
+        h.push(key, 1000, i)
+        i += 1
+    }
+    assert h.series_count() == 16
+    assert !h.contains("pid:0")
+    assert !h.contains("pid:4983")
+    assert h.contains("pid:4984")
+    assert h.contains("pid:4999")
+    assert h.sample_count("pid:4999") == 1
+    assert h.keys().len() == 16
+
+    let removed = h.prune(61_000_000_001)
+    assert removed == 16
+    assert h.series_count() == 0
+    assert !h.contains("pid:4999")
+}
+
+test "windows mark partial coverage and keep stale and paused intervals as gaps" {
+    let cfg = HistoryConfig {
+        retention_ns: 60_000_000_000,
+        max_series: 8,
+        max_samples_per_series: 64,
+        gap_after_ns: 4_000_000_000,
+    }
+    let h: History<f64> = History.new(cfg)
+    h.push("cpu", 10_000_000_000, 10.0)
+    let early = h.window("cpu", 12_000_000_000, 60_000_000_000)
+    assert early.partial
+    assert early.present_count == 1 && early.samples.len() == 1
+    assert early.samples[0].at_ns == 10_000_000_000 && early.samples[0].value == .Some(10.0)
+    assert early.gaps.len() == 0
+
+    h.push("cpu", 12_000_000_000, 12.0)
+    h.mark_missing("cpu", 16_000_000_000)
+    h.mark_missing("cpu", 20_000_000_000)
+    h.push("cpu", 24_000_000_000, 24.0)
+    let stale = h.window("cpu", 24_000_000_000, 30_000_000_000)
+    assert stale.present_count == 3 && stale.missing_count == 2
+    assert stale.samples.len() == 5
+    assert stale.samples[2].value is .None
+    assert stale.samples[3].value is .None
+    assert stale.gaps.len() == 1
+    assert stale.gaps[0].start_ns == 12_000_000_000 && stale.gaps[0].end_ns == 24_000_000_000
+    assert stale.partial
+
+    let p: History<f64> = History.new(cfg)
+    let t = 100_000_000_000u64
+    p.push("disk", t, 1.0)
+    p.push("disk", t + 2_000_000_000, 2.0)
+    p.push("disk", t + 4_000_000_000, 3.0)
+    p.push("disk", t + 14_000_000_000, 4.0)
+    let paused = p.window("disk", t + 14_000_000_000, 30_000_000_000)
+    assert paused.present_count == 4
+    assert paused.gaps.len() == 1
+    assert paused.gaps[0].start_ns == t + 4_000_000_000
+    assert paused.gaps[0].end_ns == t + 14_000_000_000
+    assert paused.partial
+    let tail = p.window("disk", t + 20_000_000_000, 30_000_000_000)
+    assert tail.partial && tail.gaps.len() == 2
+    assert tail.gaps[1].start_ns == t + 14_000_000_000
+    assert tail.gaps[1].end_ns == t + 20_000_000_000
+
+    let f: History<u64> = History.new(cfg)
+    let k = 0u64
+    while k <= 120 {
+        f.push("cpu", k * 1_000_000_000, k)
+        k += 3
+    }
+    let full = f.window("cpu", 120_000_000_000, 30_000_000_000)
+    assert !full.partial
+    assert full.gaps.len() == 0
+    assert full.present_count == 11
+    assert full.samples.len() == 11
+    assert full.coverage_ns == 30_000_000_000
+    assert full.window_start_ns == 90_000_000_000
+    let clipped = f.window("cpu", 120_000_000_000, 120_000_000_000)
+    assert clipped.partial && clipped.effective_ns == 60_000_000_000
+
+    let empty: History<u64> = History.new(cfg)
+    let missing = empty.window("absent", 5_000_000_000, 60_000_000_000)
+    assert missing.partial && missing.key == "absent"
+    assert missing.samples.len() == 0 && missing.present_count == 0
+}

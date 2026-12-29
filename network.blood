@@ -1,0 +1,471 @@
+/// Real Linux /proc/net/dev sampling and per-interface rate deltas.
+///
+/// Every valid /proc/net/dev interface is reported individually. The labelled
+/// aggregate sums non-loopback interfaces only: loopback (`lo`) is excluded.
+/// All non-loopback interfaces, including virtual devices such as veth, bridges,
+/// bonds and VLANs, contribute to the aggregate; because virtual traffic can be
+/// observed on more than one stacked device, the aggregate may double count.
+/// Missing baselines, counter rollback, zero elapsed time and interface
+/// addition/removal/reappearance produce `None` gaps instead of misleading rates.
+namespace main
+
+@derive(Copy)
+pub struct NetDevCounters {
+    pub rx_bytes: u64
+    pub tx_bytes: u64
+}
+
+pub struct NetDevInterface {
+    pub name: str
+    pub counters: NetDevCounters
+}
+
+pub struct NetworkRawSample {
+    pub interfaces: Vec<NetDevInterface>
+}
+
+pub struct NetworkInterfaceMetrics {
+    pub name: str
+    pub is_loopback: bool
+    pub rx_bytes_per_second: Option<f64>
+    pub tx_bytes_per_second: Option<f64>
+}
+
+pub struct NetworkMetrics {
+    pub captured_ns: u64
+    pub interfaces: Vec<NetworkInterfaceMetrics>
+    pub aggregate_rx_bytes_per_second: Option<f64>
+    pub aggregate_tx_bytes_per_second: Option<f64>
+}
+
+pub fn is_loopback_interface(name: str) -> bool {
+    name == "lo"
+}
+
+priv fn network_parse_u64(s: str) -> Option<u64> {
+    try {
+        .Some(std.num.parse_u64(s)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow {} => .None,
+    }
+}
+
+pub fn parse_net_dev(text: str) -> NetworkRawSample {
+    let interfaces: Vec<NetDevInterface> = []
+    for line in text.lines() {
+        let parts = line.split(":")
+        if parts.len() != 2 {
+            continue
+        }
+        let name = parts[0].trim()
+        if name.is_empty() {
+            continue
+        }
+        let fields = parts[1].split_whitespace()
+        // Receive bytes is field 0; transmit bytes is field 8. Missing or
+        // malformed counters skip the entry rather than becoming zero traffic.
+        if fields.len() < 9 {
+            continue
+        }
+        let .Some(rx_bytes) = network_parse_u64(fields[0]) else { continue }
+        let .Some(tx_bytes) = network_parse_u64(fields[8]) else { continue }
+        interfaces.push(NetDevInterface {
+            name: name.clone(),
+            counters: NetDevCounters { rx_bytes: rx_bytes, tx_bytes: tx_bytes },
+        })
+    }
+    NetworkRawSample { interfaces: interfaces }
+}
+
+priv fn network_read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+pub fn read_network_raw() -> Option<NetworkRawSample> needs { std.sys.Fs } {
+    let text = network_read_text_opt("/proc/net/dev")?
+    .Some(parse_net_dev(text))
+}
+
+priv fn network_rate(before: u64, after: u64, elapsed_ns: u64) -> Option<f64> {
+    if elapsed_ns == 0 {
+        return .None
+    }
+    if after < before {
+        return .None
+    }
+    let delta = after - before
+    .Some((delta.to_f64() * 1_000_000_000.0) / elapsed_ns.to_f64())
+}
+
+priv fn network_prev_counters(prev: Option<NetworkRawSample>, name: str) -> Option<NetDevCounters> {
+    let .Some(raw) = prev else { return .None }
+    for item in raw.interfaces {
+        if item.name == name {
+            return .Some(item.counters)
+        }
+    }
+    .None
+}
+
+priv fn network_has_interface(raw: NetworkRawSample, name: str) -> bool {
+    for item in raw.interfaces {
+        if item.name == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn network_count_non_loopback(raw: NetworkRawSample) -> u64 {
+    let count = 0
+    for item in raw.interfaces {
+        if !is_loopback_interface(item.name) {
+            count += 1
+        }
+    }
+    count
+}
+
+priv fn network_same_non_loopback_set(before: NetworkRawSample, after: NetworkRawSample) -> bool {
+    if network_count_non_loopback(before) != network_count_non_loopback(after) {
+        return false
+    }
+    for item in before.interfaces {
+        if !is_loopback_interface(item.name) && !network_has_interface(after, item.name) {
+            return false
+        }
+    }
+    for item in after.interfaces {
+        if !is_loopback_interface(item.name) && !network_has_interface(before, item.name) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn network_delta(
+    prev: Option<NetworkRawSample>,
+    curr: NetworkRawSample,
+    elapsed_ns: u64,
+    captured_ns: u64
+) -> NetworkMetrics {
+    let set_unchanged = match prev {
+        .Some(before) => network_same_non_loopback_set(before, curr),
+        .None => false,
+    }
+    let has_non_loopback = network_count_non_loopback(curr) > 0
+    let aggregate_possible = elapsed_ns > 0 && prev.is_some() && set_unchanged && has_non_loopback
+    let aggregate_rx_ok = aggregate_possible
+    let aggregate_tx_ok = aggregate_possible
+    let aggregate_rx = 0.0
+    let aggregate_tx = 0.0
+
+    let interfaces: Vec<NetworkInterfaceMetrics> = []
+    for item in curr.interfaces {
+        let loopback = is_loopback_interface(item.name)
+        let before_opt = network_prev_counters(prev, item.name)
+        let rx_rate: Option<f64> = if before_opt is .Some(before) {
+            network_rate(before.rx_bytes, item.counters.rx_bytes, elapsed_ns)
+        } else {
+            .None
+        }
+        let tx_rate: Option<f64> = if before_opt is .Some(before) {
+            network_rate(before.tx_bytes, item.counters.tx_bytes, elapsed_ns)
+        } else {
+            .None
+        }
+        if !loopback {
+            if rx_rate is .Some(rate) {
+                aggregate_rx += rate
+            } else {
+                aggregate_rx_ok = false
+            }
+            if tx_rate is .Some(rate) {
+                aggregate_tx += rate
+            } else {
+                aggregate_tx_ok = false
+            }
+        }
+        interfaces.push(NetworkInterfaceMetrics {
+            name: item.name.clone(),
+            is_loopback: loopback,
+            rx_bytes_per_second: rx_rate,
+            tx_bytes_per_second: tx_rate,
+        })
+    }
+
+    let aggregate_rx_bytes_per_second: Option<f64> = if aggregate_rx_ok {
+        .Some(aggregate_rx)
+    } else {
+        .None
+    }
+    let aggregate_tx_bytes_per_second: Option<f64> = if aggregate_tx_ok {
+        .Some(aggregate_tx)
+    } else {
+        .None
+    }
+    NetworkMetrics {
+        captured_ns: captured_ns,
+        interfaces: interfaces,
+        aggregate_rx_bytes_per_second: aggregate_rx_bytes_per_second,
+        aggregate_tx_bytes_per_second: aggregate_tx_bytes_per_second,
+    }
+}
+
+pub fn collect_network_once(sample_ns: i64) -> Option<NetworkMetrics> needs { std.sys.Fs, std.sys.Clock } {
+    let first = read_network_raw()?
+    let first_at = std.sys.Clock.now()
+    if sample_ns > 0 {
+        std.sys.Clock.sleep(std.time.Duration { ns: sample_ns })
+    }
+    let second = read_network_raw()?
+    let now = std.sys.Clock.now()
+    let elapsed = if now > first_at { now - first_at } else { 0 }
+    .Some(network_delta(.Some(first), second, elapsed, now))
+}
+
+pub fn empty_network_raw_sample() -> NetworkRawSample {
+    NetworkRawSample { interfaces: [] }
+}
+
+priv fn network_fmt_rate(rate: Option<f64>) -> str {
+    let .Some(v) = rate else { return "n/a" }
+    if !std.f64.is_finite(v) || v < 0.0 {
+        return "n/a"
+    }
+    if v >= 1_073_741_824.0 {
+        "${std.text.fmt_f64_fixed(v / 1_073_741_824.0, 1)}GiB/s"
+    } else if v >= 1_048_576.0 {
+        "${std.text.fmt_f64_fixed(v / 1_048_576.0, 1)}MiB/s"
+    } else if v >= 1024.0 {
+        "${std.text.fmt_f64_fixed(v / 1024.0, 1)}KiB/s"
+    } else {
+        "${std.text.fmt_f64_fixed(v, 0)}B/s"
+    }
+}
+
+priv fn network_push_line(mut out: str, line: str, width: u64) {
+    let w = if width == 0 { 1 } else { width }
+    out.push(truncate_cells(line, w))
+    out.push("\n")
+}
+
+pub fn render_network_report(m: NetworkMetrics, width: u64) -> str {
+    let out = ""
+    network_push_line(
+        mut out,
+        "Network aggregate (excludes loopback)  rx ${network_fmt_rate(m.aggregate_rx_bytes_per_second)}  tx ${network_fmt_rate(m.aggregate_tx_bytes_per_second)}",
+        width
+    )
+    if m.interfaces.is_empty() {
+        network_push_line(mut out, "  (no interfaces)", width)
+        return out
+    }
+    for iface in m.interfaces {
+        let name = sanitize(iface.name)
+        let scope = if iface.is_loopback { "  (loopback)" } else { "" }
+        network_push_line(
+            mut out,
+            "  ${name}  rx ${network_fmt_rate(iface.rx_bytes_per_second)}  tx ${network_fmt_rate(iface.tx_bytes_per_second)}${scope}",
+            width
+        )
+    }
+    out
+}
+
+test "paired counters 4096 apart over 2s give 2048 B/s and exclude loopback from aggregate" {
+    let before = parse_net_dev(
+        "Inter-|   Receive |  Transmit\n face |bytes packets errs drop fifo frame compressed multicast|bytes packets errs drop fifo colls carrier compressed\n    lo: 100 1 0 0 0 0 0 0 100 1 0 0 0 0 0 0\n  eth0: 1000 1 0 0 0 0 0 0 2000 1 0 0 0 0 0 0\n"
+    )
+    let after = parse_net_dev(
+        "    lo: 999999 10 0 0 0 0 0 0 999999 10 0 0 0 0 0 0\n  eth0: 5096 2 0 0 0 0 0 0 6096 2 0 0 0 0 0 0\n"
+    )
+    let metrics = network_delta(.Some(before), after, 2_000_000_000, 5_000_000_000)
+    assert metrics.captured_ns == 5_000_000_000
+    assert metrics.interfaces.len() == 2
+    assert metrics.interfaces[0].name == "lo" && metrics.interfaces[0].is_loopback
+    assert metrics.interfaces[0].rx_bytes_per_second == .Some((999899.0) / 2.0)
+    assert metrics.interfaces[1].name == "eth0"
+    assert metrics.interfaces[1].rx_bytes_per_second == .Some(2048.0)
+    assert metrics.interfaces[1].tx_bytes_per_second == .Some(2048.0)
+    assert metrics.aggregate_rx_bytes_per_second == .Some(2048.0)
+    assert metrics.aggregate_tx_bytes_per_second == .Some(2048.0)
+}
+
+test "missing baseline, zero elapsed and rollback produce gaps without spikes" {
+    let curr = parse_net_dev("  eth0: 4096 1 0 0 0 0 0 0 4096 1 0 0 0 0 0 0\n")
+    let no_prev = network_delta(.None, curr, 2_000_000_000, 1)
+    assert no_prev.interfaces[0].rx_bytes_per_second.is_none()
+    assert no_prev.interfaces[0].tx_bytes_per_second.is_none()
+    assert no_prev.aggregate_rx_bytes_per_second.is_none()
+    assert no_prev.aggregate_tx_bytes_per_second.is_none()
+
+    let prev = parse_net_dev("  eth0: 1000 1 0 0 0 0 0 0 1000 1 0 0 0 0 0 0\n")
+    let zero_time = network_delta(.Some(prev.clone()), curr, 0, 1)
+    assert zero_time.interfaces[0].rx_bytes_per_second.is_none()
+    assert zero_time.aggregate_rx_bytes_per_second.is_none()
+
+    let reset = parse_net_dev("  eth0: 500 1 0 0 0 0 0 0 3000 1 0 0 0 0 0 0\n")
+    let partial_reset = network_delta(.Some(prev.clone()), reset, 2_000_000_000, 1)
+    assert partial_reset.interfaces[0].rx_bytes_per_second.is_none()
+    assert partial_reset.interfaces[0].tx_bytes_per_second == .Some(1000.0)
+    assert partial_reset.aggregate_rx_bytes_per_second.is_none()
+    assert partial_reset.aggregate_tx_bytes_per_second == .Some(1000.0)
+
+    let both_reset = parse_net_dev("  eth0: 500 1 0 0 0 0 0 0 500 1 0 0 0 0 0 0\n")
+    let reset_metrics = network_delta(.Some(prev.clone()), both_reset, 2_000_000_000, 1)
+    assert reset_metrics.aggregate_rx_bytes_per_second.is_none()
+    assert reset_metrics.aggregate_tx_bytes_per_second.is_none()
+    // Equal counters are an observed zero rate, not a gap.
+    let flat = network_delta(.Some(prev.clone()), prev, 2_000_000_000, 1)
+    assert flat.interfaces[0].rx_bytes_per_second == .Some(0.0)
+    assert flat.aggregate_tx_bytes_per_second == .Some(0.0)
+}
+
+test "interface addition, removal and reappearance yield gaps then recover" {
+    let s1 = parse_net_dev(
+        "  eth0: 1000 1 0 0 0 0 0 0 1000 1 0 0 0 0 0 0\n  eth1: 1000 1 0 0 0 0 0 0 1000 1 0 0 0 0 0 0\n"
+    )
+    let s2 = parse_net_dev("  eth0: 3000 1 0 0 0 0 0 0 3000 1 0 0 0 0 0 0\n")
+    let removed = network_delta(.Some(s1), s2, 2_000_000_000, 1)
+    assert removed.interfaces.len() == 1
+    assert removed.interfaces[0].rx_bytes_per_second == .Some(1000.0)
+    assert removed.aggregate_rx_bytes_per_second.is_none()
+
+    let s3 = parse_net_dev("  eth0: 5000 1 0 0 0 0 0 0 5000 1 0 0 0 0 0 0\n")
+    let recovered = network_delta(.Some(s2), s3, 2_000_000_000, 1)
+    assert recovered.aggregate_rx_bytes_per_second == .Some(1000.0)
+    assert recovered.aggregate_tx_bytes_per_second == .Some(1000.0)
+
+    let s4 = parse_net_dev(
+        "  eth0: 7000 1 0 0 0 0 0 0 7000 1 0 0 0 0 0 0\n  eth1: 500 1 0 0 0 0 0 0 500 1 0 0 0 0 0 0\n"
+    )
+    let added = network_delta(.Some(s3), s4, 2_000_000_000, 1)
+    assert added.interfaces[1].name == "eth1"
+    assert added.interfaces[1].rx_bytes_per_second.is_none()
+    assert added.aggregate_rx_bytes_per_second.is_none()
+
+    let s5 = parse_net_dev(
+        "  eth0: 9000 1 0 0 0 0 0 0 9000 1 0 0 0 0 0 0\n  eth1: 2500 1 0 0 0 0 0 0 2500 1 0 0 0 0 0 0\n"
+    )
+    let reappeared = network_delta(.Some(s4), s5, 2_000_000_000, 1)
+    assert reappeared.interfaces[1].rx_bytes_per_second == .Some(1000.0)
+    assert reappeared.aggregate_rx_bytes_per_second == .Some(2000.0)
+}
+
+test "parse net dev skips malformed or missing fields and keeps zero readings" {
+    let raw = parse_net_dev(
+        "Inter-|   Receive |  Transmit\n face |bytes packets\n    lo: 10 1 0 0 0 0 0 0 20 1 0 0 0 0 0 0\nmissing: 1 2 3\n  zero: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n  bad: x 0 0 0 0 0 0 0 5 0 0 0 0 0 0 0\n"
+    )
+    assert raw.interfaces.len() == 2
+    assert raw.interfaces[0].name == "lo"
+    assert raw.interfaces[0].counters.rx_bytes == 10
+    assert raw.interfaces[1].name == "zero"
+    assert raw.interfaces[1].counters.rx_bytes == 0
+    assert raw.interfaces[1].counters.tx_bytes == 0
+    assert parse_net_dev("").interfaces.is_empty()
+    let only_lo_before = parse_net_dev("    lo: 10 1 0 0 0 0 0 0 20 1 0 0 0 0 0 0\n")
+    let only_lo_after = parse_net_dev("    lo: 30 1 0 0 0 0 0 0 60 1 0 0 0 0 0 0\n")
+    let metrics = network_delta(.Some(only_lo_before), only_lo_after, 2_000_000_000, 1)
+    assert metrics.interfaces[0].rx_bytes_per_second == .Some(10.0)
+    assert metrics.interfaces[0].tx_bytes_per_second == .Some(20.0)
+    assert metrics.aggregate_rx_bytes_per_second.is_none()
+    assert metrics.aggregate_tx_bytes_per_second.is_none()
+}
+
+test "real /proc/net/dev path feeds network collector" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proc/net")?
+        std.sys.write_text(
+            "/proc/net/dev",
+            "Inter-|   Receive |  Transmit\n  eth0: 100 1 0 0 0 0 0 0 200 1 0 0 0 0 0 0\n"
+        )?
+        let raw = read_network_raw() ?? empty_network_raw_sample()
+        assert raw.interfaces.len() == 1
+        assert raw.interfaces[0].name == "eth0"
+        assert raw.interfaces[0].counters.rx_bytes == 100
+        assert raw.interfaces[0].counters.tx_bytes == 200
+    }
+    provide { std.sys.MemFs } {
+        let raw = read_network_raw()
+        assert raw.is_none()
+    }
+}
+
+test "live Linux /proc/net/dev sample includes loopback and another device" {
+    provide { std.sys.Host } {
+        let .Some(raw) = read_network_raw() else { assert false }
+        assert !raw.interfaces.is_empty()
+        let has_loopback = false
+        for item in raw.interfaces {
+            if is_loopback_interface(item.name) {
+                has_loopback = true
+            }
+        }
+        assert has_loopback
+    }
+}
+
+test "plain network report labels aggregate, survives hostile names and fits width" {
+    let e = std.text.from_scalar(27)
+    let metrics = NetworkMetrics {
+        captured_ns: 1,
+        interfaces: [
+            NetworkInterfaceMetrics {
+                name: "lo",
+                is_loopback: true,
+                rx_bytes_per_second: .Some(2048.0),
+                tx_bytes_per_second: .Some(2048.0),
+            },
+            NetworkInterfaceMetrics {
+                name: "eth${e}[31m0",
+                is_loopback: false,
+                rx_bytes_per_second: .Some(0.0),
+                tx_bytes_per_second: .None,
+            },
+        ],
+        aggregate_rx_bytes_per_second: .Some(2048.0),
+        aggregate_tx_bytes_per_second: .None,
+    }
+    let text = render_network_report(metrics, 80)
+    assert !text.contains(e)
+    assert text.contains("Network aggregate (excludes loopback)")
+    assert text.contains("rx 2.0KiB/s")
+    assert text.contains("tx n/a")
+    assert text.contains("(loopback)")
+    assert text.contains("eth")
+    assert text.contains("rx 0B/s")
+    assert text.contains("tx n/a")
+    for line in text.lines() {
+        assert display_width(line) <= 80
+    }
+
+    let empty_metrics = NetworkMetrics {
+        captured_ns: 2,
+        interfaces: [],
+        aggregate_rx_bytes_per_second: .None,
+        aggregate_tx_bytes_per_second: .None,
+    }
+    let empty = render_network_report(empty_metrics, 80)
+    assert empty.contains("(no interfaces)")
+    assert empty.contains("n/a")
+    assert !empty.contains("0B/s")
+    let narrow = render_network_report(
+        NetworkMetrics {
+            captured_ns: 2,
+            interfaces: [],
+            aggregate_rx_bytes_per_second: .None,
+            aggregate_tx_bytes_per_second: .None,
+        },
+        32
+    )
+    for line in narrow.lines() {
+        assert display_width(line) <= 32
+    }
+}

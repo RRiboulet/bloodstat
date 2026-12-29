@@ -1,0 +1,533 @@
+/// Integrated live metrics: reuses host, network, storage, processes, config,
+/// diagnostics and bounded history modules. No Docker command is invoked here;
+/// callers may pass a separately collected DockerSource.
+namespace main
+
+pub const LIVE_SAMPLE_NS: i64 = 250_000_000
+pub const LIVE_TOP_PROCESSES: u64 = 5
+
+/// Diagnostic findings and coverage without the mutable evaluator state, which
+/// stays inside LiveCollector so incremental sustained rules retain history.
+pub struct DiagnosticReport {
+    pub diagnostics: Vec<Diagnostic>
+    pub coverage: Vec<CoverageEntry>
+}
+
+/// Bounded in-memory history for aggregate and identity-keyed live metrics.
+/// All stores share the configured retention and cardinality limits.
+pub struct LiveHistory {
+    pub cpu_percent: History<f64>
+    pub memory_available_percent: History<f64>
+    pub disk_percent: History<f64>
+    pub load1: History<f64>
+    pub network_rx_bps: History<f64>
+    pub network_tx_bps: History<f64>
+    pub interface_rx_bps: History<f64>
+    pub interface_tx_bps: History<f64>
+    pub process_cpu_percent: History<f64>
+    pub process_rss_bytes: History<f64>
+}
+
+pub fn LiveHistory.new(config: Config) -> LiveHistory {
+    let cpu: History<f64> = History.from_config<f64>(config)
+    let memory: History<f64> = History.from_config<f64>(config)
+    let disk: History<f64> = History.from_config<f64>(config)
+    let load: History<f64> = History.from_config<f64>(config)
+    let net_rx: History<f64> = History.from_config<f64>(config)
+    let net_tx: History<f64> = History.from_config<f64>(config)
+    let if_rx: History<f64> = History.from_config<f64>(config)
+    let if_tx: History<f64> = History.from_config<f64>(config)
+    let proc_cpu: History<f64> = History.from_config<f64>(config)
+    let proc_rss: History<f64> = History.from_config<f64>(config)
+    LiveHistory {
+        cpu_percent: cpu,
+        memory_available_percent: memory,
+        disk_percent: disk,
+        load1: load,
+        network_rx_bps: net_rx,
+        network_tx_bps: net_tx,
+        interface_rx_bps: if_rx,
+        interface_tx_bps: if_tx,
+        process_cpu_percent: proc_cpu,
+        process_rss_bytes: proc_rss,
+    }
+}
+
+pub fn LiveHistory.record(mut h: LiveHistory, live: LiveSnapshot) {
+    let at_ns = live.snapshot.captured_ns
+    let cpu_value: Option<f64> = if live.snapshot.cpu.status is .Ok {
+        live.snapshot.cpu.usage_percent
+    } else {
+        .None
+    }
+    h.cpu_percent.record("cpu:aggregate", at_ns, cpu_value)
+    let mem_value: Option<f64> = if live.snapshot.memory.status is .Ok {
+        host_memory_available_percent(live.host)
+    } else {
+        .None
+    }
+    h.memory_available_percent.record("memory:available", at_ns, mem_value)
+    let disk_value: Option<f64> = if live.snapshot.root.status is .Ok {
+        disk_used_percent(live.snapshot.root)
+    } else {
+        .None
+    }
+    h.disk_percent.record("disk:/", at_ns, disk_value)
+    h.load1.record("load:1m", at_ns, live.host.load1)
+    h.network_rx_bps.record("network:rx", at_ns, live.network.aggregate_rx_bytes_per_second)
+    h.network_tx_bps.record("network:tx", at_ns, live.network.aggregate_tx_bytes_per_second)
+
+    let iface_keys: Vec<str> = []
+    for iface in live.network.interfaces {
+        let key = iface.name.clone()
+        iface_keys.push(key.clone())
+        h.interface_rx_bps.record(key, at_ns, iface.rx_bytes_per_second)
+        h.interface_tx_bps.record(iface.name.clone(), at_ns, iface.tx_bytes_per_second)
+    }
+    let old_ifaces = h.interface_rx_bps.keys()
+    for old in old_ifaces {
+        if !live_has_key(iface_keys, old) {
+            h.interface_rx_bps.mark_missing(old.clone(), at_ns)
+            h.interface_tx_bps.mark_missing(old, at_ns)
+        }
+    }
+
+    let proc_keys: Vec<str> = []
+    for rec in live.processes.records {
+        let key = "${rec.pid}:${rec.start_time_ticks}"
+        proc_keys.push(key.clone())
+        h.process_cpu_percent.record(key.clone(), at_ns, rec.cpu_percent)
+        let rss_value: Option<f64> = match rec.rss_bytes {
+            .Some(bytes) => .Some(bytes.to_f64()),
+            .None => .None,
+        }
+        h.process_rss_bytes.record(key, at_ns, rss_value)
+    }
+    let old_procs = h.process_cpu_percent.keys()
+    for old in old_procs {
+        if !live_has_key(proc_keys, old) {
+            h.process_cpu_percent.mark_missing(old.clone(), at_ns)
+            h.process_rss_bytes.mark_missing(old, at_ns)
+        }
+    }
+}
+
+priv fn live_has_key(keys: Vec<str>, key: str) -> bool {
+    for item in keys {
+        if item == key {
+            return true
+        }
+    }
+    false
+}
+
+/// The shared normalized snapshot plus all live source metrics and diagnostic
+/// findings. Docker sources are only present when supplied by the caller.
+pub struct LiveSnapshot {
+    pub snapshot: Snapshot
+    pub host: HostMetrics
+    pub network: NetworkMetrics
+    pub storage: StorageMetrics
+    pub processes: ProcessMetrics
+    pub diagnostics: DiagnosticReport
+    pub containers: Vec<ContainerInput> = []
+}
+
+/// Incremental collector: each `collect` call reads every source once, computes
+/// deltas against the previous sample, records bounded history, and advances
+/// sustained diagnostic state. The first sample is a real baseline with gaps
+/// for rates; a two-sample one-shot first calls `collect` once, waits, then
+/// collects again.
+pub struct LiveCollector {
+    pub config: Config
+    pub history: LiveHistory
+    pub samples: u64
+    priv identity: Option<HostIdentity>
+    priv uptime_base: Option<HostUptimeBase>
+    priv prev_host: Option<HostRawSample>
+    priv prev_net: Option<NetworkRawSample>
+    priv prev_ns: Option<u64>
+    priv processes: ProcessCollector
+    priv storage: StorageCollector
+    priv diag_state: DiagnosticsState
+    priv cpu_failures: u64
+    priv memory_failures: u64
+    priv disk_failures: u64
+    priv process_failures: u64
+}
+
+pub fn LiveCollector.new(config: Config) -> LiveCollector {
+    let history = LiveHistory.new(config)
+    LiveCollector {
+        config: config.clone(),
+        history: history,
+        samples: 0,
+        identity: .None,
+        uptime_base: .None,
+        prev_host: .None,
+        prev_net: .None,
+        prev_ns: .None,
+        processes: ProcessCollector.new(),
+        storage: StorageCollector.new(),
+        diag_state: DiagnosticsState.new(),
+        cpu_failures: 0,
+        memory_failures: 0,
+        disk_failures: 0,
+        process_failures: 0,
+    }
+}
+
+priv fn live_next_failures(previous: u64, status: SourceStatus) -> u64 {
+    match status {
+        .Ok => 0,
+        .Disabled => 0,
+        .Collecting => previous,
+        .Unavailable => previous + 1,
+        .Stale => previous + 1,
+    }
+}
+
+priv fn live_docker_source(config: Config, supplied: Option<DockerSource>) -> DockerSource {
+    if config.docker is .Off {
+        return DockerSource { status: .Disabled, captured_ns: .None, containers: [] }
+    }
+    match supplied {
+        .Some(source) => source.clone(),
+        .None => DockerSource { status: .Unavailable, captured_ns: .None, containers: [] },
+    }
+}
+
+/// Incremental sample without external container diagnostics.
+pub fn LiveCollector.collect(
+    mut c: LiveCollector,
+    now_ns: u64,
+    docker: Option<DockerSource>
+) -> LiveSnapshot needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    c.collect_with_containers(now_ns, docker, [])
+}
+
+/// Incremental sample with externally supplied container evidence for the
+/// container health/restart rule families. Docker itself is never executed.
+pub fn LiveCollector.collect_with_containers(
+    mut c: LiveCollector,
+    now_ns: u64,
+    docker: Option<DockerSource>,
+    containers: Vec<ContainerInput>
+) -> LiveSnapshot needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if c.identity.is_none() {
+        c.identity = .Some(probe_host_identity())
+    }
+    if c.uptime_base.is_none() {
+        c.uptime_base = read_host_uptime_base(now_ns)
+    }
+    let elapsed = match c.prev_ns {
+        .Some(prev) => if now_ns > prev { now_ns - prev } else { 0 },
+        .None => 0,
+    }
+    let had_prev = c.prev_host is .Some(_)
+    let prev_host = c.prev_host
+    let prev_net = c.prev_net
+    let raw_host = read_host_raw()
+    let host_cpu_readable = raw_host.cpu.aggregate is .Some(_)
+    let identity = match c.identity {
+        .Some(value) => value,
+        .None => probe_host_identity(),
+    }
+    let host = host_delta(prev_host, raw_host, elapsed, identity, c.uptime_base, now_ns)
+    c.prev_host = .Some(raw_host)
+
+    let net_read = read_network_raw()
+    let network = match net_read {
+        .Some(current) => network_delta(prev_net, current, elapsed, now_ns),
+        .None => network_delta(prev_net, empty_network_raw_sample(), elapsed, now_ns),
+    }
+    c.prev_net = net_read
+    c.prev_ns = .Some(now_ns)
+
+    let processes = c.processes.collect(now_ns)
+    let storage = c.storage.collect(now_ns)
+
+    let cpu_status: SourceStatus = if host.cpu_usage_percent is .Some(_) {
+        .Ok
+    } else if !had_prev && host_cpu_readable {
+        .Collecting
+    } else {
+        .Unavailable
+    }
+    let docker_source = live_docker_source(c.config, docker)
+    let snapshot = snapshot_from_live_parts(
+        now_ns,
+        host,
+        storage,
+        processes,
+        docker_source,
+        cpu_status
+    )
+
+    c.cpu_failures = live_next_failures(c.cpu_failures, snapshot.cpu.status)
+    c.memory_failures = live_next_failures(c.memory_failures, snapshot.memory.status)
+    c.disk_failures = live_next_failures(c.disk_failures, snapshot.root.status)
+    c.process_failures = live_next_failures(c.process_failures, snapshot.processes.status)
+
+    let load_status: SourceStatus = if host.load1 is .Some(_) {
+        .Ok
+    } else if !had_prev {
+        .Collecting
+    } else {
+        .Unavailable
+    }
+    let load_captured: Option<u64> = if load_status is .Ok { .Some(now_ns) } else { .None }
+    let cores: Option<u64> = match host.logical_cores {
+        .Some(n) if n > 0 => .Some(n),
+        _ => if host.per_core.is_empty() { .None } else { .Some(host.per_core.len()) },
+    }
+    let load_input = LoadInput {
+        load1: host.load1,
+        cores: cores,
+        status: load_status,
+        captured_ns: load_captured,
+    }
+
+    let collectors: Vec<CollectorInput> = []
+    let cpu_collector = CollectorInput.new("cpu", true, snapshot.cpu.status, c.cpu_failures)
+    cpu_collector.captured_ns = snapshot.cpu.captured_ns
+    collectors.push(cpu_collector)
+    let mem_collector = CollectorInput.new("memory", true, snapshot.memory.status, c.memory_failures)
+    mem_collector.captured_ns = snapshot.memory.captured_ns
+    collectors.push(mem_collector)
+    let disk_collector = CollectorInput.new("disk", true, snapshot.root.status, c.disk_failures)
+    disk_collector.captured_ns = snapshot.root.captured_ns
+    collectors.push(disk_collector)
+    let proc_collector = CollectorInput.new("processes", true, snapshot.processes.status, c.process_failures)
+    proc_collector.captured_ns = snapshot.processes.captured_ns
+    collectors.push(proc_collector)
+    let docker_enabled = !(c.config.docker is .Off)
+    let docker_collector = CollectorInput.new("docker", docker_enabled, snapshot.docker.status, 0)
+    docker_collector.captured_ns = snapshot.docker.captured_ns
+    docker_collector.optional_absent = docker_enabled && snapshot.docker.status is .Unavailable
+    collectors.push(docker_collector)
+
+    let input = DiagnosticInput {
+        load: load_input,
+        containers: containers.clone(),
+        collectors: collectors,
+    }
+    let result = evaluate_diagnostics(move c.diag_state, snapshot, c.config, input)
+    c.diag_state = move result.state
+    let report = DiagnosticReport {
+        diagnostics: result.diagnostics,
+        coverage: result.coverage,
+    }
+    let live = LiveSnapshot {
+        snapshot: snapshot,
+        host: host,
+        network: network,
+        storage: storage,
+        processes: processes,
+        diagnostics: report,
+        containers: containers.clone(),
+    }
+    c.history.record(live)
+    c.samples += 1
+    live
+}
+
+/// Two-sample one-shot collection with the default 250ms baseline interval.
+pub fn collect_live_once(
+    config: Config,
+    docker: Option<DockerSource>
+) -> LiveSnapshot needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    collect_live_once_with_interval(config, LIVE_SAMPLE_NS, docker)
+}
+
+/// Two-sample one-shot collection with an explicit baseline interval. The first
+/// sample establishes deltas and the second is returned; zero/negative intervals
+/// skip sleeping and expose unavailable rates when elapsed time is zero.
+pub fn collect_live_once_with_interval(
+    config: Config,
+    sample_ns: i64,
+    docker: Option<DockerSource>
+) -> LiveSnapshot needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let collector = LiveCollector.new(config)
+    let first_ns = std.sys.Clock.now()
+    let _ = collector.collect(first_ns, .None)
+    if sample_ns > 0 {
+        std.sys.Clock.sleep(std.time.Duration { ns: sample_ns })
+    }
+    let second_ns = std.sys.Clock.now()
+    collector.collect(second_ns, docker)
+}
+
+priv fn live_test_host() -> HostMetrics {
+    let cores: Vec<HostCoreMetrics> = [
+        HostCoreMetrics { name: "cpu0", usage_percent: .Some(25.0) },
+    ]
+    HostMetrics {
+        captured_ns: 2_000_000_000,
+        hostname: .Some("test-host"),
+        kernel: .Some("6.8.0"),
+        architecture: .Some("x86_64"),
+        logical_cores: .Some(4),
+        uptime_s: .Some(3600.0),
+        load1: .Some(0.5),
+        load5: .Some(0.4),
+        load15: .Some(0.3),
+        cpu_usage_percent: .Some(25.0),
+        per_core: cores,
+        memory_total_bytes: .Some(8_000),
+        memory_available_bytes: .Some(2_000),
+        memory_used_bytes: .Some(6_000),
+        swap_total_bytes: .Some(0),
+        swap_free_bytes: .Some(0),
+        swap_used_bytes: .Some(0),
+    }
+}
+
+priv fn live_test_storage() -> StorageMetrics {
+    let mounts: Vec<StorageMount> = [
+        StorageMount {
+            source: "/dev/sda1",
+            mount_point: "/",
+            fs_type: "ext4",
+            total_bytes: .Some(1000),
+            used_bytes: .Some(900),
+            available_bytes: .Some(100),
+            status: .Ok,
+        },
+    ]
+    let devices: Vec<StorageDevice> = [
+        StorageDevice {
+            name: "sda",
+            read_bytes_per_second: .Some(2048.0),
+            write_bytes_per_second: .Some(1024.0),
+        },
+    ]
+    StorageMetrics {
+        mounts_status: .Ok,
+        mounts_captured_ns: .Some(2_000_000_000),
+        mounts_reason: .None,
+        mounts: mounts,
+        devices_status: .Ok,
+        devices_captured_ns: .Some(2_000_000_000),
+        devices_reason: .None,
+        devices: devices,
+    }
+}
+
+priv fn live_test_processes(pid: u64, start: u64) -> ProcessMetrics {
+    let records: Vec<ProcessRecord> = [
+        ProcessRecord {
+            pid: pid,
+            start_time_ticks: start,
+            name: "worker",
+            uid: .Some(1000),
+            user: .Some("ubuntu"),
+            rss_bytes: .Some(4096),
+            cpu_percent: .Some(12.5),
+        },
+    ]
+    ProcessMetrics {
+        captured_ns: .Some(2_000_000_000),
+        status: .Ok,
+        reason: .None,
+        records: records,
+    }
+}
+
+priv fn live_test_network() -> NetworkMetrics {
+    let interfaces: Vec<NetworkInterfaceMetrics> = [
+        NetworkInterfaceMetrics {
+            name: "eth0",
+            is_loopback: false,
+            rx_bytes_per_second: .Some(2048.0),
+            tx_bytes_per_second: .Some(1024.0),
+        },
+    ]
+    NetworkMetrics {
+        captured_ns: 2_000_000_000,
+        interfaces: interfaces,
+        aggregate_rx_bytes_per_second: .Some(2048.0),
+        aggregate_tx_bytes_per_second: .Some(1024.0),
+    }
+}
+
+priv fn live_test_snapshot(pid: u64, start: u64, at_ns: u64) -> LiveSnapshot {
+    let host = live_test_host()
+    let storage = live_test_storage()
+    let processes = live_test_processes(pid, start)
+    let docker = DockerSource { status: .Disabled, captured_ns: .None, containers: [] }
+    let snapshot = snapshot_from_live_parts(
+        at_ns,
+        host,
+        storage,
+        processes,
+        docker,
+        .Ok
+    )
+    let report = DiagnosticReport { diagnostics: [], coverage: [] }
+    LiveSnapshot {
+        snapshot: snapshot,
+        host: host,
+        network: live_test_network(),
+        storage: storage,
+        processes: processes,
+        diagnostics: report,
+    }
+}
+
+test "live snapshot normalizes host storage processes and missing values" {
+    let live = live_test_snapshot(42, 77, 2_000_000_000)
+    assert live.snapshot.cpu.status is .Ok
+    assert live.snapshot.cpu.usage_percent == .Some(25.0)
+    assert live.snapshot.cpu.cores == .Some(4)
+    assert live.snapshot.memory.status is .Ok
+    assert live.snapshot.memory.available_bytes == .Some(2_000)
+    assert memory_used_percent(live.snapshot.memory) == .Some(75.0)
+    assert live.snapshot.root.status is .Ok
+    assert disk_used_percent(live.snapshot.root) == .Some(90.0)
+    assert live.snapshot.processes.status is .Ok
+    assert live.snapshot.processes.entries[0].pid == 42
+    assert live.snapshot.processes.entries[0].rss_bytes == 4096
+    assert live.snapshot.docker.status is .Disabled
+    assert live.host.load1 == .Some(0.5)
+    assert live.host.swap_total_bytes == .Some(0)
+
+    let no_mem = HostMetrics {
+        memory_total_bytes: .None,
+        memory_available_bytes: .None,
+        memory_used_bytes: .None,
+        ..live.host
+    }
+    let missing = snapshot_from_live_parts(
+        2,
+        no_mem,
+        live.storage,
+        live.processes,
+        live.snapshot.docker,
+        .Unavailable
+    )
+    assert missing.cpu.status is .Unavailable
+    assert missing.memory.status is .Unavailable
+    assert missing.memory.total_bytes.is_none()
+    assert missing.memory.available_bytes.is_none()
+}
+
+test "live history records metrics and marks vanished identities as gaps" {
+    let cfg = default_config()
+    let history = LiveHistory.new(cfg)
+    let first = live_test_snapshot(42, 77, 2_000_000_000)
+    history.record(first)
+    assert history.cpu_percent.sample_count("cpu:aggregate") == 1
+    assert history.process_cpu_percent.contains("42:77")
+    assert history.interface_rx_bps.contains("eth0")
+
+    let second = live_test_snapshot(43, 88, 4_000_000_000)
+    history.record(second)
+    assert history.process_cpu_percent.contains("43:88")
+    assert history.process_cpu_percent.contains("42:77")
+    let old = history.process_cpu_percent.samples("42:77")
+    assert old.len() == 2
+    assert old[1].value.is_none()
+    let iface = history.interface_rx_bps.samples("eth0")
+    assert iface.len() == 2
+}

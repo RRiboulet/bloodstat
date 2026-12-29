@@ -1,0 +1,1065 @@
+/// Pure plain/ANSI renderer. Reads only a frozen Snapshot and options; no host state or effects.
+namespace main
+
+pub const BAR_WIDTH: u64 = 20
+pub const TOP_PROCS: u64 = 5
+pub const MAX_CONTAINERS: u64 = 12
+pub const DEFAULT_WIDTH: u64 = 80
+pub const WARN_PCT: f64 = 60.0
+pub const CRIT_PCT: f64 = 85.0
+
+@derive(Copy, Eq)
+pub enum Palette {
+    TrueColor
+    Ansi256
+    Ansi16
+    Mono
+    Ascii
+}
+
+@derive(Copy, Eq)
+pub enum Severity {
+    Ok
+    Warning
+    Critical
+}
+
+@derive(Copy)
+pub struct RenderOpts {
+    pub palette: Palette
+    pub watch: bool
+    pub frame: u64
+    pub width: u64
+}
+
+priv fn fmt_bytes(bytes: u64) -> str {
+    if bytes >= 1_073_741_824 {
+        let tenths = (bytes * 10 + 536_870_912) / 1_073_741_824
+        "${tenths / 10}.${tenths % 10}G"
+    } else if bytes >= 1_048_576 {
+        let tenths = (bytes * 10 + 524_288) / 1_048_576
+        "${tenths / 10}.${tenths % 10}M"
+    } else {
+        "${bytes / 1024}K"
+    }
+}
+
+priv fn fmt_size(kb: u64) -> str {
+    fmt_bytes(kb * 1024)
+}
+
+pub fn bar_filled(pct: f64, width: u64) -> u64 {
+    let c = std.num.clamp(pct, 0.0, 100.0)
+    let raw = (c * width.to_f64() / 100.0 + 0.5).to_u64()
+    std.num.min(raw, width)
+}
+
+priv fn severity_for(pct: f64) -> Severity {
+    if pct >= CRIT_PCT {
+        .Critical
+    } else if pct >= WARN_PCT {
+        .Warning
+    } else {
+        .Ok
+    }
+}
+
+priv fn severity_label(sev: Severity) -> str {
+    match sev {
+        .Ok => "OK",
+        .Warning => "WARN",
+        .Critical => "CRIT",
+    }
+}
+
+priv fn palette_uses_ansi(p: Palette) -> bool {
+    p != .Ascii
+}
+
+priv fn palette_uses_unicode(p: Palette) -> bool {
+    p != .Ascii
+}
+
+priv fn esc() -> str {
+    std.text.from_scalar(27)
+}
+
+priv fn brand_code(p: Palette) -> str {
+    match p {
+        .TrueColor => "1;38;2;220;20;60",
+        .Ansi256 => "1;38;5;161",
+        .Ansi16 => "1;91",
+        .Mono => "1",
+        .Ascii => "",
+    }
+}
+
+priv fn tone_code(p: Palette, sev: Severity) -> str {
+    match p {
+        .Ascii => "",
+        .Mono => "",
+        .TrueColor => match sev {
+            .Ok => "38;2;46;160;67",
+            .Warning => "38;2;230;160;30",
+            .Critical => "38;2;220;50;50",
+        },
+        .Ansi256 => match sev {
+            .Ok => "38;5;34",
+            .Warning => "38;5;178",
+            .Critical => "38;5;196",
+        },
+        .Ansi16 => match sev {
+            .Ok => "32",
+            .Warning => "33",
+            .Critical => "31",
+        },
+    }
+}
+
+priv fn dim_code(p: Palette) -> str {
+    if p == .Ascii { "" } else { "2" }
+}
+
+priv fn bold_code(p: Palette) -> str {
+    if p == .Ascii { "" } else { "1" }
+}
+
+priv fn wrap(p: Palette, code: str, text: str) -> str {
+    if code.is_empty() {
+        return text.clone()
+    }
+    let e = esc()
+    let out = ""
+    out.push(e)
+    out.push("[")
+    out.push(code)
+    out.push("m")
+    out.push(text)
+    out.push(e)
+    out.push("[0m")
+    out
+}
+
+priv fn pad_right_str(s: str, width: u64) -> str {
+    let out = s.clone()
+    let w = display_width(out)
+    let i = w
+    while i < width {
+        out.push(" ")
+        i += 1
+    }
+    out
+}
+
+priv fn pad_left_str(s: str, width: u64) -> str {
+    let out = ""
+    let w = display_width(s)
+    let i = w
+    while i < width {
+        out.push(" ")
+        i += 1
+    }
+    out.push(s)
+    out
+}
+
+priv fn state_text(status: SourceStatus) -> str {
+    match status {
+        .Ok => "ok",
+        .Collecting => "collecting",
+        .Stale => "stale",
+        .Unavailable => "unavailable",
+        .Disabled => "disabled",
+    }
+}
+
+priv fn append_bar(mut out: str, pct: f64, palette: Palette, width: u64) {
+    let filled = bar_filled(pct, width)
+    let fill_char = if palette_uses_unicode(palette) { "█" } else { "#" }
+    let empty_char = if palette_uses_unicode(palette) { "░" } else { "-" }
+    let bar = "["
+    bar.push(std.text.repeat(fill_char, filled))
+    bar.push(std.text.repeat(empty_char, width - filled))
+    bar.push("]")
+    let sev = severity_for(pct)
+    out.push(wrap(palette, tone_code(palette, sev), bar))
+}
+
+priv fn append_metric(mut out: str, palette: Palette, width: u64, label: str, pct: f64, detail: str) {
+    let sev = severity_for(pct)
+    let pct_text = "${std.text.fmt_f64_fixed(pct, 1)}%"
+    let sev_text = pad_right_str(severity_label(sev), 4)
+    if width < 27 {
+        let line = ""
+        line.push(pad_right_str(label, 8))
+        line.push(" ")
+        line.push(pct_text)
+        line.push(" ")
+        line.push(severity_label(sev))
+        out.push(truncate_cells(line, width))
+        out.push("\n")
+        return
+    }
+    let bar_w = std.num.clamp(width - 23, 4, BAR_WIDTH)
+    let label_text = pad_right_str(label, 8)
+    out.push(wrap(palette, bold_code(palette), label_text))
+    out.push(" ")
+    append_bar(mut out, pct, palette, bar_w)
+    out.push(" ")
+    out.push(wrap(palette, tone_code(palette, sev), pad_left_str(pct_text, 6)))
+    out.push(" ")
+    out.push(wrap(palette, tone_code(palette, sev), sev_text))
+    let base = 23 + bar_w
+    if !detail.is_empty() && width > base + 2 {
+        let budget = width - base - 2
+        if budget >= 4 {
+            out.push("  ")
+            out.push(wrap(palette, dim_code(palette), truncate_cells(detail, budget)))
+        }
+    }
+    out.push("\n")
+}
+
+priv fn append_unavailable(mut out: str, palette: Palette, width: u64, label: str, text: str) {
+    let line = pad_right_str(label, 8)
+    line.push(text)
+    if display_width(line) > width {
+        out.push(truncate_cells(line, width))
+    } else {
+        out.push(wrap(palette, dim_code(palette), line))
+    }
+    out.push("\n")
+}
+
+priv fn append_section(mut out: str, palette: Palette, title: str) {
+    out.push(wrap(palette, bold_code(palette), title))
+    out.push("\n")
+}
+
+pub fn short_name(name: str, max_cells: u64) -> str {
+    let clean = sanitize(name)
+    if display_width(clean) <= max_cells {
+        return clean
+    }
+    if max_cells <= 3 {
+        return truncate_cells(clean, max_cells)
+    }
+    let tail_w = (max_cells - 3) / 2
+    let head_w = max_cells - 3 - tail_w
+    let out = prefix_cells(clean, head_w)
+    out.push("...")
+    out.push(suffix_cells(clean, tail_w))
+    out
+}
+
+priv fn docker_name_width(containers: Vec<ContainerEntry>, cap: u64) -> u64 {
+    let w = std.num.min(4, cap)
+    for c in containers {
+        let n = std.num.min(display_width(sanitize(c.name)), cap)
+        if n > w {
+            w = n
+        }
+    }
+    w
+}
+
+priv fn docker_labels(containers: Vec<ContainerEntry>, width: u64) -> Vec<str> {
+    let raw: Vec<str> = []
+    let labels: Vec<str> = []
+    for c in containers {
+        let clean = sanitize(c.name)
+        raw.push(clean.clone())
+        labels.push(short_name(clean, width))
+    }
+    let final_labels: Vec<str> = []
+    for i in 0..labels.len() {
+        let current = labels[i].clone()
+        let collide = false
+        for j in 0..labels.len() {
+            if j != i && raw[j] != raw[i] && labels[j] == current {
+                collide = true
+            }
+        }
+        if collide {
+            let tag = "#${i + 1}"
+            let tag_w = display_width(tag)
+            let budget = if width > tag_w { width - tag_w } else { 0 }
+            let out = prefix_cells(raw[i], budget)
+            out.push(tag)
+            final_labels.push(truncate_cells(out, width))
+        } else {
+            final_labels.push(current)
+        }
+    }
+    final_labels
+}
+
+priv fn append_header(mut out: str, opts: RenderOpts, width: u64) {
+    let brand = "bloodstat"
+    let brand_w = display_width(brand)
+    let tail_plain = if opts.watch {
+        let t = "  live every 2s  frame ${opts.frame + 1}"
+        if palette_uses_ansi(opts.palette) {
+            t.push("  Ctrl-C to quit")
+        }
+        t
+    } else {
+        "  system snapshot"
+    }
+    if width <= brand_w {
+        out.push(truncate_cells(brand, width))
+    } else {
+        out.push(wrap(opts.palette, brand_code(opts.palette), brand))
+        out.push(wrap(opts.palette, dim_code(opts.palette), truncate_cells(tail_plain, width - brand_w)))
+    }
+    out.push("\n")
+    let rule_w = std.num.min(width, 78)
+    let rule_char = if palette_uses_unicode(opts.palette) { "─" } else { "-" }
+    out.push(wrap(opts.palette, dim_code(opts.palette), std.text.repeat(rule_char, rule_w)))
+    out.push("\n")
+}
+
+priv fn append_processes(mut out: str, palette: Palette, width: u64, s: Snapshot) {
+    out.push("\n")
+    append_section(mut out, palette, "Top processes by RSS")
+    if s.processes.status != .Ok {
+        let line = "  ${state_text(s.processes.status)}\n"
+        if display_width("  ${state_text(s.processes.status)}") > width {
+            out.push(truncate_cells("  ${state_text(s.processes.status)}", width))
+            out.push("\n")
+        } else {
+            out.push(line)
+        }
+        return
+    }
+    if s.processes.entries.is_empty() {
+        let line = "  (no readable processes)"
+        if display_width(line) > width {
+            out.push(truncate_cells(line, width))
+        } else {
+            out.push(line)
+        }
+        out.push("\n")
+        return
+    }
+    if width < 25 {
+        let head = "  PID NAME"
+        if display_width(head) > width {
+            out.push(truncate_cells(head, width))
+        } else {
+            out.push(head)
+        }
+        out.push("\n")
+        let limit = std.num.min(s.processes.entries.len(), TOP_PROCS)
+        for i in 0..limit {
+            let p = s.processes.entries[i]
+            let line = "  ${p.pid} ${sanitize(p.name)}"
+            out.push(truncate_cells(line, width))
+            out.push("\n")
+        }
+        return
+    }
+    let name_w = std.num.min(24, width - 21)
+    let head = ""
+    head.push("  ")
+    head.push(pad_left_str("PID", 7))
+    head.push("  ")
+    head.push(pad_left_str("RSS", 8))
+    head.push("  ")
+    head.push(truncate_cells("NAME", name_w))
+    out.push(head)
+    out.push("\n")
+    let limit = std.num.min(s.processes.entries.len(), TOP_PROCS)
+    for i in 0..limit {
+        let p = s.processes.entries[i]
+        let line = ""
+        line.push("  ")
+        line.push(pad_left_str("${p.pid}", 7))
+        line.push("  ")
+        line.push(pad_left_str(fmt_size(p.rss_bytes / 1024), 8))
+        line.push("  ")
+        line.push(truncate_cells(p.name, name_w))
+        out.push(line)
+        out.push("\n")
+    }
+}
+
+priv fn append_docker(mut out: str, palette: Palette, width: u64, s: Snapshot) {
+    out.push("\n")
+    if s.docker.status != .Ok {
+        let line = "Docker  ${state_text(s.docker.status)}"
+        out.push(wrap(palette, dim_code(palette), truncate_cells(line, width)))
+        out.push("\n")
+        return
+    }
+    let count_line = "Docker  ${s.docker.containers.len()} running"
+    out.push(wrap(palette, bold_code(palette), truncate_cells(count_line, width)))
+    out.push("\n")
+    if s.docker.containers.is_empty() {
+        let line = "  (none)"
+        if display_width(line) > width {
+            out.push(truncate_cells(line, width))
+        } else {
+            out.push(line)
+        }
+        out.push("\n")
+        return
+    }
+    let indent = if width >= 5 { 2 } else { 0 }
+    let available = if width > indent { width - indent } else { width }
+    let cap = if width >= 24 {
+        std.num.min(24, available - 4)
+    } else {
+        std.num.min(24, available)
+    }
+    let name_w = docker_name_width(s.docker.containers, cap)
+    let labels = docker_labels(s.docker.containers, name_w)
+    let show_status = width >= 24
+    let used = indent + name_w + if show_status { 2 } else { 0 }
+    let remaining = if width > used { width - used } else { 0 }
+    let shown = std.num.min(s.docker.containers.len(), MAX_CONTAINERS)
+    for i in 0..shown {
+        let c = s.docker.containers[i]
+        let line = ""
+        if indent > 0 {
+            line.push("  ")
+        }
+        line.push(pad_right_str(labels[i], name_w))
+        if show_status && remaining > 0 {
+            line.push("  ")
+            line.push(truncate_cells(c.status, remaining))
+        }
+        out.push(line)
+        out.push("\n")
+    }
+    if s.docker.containers.len() > shown {
+        let line = "  ... and ${s.docker.containers.len() - shown} more"
+        if display_width(line) > width {
+            out.push(truncate_cells(line, width))
+        } else {
+            out.push(line)
+        }
+        out.push("\n")
+    }
+}
+
+priv fn render_report(s: Snapshot, opts: RenderOpts) -> str {
+    let out = ""
+    let width = if opts.width == 0 { 1 } else { opts.width }
+    let palette = opts.palette
+    append_header(mut out, opts, width)
+
+    let cpu_pct: Option<f64> = if s.cpu.status == .Ok { s.cpu.usage_percent } else { .None }
+    if cpu_pct is .Some(pct) {
+        let detail = if s.cpu.cores is .Some(cores) {
+            if cores == 1 { "1 core" } else { "${cores} cores" }
+        } else {
+            ""
+        }
+        append_metric(mut out, palette, width, "CPU", pct, detail)
+    } else {
+        append_unavailable(mut out, palette, width, "CPU", state_text(s.cpu.status))
+    }
+
+    let mem_pct: Option<f64> = if s.memory.status == .Ok {
+        memory_used_percent(s.memory)
+    } else {
+        .None
+    }
+    let mem_used: Option<u64> = if s.memory.status == .Ok {
+        memory_used_bytes(s.memory)
+    } else {
+        .None
+    }
+    match (mem_pct, s.memory.total_bytes, mem_used) {
+        (.Some(pct), .Some(total), .Some(used)) => {
+            let detail = "${fmt_size(used / 1024)} / ${fmt_size(total / 1024)}"
+            append_metric(mut out, palette, width, "Memory", pct, detail)
+        },
+        _ => append_unavailable(mut out, palette, width, "Memory", state_text(s.memory.status)),
+    }
+
+    let disk_pct: Option<f64> = if s.root.status == .Ok { disk_used_percent(s.root) } else { .None }
+    match (disk_pct, s.root.total_bytes, s.root.used_bytes, s.root.available_bytes) {
+        (.Some(pct), .Some(total), .Some(used), .Some(available)) => {
+            let detail = "${fmt_size(used / 1024)} / ${fmt_size(total / 1024)}, ${fmt_size(available / 1024)} free"
+            append_metric(mut out, palette, width, "Disk /", pct, detail)
+        },
+        _ => append_unavailable(mut out, palette, width, "Disk /", state_text(s.root.status)),
+    }
+
+    append_processes(mut out, palette, width, s)
+    append_docker(mut out, palette, width, s)
+    out
+}
+
+priv fn live_plain_line(mut out: str, line: str, width: u64) {
+    out.push(truncate_cells(sanitize(line), width))
+    out.push("\n")
+}
+
+priv fn live_append_block(mut out: str, text: str, width: u64) {
+    for line in text.lines() {
+        live_plain_line(mut out, line, width)
+    }
+}
+
+priv fn live_fmt_value(value: f64) -> str {
+    if !std.f64.is_finite(value) {
+        return "n/a"
+    }
+    std.text.fmt_f64_fixed(value, 2)
+}
+
+priv fn live_fmt_seconds(ns: u64) -> str {
+    "${std.text.fmt_f64_fixed(ns.to_f64() / 1_000_000_000.0, 1)}s"
+}
+
+/// Plain diagnostic report: findings include observed value, threshold, window,
+/// first observation, freshness and a safe suggestion; waiting/unavailable rules
+/// stay visible so missing history is never implied healthy.
+pub fn render_diagnostics_plain(report: DiagnosticReport, width: u64) -> str {
+    let w = if width == 0 { 1 } else { width }
+    let out = ""
+    let waiting = 0u64
+    for cov in report.coverage {
+        if cov.status is .Waiting {
+            waiting += 1
+        }
+    }
+    live_plain_line(
+        mut out,
+        "Diagnostics: ${report.diagnostics.len()} finding(s), ${waiting} waiting",
+        w
+    )
+    if report.diagnostics.is_empty() {
+        live_plain_line(mut out, "  none", w)
+    }
+    for d in report.diagnostics {
+        let freshness = if d.fresh { "fresh" } else { "stale" }
+        let age = match d.age_ns {
+            .Some(ns) => live_fmt_seconds(ns),
+            .None => "n/a",
+        }
+        live_plain_line(
+            mut out,
+            "  ${sanitize(d.severity.name())} ${sanitize(d.code.name())} ${sanitize(d.resource)} value=${live_fmt_value(d.observed_value)} ${sanitize(d.unit)} threshold=${live_fmt_value(d.threshold)} ${sanitize(d.unit)}",
+            w
+        )
+        live_plain_line(
+            mut out,
+            "    window=${live_fmt_seconds(d.window_ns)} observed=${live_fmt_seconds(d.observed_window_ns)} first_ns=${d.first_observed_ns} ${freshness} age=${age}",
+            w
+        )
+        if !d.suggestion.is_empty() {
+            live_plain_line(mut out, "    suggestion: ${sanitize(d.suggestion)}", w)
+        }
+    }
+    for cov in report.coverage {
+        if cov.status is .Waiting || cov.status is .Stale || cov.status is .Unavailable {
+            live_plain_line(
+                mut out,
+                "  coverage ${cov.status.name()} ${cov.rule.name()} ${sanitize(cov.resource)} observed=${live_fmt_seconds(cov.observed_window_ns)} required=${live_fmt_seconds(cov.required_window_ns)} fresh=${cov.fresh} reason=${sanitize(cov.reason)}",
+                w
+            )
+        }
+    }
+    out
+}
+
+priv fn append_live_docker(mut out: str, live: LiveSnapshot, width: u64) {
+    if live.snapshot.docker.status is .Ok {
+        let count = live.snapshot.docker.containers.len()
+        live_plain_line(mut out, "Docker: ${count} container(s)", width)
+        if count == 0 {
+            live_plain_line(mut out, "  (none)", width)
+            return
+        }
+        let shown = std.num.min(count, MAX_CONTAINERS)
+        let i = 0u64
+        while i < shown {
+            let c = live.snapshot.docker.containers[i]
+            live_plain_line(
+                mut out,
+                "  ${sanitize(c.name)}  ${sanitize(c.status)}",
+                width
+            )
+            i += 1
+        }
+        if count > shown {
+            live_plain_line(mut out, "  ... ${count - shown} more", width)
+        }
+    } else {
+        live_plain_line(
+            mut out,
+            "Docker: ${state_text(live.snapshot.docker.status)}",
+            width
+        )
+    }
+}
+
+/// Render one frozen LiveSnapshot as plain text without ANSI or host reads.
+pub fn render_live_plain(live: LiveSnapshot, width: u64) -> str {
+    let w = if width == 0 { 1 } else { width }
+    let out = ""
+    live_plain_line(mut out, "bloodstat system snapshot", w)
+    live_append_block(mut out, render_host_report(live.host, w), w)
+    live_plain_line(mut out, "Network", w)
+    live_append_block(mut out, render_network_report(live.network, w), w)
+    live_append_block(mut out, storage_plain_report(live.storage), w)
+    live_append_block(
+        mut out,
+        processes_plain_report(live.processes, LIVE_TOP_PROCESSES),
+        w
+    )
+    append_live_docker(mut out, live, w)
+    live_append_block(mut out, render_diagnostics_plain(live.diagnostics, w), w)
+    out
+}
+
+/// Convenience alias for callers that use the plain renderer directly.
+priv fn render_plain(live: LiveSnapshot, width: u64) -> str {
+    render_live_plain(live, w_normalize(width))
+}
+
+priv fn w_normalize(width: u64) -> u64 {
+    if width == 0 { 1 } else { width }
+}
+
+priv fn sample_snapshot() -> Snapshot {
+    let entries: Vec<ProcessEntry> = [
+        ProcessEntry { pid: 42, rss_bytes: 1_073_741_824, name: "python3" },
+        ProcessEntry { pid: 7, rss_bytes: 2_097_152, name: "bad${std.text.from_scalar(27)}[31m" },
+    ]
+    let containers: Vec<ContainerEntry> = [
+        ContainerEntry { name: "web", status: "Up 2 hours" },
+        ContainerEntry {
+            name: "a-very-long-container-name-here",
+            status: "Up 3 days (healthy) with an extremely long status that should be truncated to fit in eighty columns nicely",
+        },
+    ]
+    Snapshot {
+        captured_ns: 1_000_000_000,
+        cpu: CpuSource {
+            status: .Ok,
+            captured_ns: .Some(1_000_000_000),
+            usage_percent: .Some(34.2),
+            cores: .Some(4),
+        },
+        memory: MemorySource {
+            status: .Ok,
+            captured_ns: .Some(1_000_000_000),
+            total_bytes: .Some(12_211_396 * 1024),
+            available_bytes: .Some(4_000_000 * 1024),
+        },
+        root: DiskSource {
+            status: .Ok,
+            captured_ns: .Some(1_000_000_000),
+            total_bytes: .Some(48_000_000 * 1024),
+            used_bytes: .Some(40_000_000 * 1024),
+            available_bytes: .Some(8_000_000 * 1024),
+        },
+        processes: ProcessSource { status: .Ok, captured_ns: .Some(1_000_000_000), entries: entries },
+        docker: DockerSource { status: .Ok, captured_ns: .Some(1_000_000_000), containers: containers },
+    }
+}
+
+priv fn opts(palette: Palette, watch: bool, frame: u64, width: u64) -> RenderOpts {
+    RenderOpts { palette: palette, watch: watch, frame: frame, width: width }
+}
+
+test "bar, size and percent formatting" {
+    assert bar_filled(0.0, 20) == 0
+    assert bar_filled(50.0, 20) == 10
+    assert bar_filled(100.0, 20) == 20
+    assert bar_filled(150.0, 20) == 20
+    assert bar_filled(-5.0, 20) == 0
+
+    assert fmt_size(0) == "0K"
+    assert fmt_size(500) == "500K"
+    assert fmt_size(1024) == "1.0M"
+    assert fmt_size(1_048_576) == "1.0G"
+    assert fmt_size(12_211_396) == "11.6G"
+    assert fmt_bytes(2_097_152) == "2.0M"
+    assert severity_for(10.0) is .Ok
+    assert severity_for(60.0) is .Warning
+    assert severity_for(85.0) is .Critical
+    assert severity_label(.Critical) == "CRIT"
+}
+
+test "plain report is aligned within 80 cols and has no ansi" {
+    let text = render_report(sample_snapshot(), opts(.Ascii, false, 0, 80))
+    let esc = std.text.from_scalar(27)
+    assert !text.contains(esc)
+    assert text.contains("CPU")
+    assert text.contains("34.2%")
+    assert text.contains("Memory")
+    assert text.contains("Disk /")
+    assert text.contains("Top processes by RSS")
+    assert text.contains("python3")
+    assert text.contains("Docker  2 running")
+    assert text.contains("OK")
+    assert text.contains("WARN")
+    for line in text.lines() {
+        assert display_width(line) <= 80
+    }
+}
+
+test "rich report uses ansi color and still fits visible width" {
+    let text = render_report(sample_snapshot(), opts(.TrueColor, true, 2, 80))
+    let esc = std.text.from_scalar(27)
+    assert text.contains(esc)
+    assert text.contains("38;2;220;20;60")
+    assert text.contains("frame 3")
+    assert text.contains("Ctrl-C to quit")
+    assert text.contains("█")
+    for line in text.lines() {
+        assert display_width(line) <= 80
+    }
+}
+
+test "plain and rich reports agree after rounding from one frozen snapshot" {
+    let snap = sample_snapshot()
+    let plain = render_report(snap, opts(.Ascii, false, 0, 80))
+    let rich = render_report(snap, opts(.TrueColor, false, 0, 80))
+    for value in ["34.2%", "4 cores", "67.2%", "7.8G / 11.6G", "83.3%", "38.1G / 45.8G, 7.6G free", "Docker  2 running"] {
+        assert plain.contains(value)
+        assert rich.contains(value)
+    }
+    let esc = std.text.from_scalar(27)
+    assert !plain.contains(esc)
+    assert rich.contains(esc)
+    // Re-rendering the same frozen snapshot is deterministic and has no host reads.
+    assert render_report(snap, opts(.Ascii, false, 0, 80)) == plain
+    assert render_report(snap, opts(.TrueColor, false, 0, 80)) == rich
+}
+
+test "palette fixtures truecolor 256 basic monochrome and ascii" {
+    let snap = sample_snapshot()
+    let tc = render_report(snap, opts(.TrueColor, false, 0, 80))
+    let c256 = render_report(snap, opts(.Ansi256, false, 0, 80))
+    let a16 = render_report(snap, opts(.Ansi16, false, 0, 80))
+    let mono = render_report(snap, opts(.Mono, false, 0, 80))
+    let ascii = render_report(snap, opts(.Ascii, false, 0, 80))
+    let e = std.text.from_scalar(27)
+    assert tc.contains("38;2;220;20;60")
+    assert c256.contains("38;5;161")
+    assert a16.contains("91")
+    assert mono.contains(e)
+    assert !mono.contains("38;")
+    assert !mono.contains(";31m") && !mono.contains("[31m")
+    assert !ascii.contains(e)
+    for value in ["34.2%", "67.2%", "83.3%", "Docker  2 running"] {
+        assert tc.contains(value)
+        assert c256.contains(value)
+        assert a16.contains(value)
+        assert mono.contains(value)
+        assert ascii.contains(value)
+    }
+    assert ascii.contains("[###") && ascii.contains("---]")
+    assert !ascii.contains("█")
+    for report in [tc.clone(), c256.clone(), a16.clone(), mono.clone(), ascii.clone()] {
+        for line in report.lines() {
+            assert display_width(line) <= 80
+        }
+    }
+}
+
+test "shared container prefixes stay distinguishable" {
+    let containers: Vec<ContainerEntry> = [
+        ContainerEntry {
+            name: "production-api-service-alpha-0001",
+            status: "Up 2 hours",
+        },
+        ContainerEntry {
+            name: "production-api-service-alpha-0002",
+            status: "Up 2 hours",
+        },
+    ]
+    let snap = Snapshot {
+        captured_ns: 1,
+        cpu: CpuSource { status: .Unavailable, captured_ns: .None, usage_percent: .None, cores: .None },
+        memory: MemorySource { status: .Unavailable, captured_ns: .None, total_bytes: .None, available_bytes: .None },
+        root: DiskSource { status: .Unavailable, captured_ns: .None, total_bytes: .None, used_bytes: .None, available_bytes: .None },
+        processes: ProcessSource { status: .Ok, captured_ns: .Some(1), entries: [] },
+        docker: DockerSource { status: .Ok, captured_ns: .Some(1), containers: containers },
+    }
+    let plain = render_report(snap, opts(.Ascii, false, 0, 80))
+    let l1 = short_name("production-api-service-alpha-0001", 24)
+    let l2 = short_name("production-api-service-alpha-0002", 24)
+    assert l1 != l2
+    assert display_width(l1) <= 24
+    assert display_width(l2) <= 24
+    assert plain.contains(l1)
+    assert plain.contains(l2)
+    // A collision after truncation is resolved with a stable suffix.
+    let raw_a = "abcdefghijkAAAA0123456789"
+    let raw_b = "abcdefghijkBBBB0123456789"
+    assert short_name(raw_a, 24) == short_name(raw_b, 24)
+    let tricky: Vec<ContainerEntry> = [
+        ContainerEntry { name: raw_a, status: "Up" },
+        ContainerEntry { name: raw_b, status: "Up" },
+    ]
+    let labels = docker_labels(tricky, 24)
+    assert labels[0] != labels[1]
+    assert display_width(labels[0]) <= 24
+    assert display_width(labels[1]) <= 24
+    assert labels[0].contains("#1") && labels[1].contains("#2")
+}
+
+test "hostile control sequences and unicode cannot corrupt cells" {
+    let e = std.text.from_scalar(27)
+    let bel = std.text.from_scalar(7)
+    let c1 = std.text.from_scalar(0x9b)
+    let acute = std.text.from_scalar(0x0301)
+    let cjk = std.text.from_scalar(0x754c)
+    let hostile = "bad${e}[31m${e}]0;title${bel}${c1}2J name${acute}${cjk}${cjk}end"
+    let clean = sanitize(hostile)
+    assert !clean.contains(e)
+    assert !clean.contains(bel)
+    assert !clean.contains(c1)
+    let containers: Vec<ContainerEntry> = [
+        ContainerEntry { name: hostile, status: "Up ${e}[2J ${cjk} ok" },
+    ]
+    let snap = Snapshot {
+        captured_ns: 1,
+        cpu: CpuSource { status: .Ok, captured_ns: .Some(1), usage_percent: .Some(90.0), cores: .Some(2) },
+        memory: MemorySource { status: .Ok, captured_ns: .Some(1), total_bytes: .Some(2048), available_bytes: .Some(1024) },
+        root: DiskSource { status: .Ok, captured_ns: .Some(1), total_bytes: .Some(2048), used_bytes: .Some(1024), available_bytes: .Some(1024) },
+        processes: ProcessSource { status: .Ok, captured_ns: .Some(1), entries: [] },
+        docker: DockerSource { status: .Ok, captured_ns: .Some(1), containers: containers },
+    }
+    for width in [40u64, 32u64, 20u64] {
+        let text = render_report(snap, opts(.TrueColor, false, 0, width))
+        for line in text.lines() {
+            assert display_width(line) <= width
+        }
+        // No injected escape survives beyond our own SGR sequences.
+        for line in text.lines() {
+            for piece in line.split("${e}[") {
+                if piece.contains(e) {
+                    assert false
+                }
+            }
+        }
+    }
+    let plain = render_report(snap, opts(.Ascii, false, 0, 40))
+    assert !plain.contains(e)
+    assert !plain.contains(bel)
+    assert plain.contains("CRIT")
+    for line in plain.lines() {
+        assert display_width(line) <= 40
+    }
+}
+
+test "report gracefully shows unavailable sources and empty lists" {
+    let snap = Snapshot {
+        captured_ns: 1,
+        cpu: CpuSource { status: .Unavailable, captured_ns: .None, usage_percent: .None, cores: .None },
+        memory: MemorySource { status: .Unavailable, captured_ns: .None, total_bytes: .None, available_bytes: .None },
+        root: DiskSource { status: .Unavailable, captured_ns: .None, total_bytes: .None, used_bytes: .None, available_bytes: .None },
+        processes: ProcessSource { status: .Ok, captured_ns: .Some(1), entries: [] },
+        docker: DockerSource { status: .Unavailable, captured_ns: .None, containers: [] },
+    }
+    let text = render_report(snap, opts(.Ascii, false, 0, 80))
+    assert text.contains("CPU     unavailable")
+    assert text.contains("Memory  unavailable")
+    assert text.contains("Disk /  unavailable")
+    assert text.contains("(no readable processes)")
+    assert text.contains("Docker  unavailable")
+    let esc = std.text.from_scalar(27)
+    assert !text.contains(esc)
+}
+
+test "empty missing and zero sources render distinctly" {
+    let zero = Snapshot {
+        captured_ns: 2,
+        cpu: CpuSource { status: .Ok, captured_ns: .Some(2), usage_percent: .Some(0.0), cores: .Some(1) },
+        memory: MemorySource { status: .Ok, captured_ns: .Some(2), total_bytes: .Some(1024), available_bytes: .Some(1024) },
+        root: DiskSource { status: .Ok, captured_ns: .Some(2), total_bytes: .Some(1024), used_bytes: .Some(1024), available_bytes: .Some(0) },
+        processes: ProcessSource { status: .Ok, captured_ns: .Some(2), entries: [] },
+        docker: DockerSource { status: .Ok, captured_ns: .Some(2), containers: [] },
+    }
+    let zero_text = render_report(zero, opts(.Ascii, false, 0, 80))
+    assert zero_text.contains("CPU")
+    assert zero_text.contains("0.0%")
+    assert !zero_text.contains("CPU     unavailable")
+    assert zero_text.contains("100.0%")
+    assert zero_text.contains("Docker  0 running\n  (none)")
+
+    let missing = Snapshot {
+        captured_ns: 3,
+        cpu: CpuSource { status: .Unavailable, captured_ns: .None, usage_percent: .None, cores: .None },
+        memory: MemorySource { status: .Unavailable, captured_ns: .None, total_bytes: .None, available_bytes: .None },
+        root: DiskSource { status: .Unavailable, captured_ns: .None, total_bytes: .None, used_bytes: .None, available_bytes: .None },
+        processes: ProcessSource { status: .Unavailable, captured_ns: .None, entries: [] },
+        docker: DockerSource { status: .Unavailable, captured_ns: .None, containers: [] },
+    }
+    let missing_text = render_report(missing, opts(.Ascii, false, 0, 80))
+    assert missing_text.contains("CPU     unavailable")
+    assert missing_text.contains("  unavailable\n")
+    assert missing_text.contains("Docker  unavailable")
+    assert !missing_text.contains("Docker  0 running")
+}
+
+priv fn render_live_fixture() -> LiveSnapshot {
+    let host = HostMetrics {
+        captured_ns: 3_000_000_000,
+        hostname: .Some("smoke-host"),
+        kernel: .Some("6.8.0"),
+        architecture: .Some("x86_64"),
+        logical_cores: .Some(2),
+        uptime_s: .Some(3600.0),
+        load1: .Some(1.5),
+        load5: .Some(1.0),
+        load15: .Some(0.5),
+        cpu_usage_percent: .Some(90.0),
+        per_core: [
+            HostCoreMetrics { name: "cpu0", usage_percent: .Some(95.0) },
+            HostCoreMetrics { name: "cpu1", usage_percent: .Some(85.0) },
+        ],
+        memory_total_bytes: .Some(8_000),
+        memory_available_bytes: .Some(2_000),
+        memory_used_bytes: .Some(6_000),
+        swap_total_bytes: .Some(0),
+        swap_free_bytes: .Some(0),
+        swap_used_bytes: .Some(0),
+    }
+    let mounts: Vec<StorageMount> = [
+        StorageMount {
+            source: "/dev/sda1",
+            mount_point: "/",
+            fs_type: "ext4",
+            total_bytes: .Some(1000),
+            used_bytes: .Some(900),
+            available_bytes: .Some(100),
+            status: .Ok,
+        },
+    ]
+    let devices: Vec<StorageDevice> = [
+        StorageDevice {
+            name: "sda",
+            read_bytes_per_second: .Some(2048.0),
+            write_bytes_per_second: .Some(0.0),
+        },
+    ]
+    let storage = StorageMetrics {
+        mounts_status: .Ok,
+        mounts_captured_ns: .Some(3_000_000_000),
+        mounts_reason: .None,
+        mounts: mounts,
+        devices_status: .Ok,
+        devices_captured_ns: .Some(3_000_000_000),
+        devices_reason: .None,
+        devices: devices,
+    }
+    let records: Vec<ProcessRecord> = [
+        ProcessRecord {
+            pid: 42,
+            start_time_ticks: 7,
+            name: "python3",
+            uid: .Some(1000),
+            user: .Some("ubuntu"),
+            rss_bytes: .Some(1_048_576),
+            cpu_percent: .Some(12.5),
+        },
+    ]
+    let processes = ProcessMetrics {
+        captured_ns: .Some(3_000_000_000),
+        status: .Ok,
+        reason: .None,
+        records: records,
+    }
+    let interfaces: Vec<NetworkInterfaceMetrics> = [
+        NetworkInterfaceMetrics {
+            name: "eth0",
+            is_loopback: false,
+            rx_bytes_per_second: .Some(2048.0),
+            tx_bytes_per_second: .Some(1024.0),
+        },
+    ]
+    let network = NetworkMetrics {
+        captured_ns: 3_000_000_000,
+        interfaces: interfaces,
+        aggregate_rx_bytes_per_second: .Some(2048.0),
+        aggregate_tx_bytes_per_second: .Some(1024.0),
+    }
+    let docker = DockerSource { status: .Disabled, captured_ns: .None, containers: [] }
+    let snapshot = snapshot_from_live_parts(
+        3_000_000_000,
+        host,
+        storage,
+        processes,
+        docker,
+        .Ok
+    )
+    let diagnostics: Vec<Diagnostic> = [
+        Diagnostic {
+            code: .DiskUsageHigh,
+            severity: .Warning,
+            resource: "disk:/",
+            observed_value: 90.0,
+            threshold: 80.0,
+            unit: "percent",
+            window_ns: 0,
+            observed_window_ns: 0,
+            first_observed_ns: 3_000_000_000,
+            observed_at_ns: .Some(3_000_000_000),
+            fresh: true,
+            age_ns: .None,
+            state_detail: "",
+            suggestion: "Open Storage to inspect mount pressure",
+        },
+    ]
+    let coverage: Vec<CoverageEntry> = [
+        CoverageEntry {
+            rule: .CpuUsageHigh,
+            resource: "cpu:aggregate",
+            status: .Waiting,
+            fresh: true,
+            observed_window_ns: 2_000_000_000,
+            required_window_ns: 30_000_000_000,
+            reason: "window_incomplete",
+        },
+    ]
+    LiveSnapshot {
+        snapshot: snapshot,
+        host: host,
+        network: network,
+        storage: storage,
+        processes: processes,
+        diagnostics: DiagnosticReport { diagnostics: diagnostics, coverage: coverage },
+    }
+}
+
+test "live plain report includes all metrics diagnostics and fits width without ansi" {
+    let live = render_live_fixture()
+    let text = render_live_plain(live, 80)
+    let esc = std.text.from_scalar(27)
+    assert !text.contains(esc)
+    assert text.contains("bloodstat system snapshot")
+    assert text.contains("smoke-host")
+    assert text.contains("90.0%")
+    assert text.contains("CPU")
+    assert text.contains("Swap    none")
+    assert text.contains("Network")
+    assert text.contains("2.0 KiB/s")
+    assert text.contains("Storage")
+    assert text.contains("90.0%")
+    assert text.contains("python3")
+    assert text.contains("Docker: disabled")
+    assert text.contains("DISK_USAGE_HIGH")
+    assert text.contains("disk:/")
+    assert text.contains("Open Storage")
+    assert text.contains("coverage waiting CPU_USAGE_HIGH cpu:aggregate")
+    for line in text.lines() {
+        assert display_width(line) <= 80
+    }
+    assert render_plain(live, 80) == text
+
+    let narrow = render_live_plain(live, 40)
+    assert !narrow.contains(esc)
+    for line in narrow.lines() {
+        assert display_width(line) <= 40
+    }
+}

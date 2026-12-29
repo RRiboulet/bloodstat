@@ -1,0 +1,1397 @@
+/// Schema-v1 JSON and NDJSON rendering from a frozen LiveSnapshot.
+///
+/// Rendering is pure: no host reads, subprocesses or terminal queries occur here.
+/// All external strings are sanitized before JSON escaping, non-finite numbers are
+/// emitted as `null`, and unavailable values stay `null` rather than zero.
+namespace main
+
+@derive(std.Json)
+priv struct JsonScope {
+    command: str
+    limit: Option<u64>
+}
+
+@derive(std.Json)
+priv struct JsonSource {
+    status: str
+    last_success: Option<str>
+    age_seconds: Option<f64>
+    fresh: bool
+    reason: Option<str>
+}
+
+@derive(std.Json)
+priv struct JsonSources {
+    @std.Json(omit_empty: true) host: Option<JsonSource>,
+    @std.Json(omit_empty: true) cpu: Option<JsonSource>,
+    @std.Json(omit_empty: true) memory: Option<JsonSource>,
+    @std.Json(omit_empty: true) disk: Option<JsonSource>,
+    @std.Json(omit_empty: true) processes: Option<JsonSource>,
+    @std.Json(omit_empty: true) network: Option<JsonSource>,
+    @std.Json(omit_empty: true) storage_mounts: Option<JsonSource>,
+    @std.Json(omit_empty: true) storage_devices: Option<JsonSource>,
+    @std.Json(omit_empty: true) docker: Option<JsonSource>,
+}
+
+@derive(std.Json)
+priv struct JsonCore {
+    name: str
+    usage_percent: Option<f64>
+}
+
+@derive(std.Json)
+priv struct JsonMemory {
+    total_bytes: Option<u64>
+    available_bytes: Option<u64>
+    used_bytes: Option<u64>
+    used_percent: Option<f64>
+    available_percent: Option<f64>
+}
+
+@derive(std.Json, Copy)
+priv struct JsonSwap {
+    total_bytes: Option<u64>
+    free_bytes: Option<u64>
+    used_bytes: Option<u64>
+    used_percent: Option<f64>
+}
+
+@derive(std.Json)
+priv struct JsonHost {
+    hostname: Option<str>
+    kernel: Option<str>
+    architecture: Option<str>
+    logical_cores: Option<u64>
+    uptime_seconds: Option<f64>
+    load_1m: Option<f64>
+    load_5m: Option<f64>
+    load_15m: Option<f64>
+    cpu_usage_percent: Option<f64>
+    cores: Vec<JsonCore>
+    memory: JsonMemory
+    swap: JsonSwap
+}
+
+@derive(std.Json)
+priv struct JsonInterface {
+    id: str
+    name: str
+    is_loopback: bool
+    rx_bytes_per_second: Option<f64>
+    tx_bytes_per_second: Option<f64>
+}
+
+@derive(std.Json)
+priv struct JsonNetwork {
+    aggregate_rx_bytes_per_second: Option<f64>
+    aggregate_tx_bytes_per_second: Option<f64>
+    interfaces: Vec<JsonInterface>
+}
+
+@derive(std.Json)
+priv struct JsonMount {
+    id: str
+    source: str
+    mount_point: str
+    fs_type: str
+    total_bytes: Option<u64>
+    used_bytes: Option<u64>
+    available_bytes: Option<u64>
+    used_percent: Option<f64>
+    status: str
+}
+
+@derive(std.Json)
+priv struct JsonDevice {
+    id: str
+    name: str
+    read_bytes_per_second: Option<f64>
+    write_bytes_per_second: Option<f64>
+}
+
+@derive(std.Json)
+priv struct JsonStorage {
+    mounts: Vec<JsonMount>
+    devices: Vec<JsonDevice>
+}
+
+@derive(std.Json)
+priv struct JsonProcess {
+    id: str
+    pid: u64
+    start_time_ticks: u64
+    name: str
+    uid: Option<u64>
+    user: Option<str>
+    cpu_percent: Option<f64>
+    rss_bytes: Option<u64>
+}
+
+@derive(std.Json)
+priv struct JsonProcesses {
+    total: u64
+    returned: u64
+    records: Vec<JsonProcess>
+}
+
+@derive(std.Json)
+priv struct JsonContainer {
+    resource_id: str
+    name: str
+    status: str
+    id: Option<str>
+    state: Option<str>
+    health: str
+    restart_count: Option<u64>
+    cpu_percent: Option<f64>
+    memory_usage_bytes: Option<u64>
+    memory_limit_bytes: Option<u64>
+    captured_at: Option<str>
+    stats_observed_at: Option<str>
+    inspect_observed_at: Option<str>
+}
+
+@derive(std.Json)
+priv struct JsonDocker {
+    containers: Vec<JsonContainer>
+}
+
+@derive(std.Json)
+priv struct JsonDiagnostic {
+    code: str
+    severity: str
+    resource: str
+    observed_value: f64
+    threshold: f64
+    unit: str
+    window_seconds: f64
+    observed_window_seconds: f64
+    first_observed_at: Option<str>
+    observed_at: Option<str>
+    fresh: bool
+    age_seconds: Option<f64>
+    state_detail: str
+    suggestion: str
+}
+
+@derive(std.Json)
+priv struct JsonCoverage {
+    code: str
+    resource: str
+    status: str
+    fresh: bool
+    observed_window_seconds: f64
+    required_window_seconds: f64
+    reason: str
+}
+
+@derive(std.Json)
+priv struct JsonEnvelope {
+    schema_version: u64
+    scope: JsonScope
+    sampled_at: str
+    sources: JsonSources
+    @std.Json(omit_empty: true) host: Option<JsonHost>,
+    @std.Json(omit_empty: true) network: Option<JsonNetwork>,
+    @std.Json(omit_empty: true) storage: Option<JsonStorage>,
+    @std.Json(omit_empty: true) processes: Option<JsonProcesses>,
+    @std.Json(omit_empty: true) docker: Option<JsonDocker>,
+    diagnostics: Vec<JsonDiagnostic>,
+    coverage: Vec<JsonCoverage>,
+}
+
+priv fn json_opt_text(value: Option<str>) -> Option<str> {
+    match value {
+        .Some(text) => .Some(sanitize(text)),
+        .None => .None,
+    }
+}
+
+priv fn json_reason(value: Option<str>) -> Option<str> {
+    match value {
+        .Some(text) => {
+            let clean = sanitize(text)
+            if clean.is_empty() { .None } else { .Some(clean) }
+        },
+        .None => .None,
+    }
+}
+
+priv fn json_events_clamp(ns: u64) -> i64 {
+    if ns > std.i64.MAX.to_u64() { std.i64.MAX } else { ns.to_i64() }
+}
+
+/// Map a monotonic capture time onto the UTC wall clock of `sampled_at_ns`.
+priv fn json_wall_ns(sampled_at_ns: i64, frame_ns: u64, event_ns: u64) -> i64 {
+    if event_ns >= frame_ns {
+        std.i64.saturating_add(sampled_at_ns, json_events_clamp(event_ns - frame_ns))
+    } else {
+        std.i64.saturating_sub(sampled_at_ns, json_events_clamp(frame_ns - event_ns))
+    }
+}
+
+priv fn json_timestamp(sampled_at_ns: i64) -> str {
+    std.time.format_rfc3339(std.time.Timestamp { ns: sampled_at_ns })
+}
+
+priv fn json_event_timestamp(sampled_at_ns: i64, frame_ns: u64, event_ns: u64) -> str {
+    json_timestamp(json_wall_ns(sampled_at_ns, frame_ns, event_ns))
+}
+
+priv fn json_source(
+    status: SourceStatus,
+    captured_ns: Option<u64>,
+    frame_ns: u64,
+    sampled_at_ns: i64,
+    max_age_ns: u64,
+    supplied_reason: Option<str>
+) -> JsonSource {
+    let disabled = status is .Disabled
+    let age_ns: Option<u64> = if disabled {
+        .None
+    } else {
+        match captured_ns {
+            .Some(captured) => .Some(std.u64.saturating_sub(frame_ns, captured)),
+            .None => .None,
+        }
+    }
+    let overdue = match (status, age_ns) {
+        (.Ok, .Some(age)) => age > max_age_ns,
+        _ => false,
+    }
+    let effective: str = if status is .Disabled {
+        "disabled"
+    } else if status is .Collecting {
+        "collecting"
+    } else if status is .Unavailable {
+        "unavailable"
+    } else if status is .Stale {
+        "stale"
+    } else if captured_ns.is_none() {
+        "unavailable"
+    } else if overdue {
+        "stale"
+    } else {
+        "ok"
+    }
+    let last_success: Option<str> = if disabled {
+        .None
+    } else {
+        match captured_ns {
+            .Some(captured) => .Some(json_event_timestamp(sampled_at_ns, frame_ns, captured)),
+            .None => .None,
+        }
+    }
+    let age_seconds: Option<f64> = if disabled {
+        .None
+    } else {
+        match age_ns {
+            .Some(ns) => .Some(ns.to_f64() / 1_000_000_000.0),
+            .None => .None,
+        }
+    }
+    let fresh = effective == "ok"
+    let reason: Option<str> = match json_reason(supplied_reason) {
+        .Some(clean) => .Some(clean),
+        .None => {
+            if effective == "ok" {
+                .None
+            } else if effective == "disabled" {
+                .Some("disabled")
+            } else if effective == "collecting" {
+                .Some("collecting")
+            } else if effective == "unavailable" {
+                .Some("source_unavailable")
+            } else if overdue {
+                .Some("sample_overdue")
+            } else {
+                .Some("source_stale")
+            }
+        },
+    }
+    JsonSource {
+        status: effective,
+        last_success: last_success,
+        age_seconds: age_seconds,
+        fresh: fresh,
+        reason: reason,
+    }
+}
+
+priv fn json_host_available(m: HostMetrics) -> bool {
+    m.hostname.is_some() ||
+        m.kernel.is_some() ||
+        m.architecture.is_some() ||
+        m.logical_cores.is_some() ||
+        m.uptime_s.is_some() ||
+        m.load1.is_some() ||
+        m.cpu_usage_percent.is_some() ||
+        m.memory_total_bytes.is_some() ||
+        m.swap_total_bytes.is_some() ||
+        m.per_core.len() > 0
+}
+
+priv fn json_host(m: HostMetrics) -> JsonHost {
+    let cores: Vec<JsonCore> = []
+    for core in m.per_core {
+        cores.push(JsonCore {
+            name: sanitize(core.name),
+            usage_percent: core.usage_percent,
+        })
+    }
+    JsonHost {
+        hostname: json_opt_text(m.hostname),
+        kernel: json_opt_text(m.kernel),
+        architecture: json_opt_text(m.architecture),
+        logical_cores: m.logical_cores,
+        uptime_seconds: m.uptime_s,
+        load_1m: m.load1,
+        load_5m: m.load5,
+        load_15m: m.load15,
+        cpu_usage_percent: m.cpu_usage_percent,
+        cores: cores,
+        memory: JsonMemory {
+            total_bytes: m.memory_total_bytes,
+            available_bytes: m.memory_available_bytes,
+            used_bytes: m.memory_used_bytes,
+            used_percent: host_memory_used_percent(m),
+            available_percent: host_memory_available_percent(m),
+        },
+        swap: JsonSwap {
+            total_bytes: m.swap_total_bytes,
+            free_bytes: m.swap_free_bytes,
+            used_bytes: m.swap_used_bytes,
+            used_percent: host_swap_used_percent(m),
+        },
+    }
+}
+
+priv fn json_network(m: NetworkMetrics) -> JsonNetwork {
+    let interfaces: Vec<JsonInterface> = []
+    for iface in m.interfaces {
+        let clean = sanitize(iface.name)
+        interfaces.push(JsonInterface {
+            id: "interface:${clean}",
+            name: clean,
+            is_loopback: iface.is_loopback,
+            rx_bytes_per_second: iface.rx_bytes_per_second,
+            tx_bytes_per_second: iface.tx_bytes_per_second,
+        })
+    }
+    JsonNetwork {
+        aggregate_rx_bytes_per_second: m.aggregate_rx_bytes_per_second,
+        aggregate_tx_bytes_per_second: m.aggregate_tx_bytes_per_second,
+        interfaces: interfaces,
+    }
+}
+
+priv fn json_storage(m: StorageMetrics) -> JsonStorage {
+    let mounts: Vec<JsonMount> = []
+    for mount in m.mounts {
+        let point = sanitize(mount.mount_point)
+        mounts.push(JsonMount {
+            id: "mount:${point}",
+            source: sanitize(mount.source),
+            mount_point: point,
+            fs_type: sanitize(mount.fs_type),
+            total_bytes: mount.total_bytes,
+            used_bytes: mount.used_bytes,
+            available_bytes: mount.available_bytes,
+            used_percent: storage_pressure_percent(mount),
+            status: json_source_status_name(mount.status),
+        })
+    }
+    let devices: Vec<JsonDevice> = []
+    for device in m.devices {
+        let clean = sanitize(device.name)
+        devices.push(JsonDevice {
+            id: "device:${clean}",
+            name: clean,
+            read_bytes_per_second: device.read_bytes_per_second,
+            write_bytes_per_second: device.write_bytes_per_second,
+        })
+    }
+    JsonStorage { mounts: mounts, devices: devices }
+}
+
+priv fn json_source_status_name(status: SourceStatus) -> str {
+    match status {
+        .Ok => "ok",
+        .Collecting => "collecting",
+        .Stale => "stale",
+        .Unavailable => "unavailable",
+        .Disabled => "disabled",
+    }
+}
+
+priv fn json_processes(metrics: ProcessMetrics, limit: Option<u64>) -> JsonProcesses {
+    let sorted = metrics.records.clone()
+    process_sort_records(mut sorted, .Cpu, false)
+    let total = sorted.len()
+    let cap = match limit {
+        .Some(n) => std.num.min(total, n),
+        .None => total,
+    }
+    let records: Vec<JsonProcess> = []
+    let i = 0u64
+    while i < cap {
+        let rec = sorted[i]
+        let name = sanitize(rec.name)
+        records.push(JsonProcess {
+            id: "process:${rec.pid}:${rec.start_time_ticks}",
+            pid: rec.pid,
+            start_time_ticks: rec.start_time_ticks,
+            name: name,
+            uid: rec.uid,
+            user: json_opt_text(rec.user),
+            cpu_percent: rec.cpu_percent,
+            rss_bytes: rec.rss_bytes,
+        })
+        i += 1
+    }
+    JsonProcesses { total: total, returned: cap, records: records }
+}
+
+priv fn json_nonempty_text(value: str) -> Option<str> {
+    let clean = sanitize(value)
+    if clean.is_empty() { .None } else { .Some(clean) }
+}
+
+priv fn json_optional_percent(value: Option<f64>) -> Option<f64> {
+    match value {
+        .Some(v) if std.f64.is_finite(v) && v >= 0.0 => .Some(v),
+        _ => .None,
+    }
+}
+
+priv fn json_optional_event_timestamp(
+    sampled_at_ns: i64,
+    frame_ns: u64,
+    value: Option<u64>
+) -> Option<str> {
+    match value {
+        .Some(ns) => .Some(json_event_timestamp(sampled_at_ns, frame_ns, ns)),
+        .None => .None,
+    }
+}
+
+priv fn json_container_health_name(h: ContainerHealth) -> str {
+    match h {
+        .Unknown => "unknown",
+        .None => "none",
+        .Healthy => "healthy",
+        .Starting => "starting",
+        .Unhealthy => "unhealthy",
+    }
+}
+
+priv fn json_container_health(h: ContainerHealth, status: str) -> str {
+    let effective = h
+    if effective is .Unknown {
+        effective = parse_health_status(status)
+    }
+    json_container_health_name(effective)
+}
+
+priv fn json_state_from_status(status: str) -> Option<str> {
+    let s = std.text.ascii_lower_str(sanitize(status))
+    if s.trim().is_empty() {
+        return .None
+    }
+    let state = if s.contains("restarting") {
+        "restarting"
+    } else if s.contains("exited") || s.contains("stopped") {
+        "exited"
+    } else if s == "running" || s.starts_with("running") || s.starts_with("up ") || s.contains(" up ") || s == "up" {
+        "running"
+    } else if s.contains("paused") {
+        "paused"
+    } else if s.contains("dead") {
+        "dead"
+    } else if s.contains("created") {
+        "created"
+    } else if s.contains("removing") {
+        "removing"
+    } else {
+        "unknown"
+    }
+    .Some(state.clone())
+}
+
+priv fn json_container_state(explicit: str, status: str) -> Option<str> {
+    match json_nonempty_text(explicit) {
+        .Some(clean) => .Some(clean),
+        .None => json_state_from_status(status),
+    }
+}
+
+priv fn json_container(
+    container: ContainerEntry,
+    input: Option<ContainerInput>,
+    docker_captured_ns: Option<u64>,
+    sampled_at_ns: i64,
+    frame_ns: u64
+) -> JsonContainer {
+    let name = sanitize(container.name)
+    let status = sanitize(container.status)
+    let id: Option<str> = .None
+    let state = json_container_state("", container.status)
+    let health = json_container_health(.Unknown, container.status)
+    let restart_count: Option<u64> = .None
+    let cpu_percent: Option<f64> = .None
+    let memory_usage_bytes: Option<u64> = .None
+    let memory_limit_bytes: Option<u64> = .None
+    let captured_ns = docker_captured_ns
+    let stats_captured_ns: Option<u64> = .None
+    let inspect_captured_ns: Option<u64> = .None
+    match input {
+        .Some(ec) => {
+            id = json_nonempty_text(ec.id)
+            state = json_container_state(ec.state, container.status)
+            health = json_container_health(ec.health, container.status)
+            restart_count = ec.restart_count
+            cpu_percent = json_optional_percent(ec.cpu_percent)
+            memory_usage_bytes = ec.memory_usage_bytes
+            memory_limit_bytes = ec.memory_limit_bytes
+            captured_ns = match ec.captured_ns {
+                .Some(v) => .Some(v),
+                .None => docker_captured_ns,
+            }
+            stats_captured_ns = ec.stats_captured_ns
+            inspect_captured_ns = ec.inspect_captured_ns
+        },
+        .None => {},
+    }
+    JsonContainer {
+        resource_id: "container:${name}",
+        name: name,
+        status: status,
+        id: id,
+        state: state,
+        health: health,
+        restart_count: restart_count,
+        cpu_percent: cpu_percent,
+        memory_usage_bytes: memory_usage_bytes,
+        memory_limit_bytes: memory_limit_bytes,
+        captured_at: json_optional_event_timestamp(sampled_at_ns, frame_ns, captured_ns),
+        stats_observed_at: json_optional_event_timestamp(sampled_at_ns, frame_ns, stats_captured_ns),
+        inspect_observed_at: json_optional_event_timestamp(sampled_at_ns, frame_ns, inspect_captured_ns),
+    }
+}
+
+priv fn json_docker(live: LiveSnapshot, sampled_at_ns: i64) -> JsonDocker {
+    let d = live.snapshot.docker
+    let frame_ns = live.snapshot.captured_ns
+    let containers: Vec<JsonContainer> = []
+    for container in d.containers {
+        let input: Option<ContainerInput> = .None
+        for ec in live.containers {
+            if ec.name == container.name || (ec.id.len() > 0 && ec.id == container.name) {
+                input = .Some(ec.clone())
+                break
+            }
+        }
+        containers.push(json_container(container, input, d.captured_ns, sampled_at_ns, frame_ns))
+    }
+    JsonDocker { containers: containers }
+}
+
+priv fn json_diagnostic(d: Diagnostic, sampled_at_ns: i64, frame_ns: u64) -> JsonDiagnostic {
+    let first_observed_at: Option<str> = if d.first_observed_ns == 0 {
+        .None
+    } else {
+        .Some(json_event_timestamp(sampled_at_ns, frame_ns, d.first_observed_ns))
+    }
+    let observed_at: Option<str> = match d.observed_at_ns {
+        .Some(ns) => .Some(json_event_timestamp(sampled_at_ns, frame_ns, ns)),
+        .None => .None,
+    }
+    let age_seconds: Option<f64> = match d.age_ns {
+        .Some(ns) => .Some(ns.to_f64() / 1_000_000_000.0),
+        .None => .None,
+    }
+    JsonDiagnostic {
+        code: RuleCode.name(d.code),
+        severity: DiagnosticSeverity.name(d.severity),
+        resource: sanitize(d.resource),
+        observed_value: d.observed_value,
+        threshold: d.threshold,
+        unit: sanitize(d.unit),
+        window_seconds: d.window_ns.to_f64() / 1_000_000_000.0,
+        observed_window_seconds: d.observed_window_ns.to_f64() / 1_000_000_000.0,
+        first_observed_at: first_observed_at,
+        observed_at: observed_at,
+        fresh: d.fresh,
+        age_seconds: age_seconds,
+        state_detail: sanitize(d.state_detail),
+        suggestion: sanitize(d.suggestion),
+    }
+}
+
+priv fn json_diagnostic_list(items: Vec<Diagnostic>, sampled_at_ns: i64, frame_ns: u64) -> Vec<JsonDiagnostic> {
+    let out: Vec<JsonDiagnostic> = []
+    for item in items {
+        out.push(json_diagnostic(item, sampled_at_ns, frame_ns))
+    }
+    out
+}
+
+priv fn json_coverage(item: CoverageEntry) -> JsonCoverage {
+    JsonCoverage {
+        code: RuleCode.name(item.rule),
+        resource: sanitize(item.resource),
+        status: RuleStatus.name(item.status),
+        fresh: item.fresh,
+        observed_window_seconds: item.observed_window_ns.to_f64() / 1_000_000_000.0,
+        required_window_seconds: item.required_window_ns.to_f64() / 1_000_000_000.0,
+        reason: sanitize(item.reason),
+    }
+}
+
+priv fn json_coverage_list(items: Vec<CoverageEntry>) -> Vec<JsonCoverage> {
+    let out: Vec<JsonCoverage> = []
+    for item in items {
+        out.push(json_coverage(item))
+    }
+    out
+}
+
+priv fn json_sources(
+    live: LiveSnapshot,
+    command: Command,
+    sampled_at_ns: i64,
+    max_age_ns: u64
+) -> JsonSources {
+    let frame_ns = live.snapshot.captured_ns
+    let all_sources = command == .Monitor || command == .Diagnose
+
+    let host: Option<JsonSource> = if all_sources {
+        let available = json_host_available(live.host)
+        let capture: Option<u64> = if available { .Some(live.host.captured_ns) } else { .None }
+        let status: SourceStatus = if available { .Ok } else { .Unavailable }
+        .Some(json_source(status, capture, frame_ns, sampled_at_ns, max_age_ns, .None))
+    } else {
+        .None
+    }
+    let cpu: Option<JsonSource> = if all_sources {
+        .Some(json_source(
+            live.snapshot.cpu.status,
+            live.snapshot.cpu.captured_ns,
+            frame_ns,
+            sampled_at_ns,
+            max_age_ns,
+            .None
+        ))
+    } else {
+        .None
+    }
+    let memory: Option<JsonSource> = if all_sources {
+        .Some(json_source(
+            live.snapshot.memory.status,
+            live.snapshot.memory.captured_ns,
+            frame_ns,
+            sampled_at_ns,
+            max_age_ns,
+            .None
+        ))
+    } else {
+        .None
+    }
+    let disk: Option<JsonSource> = if all_sources {
+        .Some(json_source(
+            live.snapshot.root.status,
+            live.snapshot.root.captured_ns,
+            frame_ns,
+            sampled_at_ns,
+            max_age_ns,
+            .None
+        ))
+    } else {
+        .None
+    }
+    let processes: Option<JsonSource> = if all_sources || command == .Processes {
+        .Some(json_source(
+            live.processes.status,
+            live.processes.captured_ns,
+            frame_ns,
+            sampled_at_ns,
+            max_age_ns,
+            live.processes.reason
+        ))
+    } else {
+        .None
+    }
+    let network: Option<JsonSource> = if all_sources {
+        let has_capture = live.network.captured_ns > 0
+        let capture: Option<u64> = if has_capture { .Some(live.network.captured_ns) } else { .None }
+        let status: SourceStatus = if has_capture { .Ok } else { .Unavailable }
+        .Some(json_source(status, capture, frame_ns, sampled_at_ns, max_age_ns, .None))
+    } else {
+        .None
+    }
+    let storage_mounts: Option<JsonSource> = if all_sources || command == .Storage {
+        .Some(json_source(
+            live.storage.mounts_status,
+            live.storage.mounts_captured_ns,
+            frame_ns,
+            sampled_at_ns,
+            max_age_ns,
+            live.storage.mounts_reason
+        ))
+    } else {
+        .None
+    }
+    let storage_devices: Option<JsonSource> = if all_sources || command == .Storage {
+        .Some(json_source(
+            live.storage.devices_status,
+            live.storage.devices_captured_ns,
+            frame_ns,
+            sampled_at_ns,
+            max_age_ns,
+            live.storage.devices_reason
+        ))
+    } else {
+        .None
+    }
+    let docker: Option<JsonSource> = if all_sources || command == .Docker {
+        .Some(json_source(
+            live.snapshot.docker.status,
+            live.snapshot.docker.captured_ns,
+            frame_ns,
+            sampled_at_ns,
+            max_age_ns,
+            .None
+        ))
+    } else {
+        .None
+    }
+    JsonSources {
+        host: host,
+        cpu: cpu,
+        memory: memory,
+        disk: disk,
+        processes: processes,
+        network: network,
+        storage_mounts: storage_mounts,
+        storage_devices: storage_devices,
+        docker: docker,
+    }
+}
+
+/// Render one compact schema-v1 object without a trailing newline.
+///
+/// `command` selects requested sections and source metadata; `limit` applies
+/// only to `.Processes`. `sampled_at_ns` is the UTC wall-clock sample time in
+/// Unix epoch nanoseconds; monotonic snapshot times are mapped relative to it.
+pub fn json_record(
+    live: LiveSnapshot,
+    command: Command,
+    limit: Option<u64>,
+    sampled_at_ns: i64,
+    config: Config
+) -> str {
+    let max_age_ns = config.refresh_ns.to_u64() * 2
+    let frame_ns = live.snapshot.captured_ns
+    let scope_limit: Option<u64> = if command == .Processes { limit } else { .None }
+    let scope = JsonScope { command: Command.name(command), limit: scope_limit }
+    let monitor = command == .Monitor
+    let host: Option<JsonHost> = if monitor { .Some(json_host(live.host)) } else { .None }
+    let network: Option<JsonNetwork> = if monitor { .Some(json_network(live.network)) } else { .None }
+    let storage: Option<JsonStorage> = if monitor || command == .Storage {
+        .Some(json_storage(live.storage))
+    } else {
+        .None
+    }
+    let processes: Option<JsonProcesses> = if monitor || command == .Processes {
+        .Some(json_processes(live.processes, scope_limit))
+    } else {
+        .None
+    }
+    let docker: Option<JsonDocker> = if monitor || command == .Docker {
+        .Some(json_docker(live, sampled_at_ns))
+    } else {
+        .None
+    }
+    let envelope = JsonEnvelope {
+        schema_version: 1,
+        scope: scope,
+        sampled_at: json_timestamp(sampled_at_ns),
+        sources: json_sources(live, command, sampled_at_ns, max_age_ns),
+        host: host,
+        network: network,
+        storage: storage,
+        processes: processes,
+        docker: docker,
+        diagnostics: json_diagnostic_list(live.diagnostics.diagnostics, sampled_at_ns, frame_ns),
+        coverage: json_coverage_list(live.diagnostics.coverage),
+    }
+    std.json.encode<JsonEnvelope>(envelope)
+}
+
+/// Render one NDJSON line (a compact schema-v1 object followed by `\n`).
+pub fn json_line(
+    live: LiveSnapshot,
+    command: Command,
+    limit: Option<u64>,
+    sampled_at_ns: i64,
+    config: Config
+) -> str {
+    let out = json_record(live, command, limit, sampled_at_ns, config)
+    out.push("\n")
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Focused fixtures and contract tests.
+// ---------------------------------------------------------------------------
+
+priv fn json_test_host() -> HostMetrics {
+    HostMetrics {
+        captured_ns: 10_000_000_000,
+        hostname: .Some("test-host"),
+        kernel: .Some("6.8.0"),
+        architecture: .Some("x86_64"),
+        logical_cores: .Some(4),
+        uptime_s: .Some(3600.0),
+        load1: .Some(0.5),
+        load5: .Some(0.4),
+        load15: .Some(0.3),
+        cpu_usage_percent: .Some(25.0),
+        per_core: [
+            HostCoreMetrics { name: "cpu0", usage_percent: .Some(25.0) },
+            HostCoreMetrics { name: "cpu1", usage_percent: .None },
+        ],
+        memory_total_bytes: .Some(8_000_000_000),
+        memory_available_bytes: .Some(2_000_000_000),
+        memory_used_bytes: .Some(6_000_000_000),
+        swap_total_bytes: .Some(1_000_000_000),
+        swap_free_bytes: .Some(500_000_000),
+        swap_used_bytes: .Some(500_000_000),
+    }
+}
+
+priv fn json_test_network() -> NetworkMetrics {
+    NetworkMetrics {
+        captured_ns: 10_000_000_000,
+        interfaces: [
+            NetworkInterfaceMetrics {
+                name: "eth0",
+                is_loopback: false,
+                rx_bytes_per_second: .Some(2048.0),
+                tx_bytes_per_second: .Some(1024.0),
+            },
+            NetworkInterfaceMetrics {
+                name: "lo",
+                is_loopback: true,
+                rx_bytes_per_second: .Some(0.0),
+                tx_bytes_per_second: .Some(0.0),
+            },
+        ],
+        aggregate_rx_bytes_per_second: .Some(2048.0),
+        aggregate_tx_bytes_per_second: .Some(1024.0),
+    }
+}
+
+priv fn json_test_storage() -> StorageMetrics {
+    StorageMetrics {
+        mounts_status: .Ok,
+        mounts_captured_ns: .Some(10_000_000_000),
+        mounts_reason: .None,
+        mounts: [
+            StorageMount {
+                source: "/dev/sda1",
+                mount_point: "/",
+                fs_type: "ext4",
+                total_bytes: .Some(1000),
+                used_bytes: .Some(900),
+                available_bytes: .Some(100),
+                status: .Ok,
+            },
+        ],
+        devices_status: .Ok,
+        devices_captured_ns: .Some(10_000_000_000),
+        devices_reason: .None,
+        devices: [
+            StorageDevice {
+                name: "sda",
+                read_bytes_per_second: .Some(2048.0),
+                write_bytes_per_second: .Some(1024.0),
+            },
+        ],
+    }
+}
+
+priv fn json_test_processes() -> ProcessMetrics {
+    ProcessMetrics {
+        captured_ns: .Some(10_000_000_000),
+        status: .Ok,
+        reason: .None,
+        records: [
+            ProcessRecord {
+                pid: 30,
+                start_time_ticks: 300,
+                name: "worker-c",
+                uid: .Some(1000),
+                user: .Some("ubuntu"),
+                rss_bytes: .Some(100),
+                cpu_percent: .Some(10.0),
+            },
+            ProcessRecord {
+                pid: 20,
+                start_time_ticks: 200,
+                name: "worker-b",
+                uid: .Some(1000),
+                user: .Some("ubuntu"),
+                rss_bytes: .Some(200),
+                cpu_percent: .Some(50.0),
+            },
+            ProcessRecord {
+                pid: 10,
+                start_time_ticks: 100,
+                name: "worker-a",
+                uid: .Some(1000),
+                user: .Some("ubuntu"),
+                rss_bytes: .Some(300),
+                cpu_percent: .Some(50.0),
+            },
+        ],
+    }
+}
+
+priv fn json_test_docker() -> DockerSource {
+    DockerSource {
+        status: .Ok,
+        captured_ns: .Some(10_000_000_000),
+        containers: [
+            ContainerEntry { name: "web", status: "Up 2 hours" },
+        ],
+    }
+}
+
+priv fn json_test_diagnostics() -> DiagnosticReport {
+    DiagnosticReport {
+        diagnostics: [
+            Diagnostic {
+                code: .CpuUsageHigh,
+                severity: .Warning,
+                resource: "cpu:aggregate",
+                observed_value: 91.5,
+                threshold: 90.0,
+                unit: "percent",
+                window_ns: 30_000_000_000,
+                observed_window_ns: 30_000_000_000,
+                first_observed_ns: 5_000_000_000,
+                observed_at_ns: .Some(10_000_000_000),
+                fresh: true,
+                age_ns: .None,
+                state_detail: "alert_warning",
+                suggestion: "Open the Processes view sorted by CPU usage",
+            },
+        ],
+        coverage: [
+            CoverageEntry {
+                rule: .CpuUsageHigh,
+                resource: "cpu:aggregate",
+                status: .Evaluated,
+                fresh: true,
+                observed_window_ns: 30_000_000_000,
+                required_window_ns: 30_000_000_000,
+                reason: "ok",
+            },
+        ],
+    }
+}
+
+priv fn json_test_full_live() -> LiveSnapshot {
+    let host = json_test_host()
+    let storage = json_test_storage()
+    let processes = json_test_processes()
+    let docker = json_test_docker()
+    let snapshot = snapshot_from_live_parts(10_000_000_000, host, storage, processes, docker, .Ok)
+    let containers: Vec<ContainerInput> = [
+        ContainerInput {
+            id: "aaa111111111",
+            name: "web",
+            health: .Healthy,
+            restart_count: .Some(2),
+            status: .Ok,
+            captured_ns: .Some(10_000_000_000),
+            state: "running",
+            cpu_percent: .Some(1.5),
+            memory_usage_bytes: .Some(13_107_200),
+            memory_limit_bytes: .Some(104_857_600),
+            stats_captured_ns: .Some(9_000_000_000),
+            inspect_captured_ns: .Some(10_000_000_000),
+        },
+    ]
+    LiveSnapshot {
+        snapshot: snapshot,
+        host: host,
+        network: json_test_network(),
+        storage: storage,
+        processes: processes,
+        diagnostics: json_test_diagnostics(),
+        containers: containers,
+    }
+}
+
+priv fn json_test_partial_live() -> LiveSnapshot {
+    let host = HostMetrics {
+        captured_ns: 10_000_000_000,
+        hostname: .None,
+        kernel: .None,
+        architecture: .None,
+        logical_cores: .None,
+        uptime_s: .None,
+        load1: .None,
+        load5: .None,
+        load15: .None,
+        cpu_usage_percent: .None,
+        per_core: [],
+        memory_total_bytes: .None,
+        memory_available_bytes: .None,
+        memory_used_bytes: .None,
+        swap_total_bytes: .None,
+        swap_free_bytes: .None,
+        swap_used_bytes: .None,
+    }
+    let network = NetworkMetrics {
+        captured_ns: 0,
+        interfaces: [],
+        aggregate_rx_bytes_per_second: .None,
+        aggregate_tx_bytes_per_second: .None,
+    }
+    let storage = StorageMetrics {
+        mounts_status: .Unavailable,
+        mounts_captured_ns: .None,
+        mounts_reason: .Some("df_unavailable"),
+        mounts: [],
+        devices_status: .Unavailable,
+        devices_captured_ns: .None,
+        devices_reason: .Some("diskstats_unavailable"),
+        devices: [],
+    }
+    let processes = ProcessMetrics {
+        captured_ns: .Some(2_000_000_000),
+        status: .Stale,
+        reason: .Some("proc_unavailable"),
+        records: [],
+    }
+    let docker = DockerSource { status: .Disabled, captured_ns: .None, containers: [] }
+    let snapshot = snapshot_from_live_parts(10_000_000_000, host, storage, processes, docker, .Unavailable)
+    let coverage: Vec<CoverageEntry> = [
+        CoverageEntry {
+            rule: .CpuUsageHigh,
+            resource: "cpu:aggregate",
+            status: .Unavailable,
+            fresh: false,
+            observed_window_ns: 0,
+            required_window_ns: 30_000_000_000,
+            reason: "source_unavailable",
+        },
+    ]
+    LiveSnapshot {
+        snapshot: snapshot,
+        host: host,
+        network: network,
+        storage: storage,
+        processes: processes,
+        diagnostics: DiagnosticReport { diagnostics: [], coverage: coverage },
+    }
+}
+
+priv fn json_test_empty_live() -> LiveSnapshot {
+    let host = json_test_host()
+    let storage = StorageMetrics {
+        mounts_status: .Ok,
+        mounts_captured_ns: .Some(10_000_000_000),
+        mounts_reason: .None,
+        mounts: [],
+        devices_status: .Ok,
+        devices_captured_ns: .Some(10_000_000_000),
+        devices_reason: .None,
+        devices: [],
+    }
+    let processes = ProcessMetrics {
+        captured_ns: .Some(10_000_000_000),
+        status: .Ok,
+        reason: .None,
+        records: [],
+    }
+    let docker = DockerSource {
+        status: .Ok,
+        captured_ns: .Some(10_000_000_000),
+        containers: [],
+    }
+    let snapshot = snapshot_from_live_parts(10_000_000_000, host, storage, processes, docker, .Ok)
+    let network = NetworkMetrics {
+        captured_ns: 10_000_000_000,
+        interfaces: [],
+        aggregate_rx_bytes_per_second: .None,
+        aggregate_tx_bytes_per_second: .None,
+    }
+    LiveSnapshot {
+        snapshot: snapshot,
+        host: host,
+        network: network,
+        storage: storage,
+        processes: processes,
+        diagnostics: DiagnosticReport { diagnostics: [], coverage: [] },
+    }
+}
+
+test "json full record is single-line, escaped, timestamped and unit-bearing" {
+    let cfg = default_config()
+    let live = json_test_full_live()
+    let out = json_record(live, .Monitor, .None, 1_700_000_000_000_000_000, cfg)
+    assert !out.contains("\n")
+    assert !out.contains(std.text.from_scalar(27))
+    let decoded: JsonEnvelope = std.json.decode<JsonEnvelope>(out)?
+    assert decoded.schema_version == 1
+    assert decoded.scope.command == "monitor" && decoded.scope.limit.is_none()
+    assert decoded.sampled_at == "2023-11-14T22:13:20Z"
+    let .Some(host) = decoded.host else { assert false }
+    assert host.hostname == .Some("test-host")
+    assert host.memory.used_percent == .Some(75.0)
+    assert host.swap.used_percent == .Some(50.0)
+    let .Some(network) = decoded.network else { assert false }
+    assert network.aggregate_rx_bytes_per_second == .Some(2048.0)
+    assert network.interfaces.len() == 2
+    assert network.interfaces[0].id == "interface:eth0"
+    let .Some(storage) = decoded.storage else { assert false }
+    assert storage.mounts[0].used_percent == .Some(90.0)
+    assert storage.devices[0].write_bytes_per_second == .Some(1024.0)
+    let .Some(docker) = decoded.docker else { assert false }
+    assert docker.containers[0].resource_id == "container:web"
+    assert docker.containers[0].id == .Some("aaa111111111")
+    assert docker.containers[0].state == .Some("running")
+    assert docker.containers[0].health == "healthy"
+    assert docker.containers[0].restart_count == .Some(2)
+    assert docker.containers[0].cpu_percent == .Some(1.5)
+    assert docker.containers[0].memory_usage_bytes == .Some(13_107_200)
+    assert docker.containers[0].memory_limit_bytes == .Some(104_857_600)
+    assert docker.containers[0].captured_at == .Some("2023-11-14T22:13:20Z")
+    assert docker.containers[0].stats_observed_at == .Some("2023-11-14T22:13:19Z")
+    assert docker.containers[0].inspect_observed_at == .Some("2023-11-14T22:13:20Z")
+    assert decoded.diagnostics.len() == 1
+    assert decoded.diagnostics[0].code == "CPU_USAGE_HIGH"
+    assert decoded.diagnostics[0].first_observed_at == .Some("2023-11-14T22:13:15Z")
+    assert decoded.coverage.len() == 1 && decoded.coverage[0].status == "evaluated"
+    let .Some(processes) = decoded.sources.processes else { assert false }
+    assert processes.status == "ok" && processes.fresh
+    assert processes.age_seconds == .Some(0.0)
+}
+
+test "json processes scope sorts before limiting and preserves empty collections" {
+    let cfg = default_config()
+    let live = json_test_full_live()
+    let out = json_record(live, .Processes, .Some(2), 1_700_000_000_000_000_000, cfg)
+    let decoded: JsonEnvelope = std.json.decode<JsonEnvelope>(out)?
+    assert decoded.scope.command == "processes" && decoded.scope.limit == .Some(2)
+    assert decoded.host.is_none() && decoded.network.is_none() && decoded.storage.is_none()
+    assert decoded.docker.is_none()
+    let .Some(processes) = decoded.processes else { assert false }
+    assert processes.total == 3 && processes.returned == 2 && processes.records.len() == 2
+    assert processes.records[0].pid == 10 && processes.records[1].pid == 20
+    assert processes.records[0].cpu_percent == .Some(50.0)
+    let .Some(source) = decoded.sources.processes else { assert false }
+    assert source.status == "ok"
+    assert decoded.sources.host.is_none() && decoded.sources.docker.is_none()
+
+    let empty = json_test_empty_live()
+    let empty_out = json_record(empty, .Monitor, .None, 1_700_000_000_000_000_000, cfg)
+    let empty_decoded: JsonEnvelope = std.json.decode<JsonEnvelope>(empty_out)?
+    let .Some(empty_procs) = empty_decoded.processes else { assert false }
+    assert empty_procs.total == 0 && empty_procs.returned == 0 && empty_procs.records.len() == 0
+    let .Some(empty_docker) = empty_decoded.docker else { assert false }
+    assert empty_docker.containers.len() == 0
+    let .Some(empty_storage) = empty_decoded.storage else { assert false }
+    assert empty_storage.mounts.len() == 0 && empty_storage.devices.len() == 0
+    let .Some(docker_source) = empty_decoded.sources.docker else { assert false }
+    assert docker_source.status == "ok" && docker_source.fresh
+    let .Some(mount_source) = empty_decoded.sources.storage_mounts else { assert false }
+    assert mount_source.status == "ok"
+}
+
+test "json partial and stale records use nulls, retain age and mark freshness" {
+    let cfg = default_config()
+    let live = json_test_partial_live()
+    let out = json_record(live, .Monitor, .None, 1_700_000_000_000_000_000, cfg)
+    let decoded: JsonEnvelope = std.json.decode<JsonEnvelope>(out)?
+    let .Some(host_source) = decoded.sources.host else { assert false }
+    assert host_source.status == "unavailable" && !host_source.fresh
+    assert host_source.last_success.is_none() && host_source.age_seconds.is_none()
+    let .Some(process_source) = decoded.sources.processes else { assert false }
+    assert process_source.status == "stale" && !process_source.fresh
+    assert process_source.age_seconds == .Some(8.0)
+    assert process_source.last_success == .Some("2023-11-14T22:13:12Z")
+    let .Some(docker_source) = decoded.sources.docker else { assert false }
+    assert docker_source.status == "disabled" && docker_source.reason == .Some("disabled")
+    assert docker_source.last_success.is_none() && docker_source.age_seconds.is_none()
+    let .Some(host) = decoded.host else { assert false }
+    assert host.hostname.is_none() && host.logical_cores.is_none()
+    assert host.memory.total_bytes.is_none() && host.memory.used_percent.is_none()
+    assert host.cpu_usage_percent.is_none()
+    let .Some(network) = decoded.network else { assert false }
+    assert network.interfaces.len() == 0
+    assert network.aggregate_rx_bytes_per_second.is_none()
+    let .Some(storage) = decoded.storage else { assert false }
+    assert storage.mounts.len() == 0 && storage.devices.len() == 0
+    let .Some(storage_source) = decoded.sources.storage_mounts else { assert false }
+    assert storage_source.reason == .Some("df_unavailable")
+    assert decoded.coverage[0].status == "unavailable" && !decoded.coverage[0].fresh
+}
+
+test "json line and watch records are independent NDJSON lines without ANSI" {
+    let cfg = default_config()
+    let live = json_test_full_live()
+    let a = json_line(live, .Monitor, .None, 1_700_000_000_000_000_000, cfg)
+    let b = json_line(live, .Monitor, .None, 1_700_000_002_000_000_000, cfg)
+    let c = json_line(live, .Monitor, .None, 1_700_000_004_000_000_000, cfg)
+    assert a.ends_with("\n") && b.ends_with("\n") && c.ends_with("\n")
+    let trimmed_a = a[0..a.len() - 1]
+    assert !trimmed_a.contains("\n")
+    let da: JsonEnvelope = std.json.decode<JsonEnvelope>(trimmed_a)?
+    let db: JsonEnvelope = std.json.decode<JsonEnvelope>(b[0..b.len() - 1])?
+    let dc: JsonEnvelope = std.json.decode<JsonEnvelope>(c[0..c.len() - 1])?
+    assert da.sampled_at == "2023-11-14T22:13:20Z"
+    assert db.sampled_at == "2023-11-14T22:13:22Z"
+    assert dc.sampled_at == "2023-11-14T22:13:24Z"
+    assert !a.contains(std.text.from_scalar(27))
+}
+
+test "json sanitizes hostile external strings before escaping" {
+    let cfg = default_config()
+    let live = json_test_full_live()
+    let esc = std.text.from_scalar(27)
+    live.processes.records[0].name = "bad${esc}[31m\tname"
+    let out = json_record(live, .Processes, .None, 1_700_000_000_000_000_000, cfg)
+    assert !out.contains(esc)
+    assert !out.contains("\t")
+    let decoded: JsonEnvelope = std.json.decode<JsonEnvelope>(out)?
+    let .Some(processes) = decoded.processes else { assert false }
+    assert processes.records[2].name == "bad?name"
+}
+
+test "json scoped commands include only selected sections and sources" {
+    let cfg = default_config()
+    let live = json_test_full_live()
+    let docker_out = json_record(live, .Docker, .None, 1_700_000_000_000_000_000, cfg)
+    let docker_rec: JsonEnvelope = std.json.decode<JsonEnvelope>(docker_out)?
+    assert docker_rec.scope.command == "docker" && docker_rec.scope.limit.is_none()
+    assert docker_rec.host.is_none() && docker_rec.storage.is_none()
+    assert docker_rec.processes.is_none() && docker_rec.network.is_none()
+    assert docker_rec.docker.is_some()
+    assert docker_rec.sources.docker.is_some() && docker_rec.sources.host.is_none()
+
+    let storage_out = json_record(live, .Storage, .None, 1_700_000_000_000_000_000, cfg)
+    let storage_rec: JsonEnvelope = std.json.decode<JsonEnvelope>(storage_out)?
+    assert storage_rec.scope.command == "storage"
+    assert storage_rec.storage.is_some() && storage_rec.host.is_none()
+    assert storage_rec.sources.storage_mounts.is_some()
+    assert storage_rec.sources.storage_devices.is_some()
+    assert storage_rec.sources.processes.is_none()
+
+    let diagnose_out = json_record(live, .Diagnose, .None, 1_700_000_000_000_000_000, cfg)
+    let diagnose_rec: JsonEnvelope = std.json.decode<JsonEnvelope>(diagnose_out)?
+    assert diagnose_rec.scope.command == "diagnose"
+    assert diagnose_rec.host.is_none() && diagnose_rec.storage.is_none()
+    assert diagnose_rec.processes.is_none() && diagnose_rec.docker.is_none()
+    assert diagnose_rec.network.is_none()
+    assert diagnose_rec.diagnostics.len() == 1 && diagnose_rec.coverage.len() == 1
+    assert diagnose_rec.sources.cpu.is_some() && diagnose_rec.sources.docker.is_some()
+}
+
+test "python validates JSON records and docs examples against schema-v1" {
+    provide { std.sys.Host } {
+    let cfg = default_config()
+    let full = json_test_full_live()
+    let partial = json_test_partial_live()
+    let empty = json_test_empty_live()
+    let at = 1_700_000_000_000_000_000
+    let full_json = json_record(full, .Monitor, .None, at, cfg)
+    let partial_json = json_record(partial, .Monitor, .None, at, cfg)
+    let empty_json = json_record(empty, .Monitor, .None, at, cfg)
+    let scoped_json = json_record(full, .Processes, .Some(2), at, cfg)
+    let docker_json = json_record(full, .Docker, .None, at, cfg)
+    let storage_json = json_record(full, .Storage, .None, at, cfg)
+    let diagnose_json = json_record(partial, .Diagnose, .None, at, cfg)
+    let stream = json_line(full, .Monitor, .None, at, cfg)
+    stream.push(json_line(full, .Monitor, .None, at + 2_000_000_000, cfg))
+    stream.push(json_line(full, .Monitor, .None, at + 4_000_000_000, cfg))
+
+    let script = """
+import json, sys
+schema = json.load(open(sys.argv[1], encoding="utf-8"))
+markdown = open(sys.argv[2], encoding="utf-8").read()
+try:
+    import jsonschema
+except ModuleNotFoundError:
+    jsonschema = None
+def validate(rec, label):
+    if jsonschema is not None:
+        jsonschema.validate(rec, schema)
+        return
+    assert isinstance(rec, dict), label
+    assert rec.get("schema_version") == 1, label
+    for key in schema["required"]:
+        assert key in rec, (label, key)
+records = []
+for raw in sys.argv[3:]:
+    for line in raw.splitlines():
+        if not line:
+            continue
+        assert chr(27) not in line, "raw ESC byte"
+        records.append(json.loads(line))
+assert len(records) >= 10, len(records)
+for index, rec in enumerate(records):
+    validate(rec, "argv-record-%d" % index)
+blocks = []
+in_block = False
+for line in markdown.splitlines():
+    if line.strip() == "```json":
+        in_block = True
+        current = []
+        continue
+    if in_block and line.strip() == "```":
+        blocks.append(chr(10).join(current))
+        in_block = False
+        continue
+    if in_block:
+        current.append(line)
+assert blocks, "no json examples"
+for index, block in enumerate(blocks):
+    validate(json.loads(block), "docs-example-%d" % index)
+print("ok")
+"""
+    let cmd = std.sys.command("python3")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, script)
+    std.sys.arg(mut cmd, "docs/schema-v1.json")
+    std.sys.arg(mut cmd, "docs/json.md")
+    std.sys.arg(mut cmd, full_json)
+    std.sys.arg(mut cmd, partial_json)
+    std.sys.arg(mut cmd, empty_json)
+    std.sys.arg(mut cmd, scoped_json)
+    std.sys.arg(mut cmd, docker_json)
+    std.sys.arg(mut cmd, storage_json)
+    std.sys.arg(mut cmd, diagnose_json)
+    std.sys.arg(mut cmd, stream)
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => {
+            assert false
+            return
+        }
+    }
+    assert json_test_exit_ok(out.status)
+    }
+}
+
+priv fn json_test_exit_ok(exit: std.sys.Exit) -> bool {
+    match exit {
+        .Code { code } => code == 0,
+        _ => false,
+    }
+}
