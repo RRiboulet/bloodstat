@@ -1,738 +1,1010 @@
-/// bloodstat: a small, read-only Linux terminal dashboard.
+/// bloodstat entry point: CLI/config selection, plain and interactive reports.
 namespace main
 
-pub const BAR_WIDTH: u64 = 20
-pub const TOP_PROCS: u64 = 5
-pub const MAX_CONTAINERS: u64 = 12
-pub const CPU_SAMPLE_NS: i64 = 250_000_000
 pub const REFRESH_NS: i64 = 2_000_000_000
-pub const COMMAND_TIMEOUT_NS: u64 = 1_500_000_000
-
-@derive(Copy)
-pub struct CpuTimes {
-    total: u64
-    idle: u64
-}
-
-@derive(Copy)
-pub struct CpuSnap {
-    times: Option<CpuTimes>
-    cores: u64
-}
-
-@derive(Copy)
-pub struct MemInfo {
-    total_kb: u64
-    available_kb: u64
-}
-
-@derive(Copy)
-pub struct DiskInfo {
-    total_kb: u64
-    used_kb: u64
-    available_kb: u64
-}
-
-pub struct ProcInfo {
-    pid: u64
-    rss_kb: u64
-    name: str
-}
-
-pub struct Container {
-    name: str
-    status: str
-}
-
-pub struct DockerData {
-    available: bool
-    containers: Vec<Container>
-}
-
-pub struct Snapshot {
-    cpu_pct: Option<f64>
-    cores: u64
-    mem: Option<MemInfo>
-    disk: Option<DiskInfo>
-    procs: Vec<ProcInfo>
-    docker_available: bool
-    containers: Vec<Container>
-}
-
-@derive(Copy)
-pub struct RenderOpts {
-    rich: bool
-    watch: bool
-    frame: u64
-}
 
 @derive(Copy)
 pub enum Mode {
     Report
+    Once
     Watch
     Help
     Error
 }
 
-pub struct Cli {
-    mode: Mode
-    detail: str
+@derive(Copy, Eq)
+pub enum Command {
+    Monitor
+    Processes
+    Docker
+    Storage
+    Diagnose
 }
 
-pub fn parse_args(args: Vec<str>) -> Cli {
-    let watch = false
-    for a in args {
-        if a == "--watch" || a == "-w" {
-            watch = true
-        } else if a == "--help" || a == "-h" {
-            return Cli { mode: .Help, detail: "" }
-        } else {
-            return Cli { mode: .Error, detail: a.clone() }
-        }
+pub fn Command.name(c: Command) -> str {
+    match c {
+        .Monitor => "monitor",
+        .Processes => "processes",
+        .Docker => "docker",
+        .Storage => "storage",
+        .Diagnose => "diagnose",
     }
-    Cli { mode: if watch { .Watch } else { .Report }, detail: "" }
 }
 
-pub fn help_text() -> str {
-    let out = ""
-    out.push("Usage: bloodstat [--watch] [--help]\n")
-    out.push("\n")
-    out.push("Native Linux terminal dashboard for CPU, memory, root disk,\n")
-    out.push("top processes by RSS, and Docker containers.\n")
-    out.push("\n")
-    out.push("Options:\n")
-    out.push("  --watch, -w   Refresh about every 2 seconds (Ctrl-C to quit)\n")
-    out.push("  --help, -h    Show this help and exit\n")
-    out.push("\n")
-    out.push("Read-only: reads /proc, runs df and docker ps with fixed arguments.\n")
-    out.push("Docker is optional and reported as unavailable when it fails or times out.\n")
-    out
+pub struct Cli {
+    pub mode: Mode
+    pub detail: str
+    pub command: Command
+    pub json: bool
+    pub limit: Option<u64>
+    pub overrides: CliOverrides
 }
 
-priv fn parse_u64_opt(s: str) -> Option<u64> {
+priv fn cli_base(mode: Mode) -> Cli {
+    Cli {
+        mode: mode,
+        detail: "",
+        command: .Monitor,
+        json: false,
+        limit: .None,
+        overrides: empty_cli_overrides(),
+    }
+}
+
+priv fn main_cli_error(detail: str) -> Cli {
+    Cli {
+        mode: .Error,
+        detail: detail.clone(),
+        command: .Monitor,
+        json: false,
+        limit: .None,
+        overrides: empty_cli_overrides(),
+    }
+}
+
+priv fn parse_positive_u64(text: str) -> Option<u64> {
     try {
-        .Some(std.num.parse_u64(s)?)
+        let n = std.num.parse_u64(text)?
+        if n == 0 { .None } else { .Some(n) }
     } catch {
         std.Malformed { .. } => .None,
         std.Overflow {} => .None,
     }
 }
 
-pub fn parse_cpu_stat(text: str) -> CpuSnap {
-    let times: Option<CpuTimes> = .None
-    let cores: u64 = 0
-    for line in text.lines() {
-        if line.starts_with("cpu") {
-            let fields = line.split_whitespace()
-            if fields.len() > 0 {
-                if fields[0] == "cpu" {
-                    if times.is_none() {
-                        times = parse_cpu_fields(fields)
-                    }
-                } else {
-                    cores += 1
-                }
-            }
-        }
-    }
-    CpuSnap { times: times, cores: cores }
-}
-
-priv fn parse_cpu_fields(fields: Vec<str>) -> Option<CpuTimes> {
-    if fields.len() < 5 {
-        return .None
-    }
-    let count = std.num.min(fields.len(), 9)
-    let total = 0
-    for i in 1..count {
-        let v = parse_u64_opt(fields[i])?
-        total += v
-    }
-    let idle = parse_u64_opt(fields[4])?
-    let iowait = if fields.len() > 5 {
-        parse_u64_opt(fields[5])?
-    } else {
-        0
-    }
-    .Some(CpuTimes { total: total, idle: idle + iowait })
-}
-
-pub fn cpu_usage_pct(before: Option<CpuTimes>, after: Option<CpuTimes>) -> Option<f64> {
-    let .Some(a) = before else { return .None }
-    let .Some(b) = after else { return .None }
-    if b.total <= a.total {
-        return .Some(0.0)
-    }
-    let dt = b.total - a.total
-    let idle_delta = if b.idle > a.idle { b.idle - a.idle } else { 0 }
-    let idle = std.num.min(idle_delta, dt)
-    let busy = dt - idle
-    let pct = (busy.to_f64() * 100.0) / dt.to_f64()
-    .Some(std.num.clamp(pct, 0.0, 100.0))
-}
-
-pub fn parse_meminfo(text: str) -> Option<MemInfo> {
-    let total: Option<u64> = .None
-    let available: Option<u64> = .None
-    for line in text.lines() {
-        let fields = line.split_whitespace()
-        if fields.len() >= 2 {
-            if fields[0] == "MemTotal:" {
-                total = parse_u64_opt(fields[1])
-            } else if fields[0] == "MemAvailable:" {
-                available = parse_u64_opt(fields[1])
-            }
-        }
-    }
-    let .Some(t) = total else { return .None }
-    let .Some(a) = available else { return .None }
-    if t == 0 {
-        return .None
-    }
-    let avail = std.num.min(a, t)
-    .Some(MemInfo { total_kb: t, available_kb: avail })
-}
-
-pub fn mem_used_pct(m: MemInfo) -> f64 {
-    if m.total_kb == 0 {
-        return 0.0
-    }
-    let avail = std.num.min(m.available_kb, m.total_kb)
-    let used = m.total_kb - avail
-    std.num.clamp((used.to_f64() * 100.0) / m.total_kb.to_f64(), 0.0, 100.0)
-}
-
-pub fn parse_df(text: str) -> Option<DiskInfo> {
-    for line in text.lines() {
-        let t = line.trim()
-        if !t.is_empty() && !t.starts_with("Filesystem") {
-            let f = t.split_whitespace()
-            if f.len() >= 4 {
-                let total = parse_u64_opt(f[1]) ?? 0
-                let used = parse_u64_opt(f[2]) ?? 0
-                let avail = parse_u64_opt(f[3]) ?? 0
-                if total > 0 {
-                    return .Some(DiskInfo { total_kb: total, used_kb: used, available_kb: avail })
-                }
-            }
-        }
-    }
+priv fn parse_command_name(text: str) -> Option<Command> {
+    if text == "processes" { return .Some(.Processes) }
+    if text == "docker" { return .Some(.Docker) }
+    if text == "storage" { return .Some(.Storage) }
+    if text == "diagnose" { return .Some(.Diagnose) }
     .None
 }
 
-pub fn disk_used_pct(d: DiskInfo) -> f64 {
-    let denom = d.used_kb + d.available_kb
-    if denom == 0 {
-        return 0.0
-    }
-    std.num.clamp((d.used_kb.to_f64() * 100.0) / denom.to_f64(), 0.0, 100.0)
-}
-
-pub fn parse_vm_rss_kb(status: str) -> Option<u64> {
-    for line in status.lines() {
-        if line.starts_with("VmRSS:") {
-            let fields = line.split_whitespace()
-            if fields.len() >= 2 {
-                return parse_u64_opt(fields[1])
+pub fn parse_args(args: Vec<str>) -> Cli {
+    let watch = false
+    let once = false
+    let json = false
+    let command = Command.Monitor
+    let command_seen = false
+    let limit: Option<u64> = .None
+    let refresh: Option<str> = .None
+    let history: Option<str> = .None
+    let docker: Option<str> = .None
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "--help" || a == "-h" {
+            return cli_base(.Help)
+        } else if a == "--once" {
+            once = true
+        } else if a == "--watch" || a == "-w" {
+            watch = true
+        } else if a == "--json" {
+            json = true
+        } else if a.starts_with("--refresh=") {
+            refresh = .Some(a[10..a.len()].clone())
+        } else if a == "--refresh" {
+            if i + 1 >= args.len() {
+                return main_cli_error("--refresh requires a value")
             }
-        }
-    }
-    .None
-}
-
-pub fn rank_processes(mut procs: Vec<ProcInfo>) {
-    procs.sort_by { a, b =>
-        match b.rss_kb.cmp(a.rss_kb) {
-            .Equal => a.pid.cmp(b.pid),
-            o => o,
-        }
-    }
-}
-
-pub fn parse_docker_ps(text: str) -> Vec<Container> {
-    let out: Vec<Container> = []
-    for line in text.lines() {
-        let l = line.trim()
-        if !l.is_empty() {
-            let parts = l.split("\t")
-            if parts.len() >= 2 {
-                let name = sanitize(parts[0].trim())
-                let status = sanitize(parts[1].trim())
-                if !name.is_empty() {
-                    out.push(Container { name: name, status: status })
-                }
+            i += 1
+            refresh = .Some(args[i].clone())
+        } else if a.starts_with("--history=") {
+            history = .Some(a[10..a.len()].clone())
+        } else if a == "--history" {
+            if i + 1 >= args.len() {
+                return main_cli_error("--history requires a value")
             }
-        }
-    }
-    out
-}
-
-pub fn char_len(s: str) -> u64 {
-    let i = 0
-    let n = 0
-    while i < s.len() {
-        let d = std.text.decode_char(s, i)
-        i += d.len
-        n += 1
-    }
-    n
-}
-
-pub fn sanitize(s: str) -> str {
-    let out = ""
-    let i = 0
-    while i < s.len() {
-        let d = std.text.decode_char(s, i)
-        let c = d.c
-        if c < 0x20 || c == 0x7f || (c >= 0x80 && c <= 0x9f) {
-            out.push("?")
-        } else {
-            std.text.push_scalar(mut out, c)
-        }
-        i += d.len
-    }
-    out
-}
-
-priv fn take_chars(s: str, max_chars: u64) -> str {
-    let out = ""
-    let i = 0
-    let n = 0
-    while i < s.len() && n < max_chars {
-        let d = std.text.decode_char(s, i)
-        std.text.push_scalar(mut out, d.c)
-        i += d.len
-        n += 1
-    }
-    out
-}
-
-pub fn truncate(s: str, max_chars: u64) -> str {
-    if char_len(s) <= max_chars {
-        return s.clone()
-    }
-    let keep = if max_chars > 3 { max_chars - 3 } else { max_chars }
-    let out = take_chars(s, keep)
-    if max_chars > 3 {
-        out.push("...")
-    }
-    out
-}
-
-pub fn fmt_size(kb: u64) -> str {
-    if kb >= 1_048_576 {
-        let tenths = (kb * 10 + 524_288) / 1_048_576
-        "${tenths / 10}.${tenths % 10}G"
-    } else if kb >= 1024 {
-        let tenths = (kb * 10 + 512) / 1024
-        "${tenths / 10}.${tenths % 10}M"
-    } else {
-        "${kb}K"
-    }
-}
-
-pub fn bar_filled(pct: f64, width: u64) -> u64 {
-    let c = std.num.clamp(pct, 0.0, 100.0)
-    let raw = (c * width.to_f64() / 100.0 + 0.5).to_u64()
-    std.num.min(raw, width)
-}
-
-priv fn pad_right(mut out: str, s: str, width: u64) {
-    out.push(s)
-    let n = char_len(s)
-    while n < width {
-        out.push(" ")
-        n += 1
-    }
-}
-
-priv fn pad_left(mut out: str, s: str, width: u64) {
-    let n = char_len(s)
-    while n < width {
-        out.push(" ")
-        n += 1
-    }
-    out.push(s)
-}
-
-priv fn append_bar(mut out: str, pct: f64, rich: bool, e: str) {
-    let filled = bar_filled(pct, BAR_WIDTH)
-    let fill_char = if rich { "█" } else { "#" }
-    let empty_char = if rich { "░" } else { "-" }
-    let color = if !rich {
-        ""
-    } else if pct >= 85.0 {
-        "$e[31m"
-    } else if pct >= 60.0 {
-        "$e[33m"
-    } else {
-        "$e[32m"
-    }
-    let reset = if rich { "$e[0m" } else { "" }
-    out.push("[")
-    out.push(color)
-    out.push(std.text.repeat(fill_char, filled))
-    out.push(std.text.repeat(empty_char, BAR_WIDTH - filled))
-    out.push(reset)
-    out.push("]")
-}
-
-priv fn append_metric(mut out: str, label: str, pct: f64, detail: str, rich: bool, e: str) {
-    pad_right(mut out, label, 8)
-    append_bar(mut out, pct, rich, e)
-    out.push(" ")
-    pad_left(mut out, "${std.text.fmt_f64_fixed(pct, 1)}%", 6)
-    if !detail.is_empty() {
-        out.push("  ")
-        out.push(detail)
-    }
-    out.push("\n")
-}
-
-priv fn append_unavailable(mut out: str, label: str, rich: bool, e: str) {
-    pad_right(mut out, label, 8)
-    if rich {
-        out.push("$e[2munavailable$e[0m")
-    } else {
-        out.push("unavailable")
-    }
-    out.push("\n")
-}
-
-priv fn append_section(mut out: str, title: str, rich: bool, e: str) {
-    if rich {
-        out.push("$e[1m")
-    }
-    out.push(title)
-    if rich {
-        out.push("$e[0m")
-    }
-    out.push("\n")
-}
-
-priv fn docker_name_width(containers: Vec<Container>) -> u64 {
-    let w = 4
-    for c in containers {
-        let n = std.num.min(char_len(sanitize(c.name)), 24)
-        if n > w {
-            w = n
-        }
-    }
-    w
-}
-
-pub fn render_report(s: Snapshot, opts: RenderOpts) -> str {
-    let out = ""
-    let e = std.text.from_scalar(27)
-    let bold = if opts.rich { "$e[1;36m" } else { "" }
-    let dim = if opts.rich { "$e[2m" } else { "" }
-    let reset = if opts.rich { "$e[0m" } else { "" }
-
-    out.push(bold)
-    out.push("bloodstat")
-    out.push(reset)
-    out.push("  ")
-    out.push(dim)
-    if opts.watch {
-        out.push("live every 2s")
-    } else {
-        out.push("system snapshot")
-    }
-    if opts.watch {
-        out.push("  frame ${opts.frame + 1}")
-        if opts.rich {
-            out.push("  Ctrl-C to quit")
-        }
-    }
-    out.push(reset)
-    out.push("\n")
-    out.push(dim)
-    out.push(std.text.repeat(if opts.rich { "─" } else { "-" }, 78))
-    out.push(reset)
-    out.push("\n")
-
-    if s.cpu_pct is .Some(pct) {
-        let detail = if s.cores > 0 {
-            if s.cores == 1 { "1 core" } else { "${s.cores} cores" }
-        } else {
-            ""
-        }
-        append_metric(mut out, "CPU", pct, detail, opts.rich, e)
-    } else {
-        append_unavailable(mut out, "CPU", opts.rich, e)
-    }
-
-    if s.mem is .Some(m) {
-        let avail = std.num.min(m.available_kb, m.total_kb)
-        let used = m.total_kb - avail
-        let detail = "${fmt_size(used)} / ${fmt_size(m.total_kb)}"
-        append_metric(mut out, "Memory", mem_used_pct(m), detail, opts.rich, e)
-    } else {
-        append_unavailable(mut out, "Memory", opts.rich, e)
-    }
-
-    if s.disk is .Some(d) {
-        let detail = "${fmt_size(d.used_kb)} / ${fmt_size(d.total_kb)}, ${fmt_size(d.available_kb)} free"
-        append_metric(mut out, "Disk /", disk_used_pct(d), detail, opts.rich, e)
-    } else {
-        append_unavailable(mut out, "Disk /", opts.rich, e)
-    }
-
-    out.push("\n")
-    append_section(mut out, "Top processes by RSS", opts.rich, e)
-    if s.procs.is_empty() {
-        out.push("  (no readable processes)\n")
-    } else {
-        let head = ""
-        head.push("  ")
-        pad_left(mut head, "PID", 7)
-        head.push("  ")
-        pad_left(mut head, "RSS", 8)
-        head.push("  NAME\n")
-        out.push(head)
-        let limit = std.num.min(s.procs.len(), TOP_PROCS)
-        for i in 0..limit {
-            let p = s.procs[i]
-            let line = ""
-            line.push("  ")
-            pad_left(mut line, "${p.pid}", 7)
-            line.push("  ")
-            pad_left(mut line, fmt_size(p.rss_kb), 8)
-            line.push("  ")
-            line.push(truncate(sanitize(p.name), 24))
-            line.push("\n")
-            out.push(line)
-        }
-    }
-
-    out.push("\n")
-    if !s.docker_available {
-        if opts.rich {
-            out.push("$e[1mDocker$e[0m  $e[2munavailable$e[0m\n")
-        } else {
-            out.push("Docker  unavailable\n")
-        }
-    } else {
-        if opts.rich {
-            out.push("$e[1mDocker$e[0m  ${s.containers.len()} running\n")
-        } else {
-            out.push("Docker  ${s.containers.len()} running\n")
-        }
-        if s.containers.is_empty() {
-            out.push("  (none)\n")
-        } else {
-            let name_w = docker_name_width(s.containers)
-            let shown = std.num.min(s.containers.len(), MAX_CONTAINERS)
-            for i in 0..shown {
-                let c = s.containers[i]
-                let line = ""
-                line.push("  ")
-                pad_right(mut line, truncate(sanitize(c.name), 24), name_w)
-                line.push("  ")
-                let used_cols = 2 + name_w + 2
-                let remaining = if used_cols < 80 { 80 - used_cols } else { 10 }
-                line.push(truncate(sanitize(c.status), remaining))
-                line.push("\n")
-                out.push(line)
+            i += 1
+            history = .Some(args[i].clone())
+        } else if a.starts_with("--docker=") {
+            docker = .Some(a[9..a.len()].clone())
+        } else if a == "--docker" {
+            if i + 1 >= args.len() {
+                return main_cli_error("--docker requires a value")
             }
-            if s.containers.len() > shown {
-                out.push("  ... and ${s.containers.len() - shown} more\n")
+            i += 1
+            docker = .Some(args[i].clone())
+        } else if a.starts_with("--limit=") {
+            let .Some(n) = parse_positive_u64(a[8..a.len()]) else {
+                return main_cli_error("--limit must be a positive integer")
             }
-        }
-    }
-    out
-}
-
-priv fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
-    try {
-        .Some(std.sys.Fs.read_text(path)?)
-    } catch {
-        std.sys.IoError { .. } => .None,
-        std.Malformed { .. } => .None,
-    }
-}
-
-priv fn read_cpu_snap() -> CpuSnap needs { std.sys.Fs } {
-    let text = read_text_opt("/proc/stat") ?? ""
-    parse_cpu_stat(text)
-}
-
-priv fn read_meminfo() -> Option<MemInfo> needs { std.sys.Fs } {
-    let text = read_text_opt("/proc/meminfo") ?? ""
-    parse_meminfo(text)
-}
-
-priv fn exit_ok(e: std.sys.Exit) -> bool {
-    match e {
-        .Code { code } => code == 0,
-        _ => false,
-    }
-}
-
-priv fn read_disk() -> Option<DiskInfo> needs { std.sys.Process } {
-    let cmd = std.sys.command("df")
-    std.sys.arg(mut cmd, "-P")
-    std.sys.arg(mut cmd, "-k")
-    std.sys.arg(mut cmd, "/")
-    std.sys.timeout(mut cmd, COMMAND_TIMEOUT_NS)
-    let out: Option<std.sys.Output> = try {
-        .Some(std.sys.Process.run_status(cmd)?)
-    } catch {
-        std.sys.IoError { .. } => .None,
-    }
-    let .Some(o) = out else { return .None }
-    if !exit_ok(o.status) {
-        return .None
-    }
-    parse_df(o.stdout)
-}
-
-priv fn is_pid(s: str) -> bool {
-    if s.is_empty() {
-        return false
-    }
-    let i = 0
-    while i < s.len() {
-        let b = s.byte(i)
-        if b < 48 || b > 57 {
-            return false
+            limit = .Some(n)
+        } else if a == "--limit" {
+            if i + 1 >= args.len() {
+                return main_cli_error("--limit requires a value")
+            }
+            i += 1
+            let .Some(n) = parse_positive_u64(args[i]) else {
+                return main_cli_error("--limit must be a positive integer")
+            }
+            limit = .Some(n)
+        } else if a.starts_with("-") {
+            return main_cli_error(a)
+        } else if parse_command_name(a) is .Some(cmd) {
+            if command_seen {
+                return main_cli_error("only one command may be given")
+            }
+            command = cmd
+            command_seen = true
+        } else {
+            return main_cli_error("unknown command: ${sanitize(a)}")
         }
         i += 1
     }
-    true
-}
-
-priv fn read_processes() -> Vec<ProcInfo> needs { std.sys.Fs } {
-    let entries: Vec<std.sys.DirEntry> = try {
-        std.sys.Fs.list("/proc")?
-    } catch {
-        std.sys.IoError { .. } => [],
+    if once && watch {
+        return main_cli_error("--once cannot be combined with --watch")
     }
-    let procs: Vec<ProcInfo> = []
-    for e in entries {
-        if is_pid(e.name) {
-            let pid = parse_u64_opt(e.name) ?? 0
-            let comm = read_text_opt("/proc/$pid/comm") ?? ""
-            let cleaned = sanitize(comm.trim())
-            if !cleaned.is_empty() {
-                let status = read_text_opt("/proc/$pid/status") ?? ""
-                let rss = parse_vm_rss_kb(status) ?? 0
-                if rss > 0 {
-                    procs.push(ProcInfo { pid: pid, rss_kb: rss, name: cleaned })
-                }
-            }
-        }
+    if watch && command != .Monitor {
+        return main_cli_error("--watch cannot be combined with command '${Command.name(command)}'")
     }
-    rank_processes(mut procs)
-    procs
-}
-
-priv fn read_docker() -> DockerData needs { std.sys.Process } {
-    let cmd = std.sys.command("docker")
-    std.sys.arg(mut cmd, "ps")
-    std.sys.arg(mut cmd, "--format")
-    std.sys.arg(mut cmd, "{{.Names}}\t{{.Status}}")
-    std.sys.timeout(mut cmd, COMMAND_TIMEOUT_NS)
-    let out: Option<std.sys.Output> = try {
-        .Some(std.sys.Process.run_status(cmd)?)
-    } catch {
-        std.sys.IoError { .. } => .None,
+    if limit is .Some(_) && command != .Processes {
+        return main_cli_error("--limit is only valid with command 'processes'")
     }
-    let .Some(o) = out else {
-        return DockerData { available: false, containers: [] }
+    let mode = if once {
+        Mode.Once
+    } else if watch {
+        Mode.Watch
+    } else {
+        Mode.Report
     }
-    if !exit_ok(o.status) {
-        return DockerData { available: false, containers: [] }
-    }
-    DockerData { available: true, containers: parse_docker_ps(o.stdout) }
-}
-
-priv fn collect_snapshot(cpu_pct: Option<f64>, cores: u64) -> Snapshot needs { std.sys.Fs, std.sys.Process } {
-    let docker = read_docker()
-    Snapshot {
-        cpu_pct: cpu_pct,
-        cores: cores,
-        mem: read_meminfo(),
-        disk: read_disk(),
-        procs: read_processes(),
-        docker_available: docker.available,
-        containers: docker.containers,
+    Cli {
+        mode: mode,
+        detail: "",
+        command: command,
+        json: json,
+        limit: limit,
+        overrides: CliOverrides { refresh: refresh, history: history, docker: docker },
     }
 }
 
-priv fn use_rich() -> bool needs { std.sys.Env, std.sys.Stdio } {
+pub fn help_text() -> str {
+    let out = ""
+    out.push("Usage: bloodstat [options] [command]\n")
+    out.push("\n")
+    out.push("Native read-only Linux terminal dashboard. Data sources: /proc,\n")
+    out.push("fixed-argument df and optional local docker CLI. No shell commands.\n")
+    out.push("Migration: the old default one-shot report is now --once.\n")
+    out.push("\n")
+    out.push("Modes:\n")
+    out.push("  (no option)  Interactive Overview on a usable terminal;\n")
+    out.push("               otherwise one plain snapshot and exit\n")
+    out.push("  --once       One plain snapshot even on a TTY; no escape sequences\n")
+    out.push("  --watch, -w  Refresh until interrupted (Ctrl-C); interactive when\n")
+    out.push("               usable, otherwise separated plain reports\n")
+    out.push("  --json       One schema-v1 JSON object; with --watch, NDJSON\n")
+    out.push("  --help, -h   Show this help, modes and data sources; no collection\n")
+    out.push("\n")
+    out.push("Commands (scoped JSON reports):\n")
+    out.push("  processes [--limit N]  Top matching process records, sorted first\n")
+    out.push("  docker                 Docker source and common metadata\n")
+    out.push("  storage                Storage source and common metadata\n")
+    out.push("  diagnose               Diagnostics, evidence, coverage and freshness\n")
+    out.push("\n")
+    out.push("Options:\n")
+    out.push("  --refresh <duration>   Sampling cadence, 100ms..1h (default 2s)\n")
+    out.push("  --history <duration>   Retention: 1m, 5m or 15m (default 5m)\n")
+    out.push("  --docker <auto|off>    Docker collection mode (default auto)\n")
+    out.push("  --limit <n>            Positive row limit for 'processes'\n")
+    out.push("  --help, -h             Show this help and exit\n")
+    out.push("\n")
+    out.push("Config: optional $$XDG_CONFIG_HOME/bloodstat/config.toml or\n")
+    out.push("~/.config/bloodstat/config.toml; CLI overrides file, then defaults.\n")
+    out
+}
+
+pub fn detect_palette() -> Palette needs { std.sys.Env, std.sys.Stdio } {
     if !std.sys.Stdio.is_tty(1) {
-        return false
+        return .Ascii
     }
     if std.sys.Env.var("NO_COLOR").is_some() {
-        return false
+        return .Ascii
     }
     let term = std.sys.Env.var("TERM") ?? ""
     if term == "dumb" {
-        return false
+        return .Ascii
     }
-    true
+    let colorterm = std.sys.Env.var("COLORTERM") ?? ""
+    if colorterm == "truecolor" || colorterm == "24bit" {
+        return .TrueColor
+    }
+    if term.contains("truecolor") || term.contains("direct") {
+        return .TrueColor
+    }
+    if term.contains("256color") || colorterm == "256" {
+        return .Ansi256
+    }
+    .Ansi16
+}
+
+priv fn parse_width(text: str) -> Option<u64> {
+    try {
+        let n = std.num.parse_u64(text)?
+        if n == 0 {
+            .None
+        } else {
+            .Some(n)
+        }
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow {} => .None,
+    }
+}
+
+priv fn report_width() -> u64 needs { std.sys.Env } {
+    if std.sys.Env.var("COLUMNS") is .Some(text) {
+        if parse_width(text) is .Some(n) {
+            return n
+        }
+    }
+    DEFAULT_WIDTH
 }
 
 priv fn write_stdout(text: str) -> u8 needs { std.sys.Stdio } {
     try {
-        std.sys.Stdio.write_out(text)?
+        std.sys.Stdio.write_out_no_sigpipe(text)?
         0
     } catch {
         std.sys.IoError { .. } => 1,
     }
 }
 
-priv fn run_report() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
-    let rich = use_rich()
-    let first = read_cpu_snap()
-    std.sys.Clock.sleep(std.time.Duration { ns: CPU_SAMPLE_NS })
-    let second = read_cpu_snap()
-    let pct = cpu_usage_pct(first.times, second.times)
-    let snap = collect_snapshot(pct, second.cores)
-    write_stdout(render_report(snap, RenderOpts { rich: rich, watch: false, frame: 0 }))
+priv fn nav_rows(live: LiveSnapshot) -> Vec<ProcessItem> {
+    dashboard_process_rows(live)
 }
 
-priv fn run_watch() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
-    let rich = use_rich()
-    let prev = read_cpu_snap().times
-    let frame = 0
+priv fn nav_pending_docker(cfg: Config) -> Option<DockerSource> {
+    if cfg.docker is .Off {
+        .Some(DockerSource { status: .Disabled, captured_ns: .None, containers: [] })
+    } else {
+        .Some(DockerSource { status: .Collecting, captured_ns: .None, containers: [] })
+    }
+}
+
+@derive(Copy)
+priv enum WatchKind {
+    Plain
+    Json
+}
+
+priv fn nav_refresh_ns(cfg: Config) -> u64 {
+    if cfg.refresh_ns > 0 { cfg.refresh_ns.to_u64() } else { REFRESH_NS.to_u64() }
+}
+
+priv fn nav_live_sample(
+    mut collector: LiveCollector,
+    now_ns: u64,
+    cfg: Config,
+    docker: Option<DockerMetrics>
+) -> LiveSnapshot needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if cfg.docker is .Off {
+        return collector.collect(now_ns, nav_pending_docker(cfg))
+    }
+    match docker {
+        .Some(metrics) => {
+            let source = metrics.source.clone()
+            let inputs = nav_container_inputs(metrics)
+            collector.collect_with_containers(now_ns, .Some(source), inputs)
+        },
+        .None => collector.collect(now_ns, nav_pending_docker(cfg)),
+    }
+}
+
+priv fn nav_docker_health(h: DockerHealth) -> ContainerHealth {
+    match h {
+        .Unknown => ContainerHealth.Unknown,
+        .None => ContainerHealth.None,
+        .Healthy => ContainerHealth.Healthy,
+        .Starting => ContainerHealth.Starting,
+        .Unhealthy => ContainerHealth.Unhealthy,
+    }
+}
+
+priv fn nav_drain_docker_results(
+    mut sched: Scheduler<SchedPayload>,
+    results: std.sync.Channel<DockerResult>
+) needs { std.sys.Clock } {
     while true {
-        let delay = if frame == 0 { CPU_SAMPLE_NS } else { REFRESH_NS }
-        std.sys.Clock.sleep(std.time.Duration { ns: delay })
-        let cur = read_cpu_snap()
-        let pct = cpu_usage_pct(prev, cur.times)
-        prev = cur.times
-        let snap = collect_snapshot(pct, cur.cores)
-        let text = render_report(snap, RenderOpts { rich: rich, watch: true, frame: frame })
-        let out = ""
-        if rich {
-            let e = std.text.from_scalar(27)
-            out.push("$e[H$e[2J")
-        } else if frame > 0 {
-            out.push("\n")
+        let got = results.try_recv()
+        match got {
+            .Ok(res) => {
+                let done = std.sys.Clock.now()
+                if res.ok {
+                    match res.metrics {
+                        .Some(metrics) => {
+                            let _ = sched.complete(
+                                res.attempt_id,
+                                done,
+                                probe_ok<SchedPayload>(SchedPayload.Docker { metrics: metrics })
+                            )
+                        },
+                        .None => {
+                            let _ = sched.fail(res.attempt_id, done, "missing_data")
+                        },
+                    }
+                } else {
+                    let _ = sched.fail(res.attempt_id, done, res.reason)
+                }
+            },
+            .Err(_) => break,
         }
-        out.push(text)
-        let rc = write_stdout(out)
-        if rc != 0 {
-            return rc
+    }
+}
+
+priv fn nav_container_inputs(metrics: DockerMetrics) -> Vec<ContainerInput> {
+    let out: Vec<ContainerInput> = []
+    for dc in metrics.containers {
+        let item = ContainerInput.new(dc.id, dc.name)
+        item.state = dc.state.clone()
+        item.health = nav_docker_health(dc.health)
+        item.restart_count = dc.restart_count
+        item.status = metrics.source.status
+        item.cpu_percent = dc.cpu_percent
+        item.memory_usage_bytes = dc.memory_usage_bytes
+        item.memory_limit_bytes = dc.memory_limit_bytes
+        item.stats_captured_ns = dc.stats_captured_ns
+        item.inspect_captured_ns = dc.inspect_captured_ns
+        let captured: Option<u64> = match dc.captured_ns {
+            .Some(v) => Option.Some(v),
+            .None => metrics.source.captured_ns,
         }
-        frame += 1
+        item.captured_ns = captured
+        out.push(item)
+    }
+    out
+}
+
+priv fn nav_command_uses_docker(command: Command) -> bool {
+    command == .Monitor || command == .Docker || command == .Diagnose
+}
+
+/// Two-sample one-shot collection using the shared live collector. Docker is
+/// only sampled when the requested scope needs it and auto mode is enabled;
+/// disabled mode never invokes a Docker command.
+priv fn collect_live_for_command(
+    cfg: Config,
+    command: Command
+) -> LiveSnapshot needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let collector = LiveCollector.new(cfg)
+    let t0 = std.sys.Clock.now()
+    let _ = collector.collect(t0, nav_pending_docker(cfg))
+    std.sys.Clock.sleep(std.time.Duration { ns: CPU_SAMPLE_NS })
+    if cfg.docker is .Auto && nav_command_uses_docker(command) {
+        let docker_collector = DockerCollector.from_config(cfg)
+        let metrics = docker_collector.collect(std.sys.Clock.now())
+        let source = metrics.source.clone()
+        let inputs = nav_container_inputs(metrics)
+        let t1 = std.sys.Clock.now()
+        return collector.collect_with_containers(t1, .Some(source), inputs)
+    }
+    let t1 = std.sys.Clock.now()
+    collector.collect(t1, nav_pending_docker(cfg))
+}
+
+priv fn run_plain_once(
+    cfg: Config
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    let live = collect_live_for_command(cfg, .Monitor)
+    write_stdout(render_live_plain(live, report_width()))
+}
+
+priv fn run_watch_loop(
+    cfg: Config,
+    kind: WatchKind,
+    cli: Cli,
+    job_sink: std.sync.Sink<DockerJob>,
+    results: std.sync.Channel<DockerResult>
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    let refresh = nav_refresh_ns(cfg)
+    let sched_cfg = SchedulerConfig.new(
+        refresh,
+        SCHED_POLL_INTERVAL_NS,
+        SCHED_MAX_INFLIGHT,
+        SCHED_MAX_BACKOFF_NS
+    )
+    let sched: Scheduler<SchedPayload> = Scheduler.new<SchedPayload>(sched_cfg)
+    let collector = LiveCollector.new(cfg)
+    let t0 = std.sys.Clock.now()
+    let _ = collector.collect(t0, nav_pending_docker(cfg))
+    let frame = 0u64
+    let _ = sched.register(
+        SourceSpec.new("host", refresh, SCHED_CADENCE_HOST_NS),
+        t0 + CPU_SAMPLE_NS.to_u64()
+    )
+    let docker_registered = false
+    while true {
+        let now = std.sys.Clock.now()
+        nav_drain_docker_results(mut sched, results)
+        let actions = sched.poll(now)
+        for action in actions {
+            match action {
+                .Start { attempt_id, source_id, deadline_ns: _ } => {
+                    if source_id == "docker" {
+                        let job = DockerJob { attempt_id: attempt_id, now_ns: now }
+                        match job_sink.try_send(job) {
+                            .Ok(_) => {},
+                            .Err(_) => {
+                                let _ = sched.fail(attempt_id, now, "worker_unavailable")
+                            },
+                        }
+                    } else if source_id == "host" {
+                        let snap_now = std.sys.Clock.now()
+                        let sched_snap = sched.snapshot(frame, snap_now)
+                        let dm: Option<DockerMetrics> = if cfg.docker is .Off {
+                            Option<DockerMetrics>.None
+                        } else {
+                            sched_docker_metrics(sched_snap, snap_now)
+                        }
+                        let live = nav_live_sample(mut collector, snap_now, cfg, dm)
+                        let done = std.sys.Clock.now()
+                        let _ = sched.complete(
+                            attempt_id,
+                            done,
+                            probe_ok<SchedPayload>(SchedPayload.Host { captured_ns: done })
+                        )
+                        let rc = if kind is .Plain {
+                            let out = ""
+                            if frame > 0 {
+                                out.push("\n")
+                            }
+                            out.push(render_live_plain(live, report_width()))
+                            write_stdout(out)
+                        } else {
+                            let at = std.time.wall_ns()
+                            let line = json_line(live, cli.command, cli.limit, at, cfg)
+                            write_stdout(line)
+                        }
+                        if rc != 0 {
+                            return rc
+                        }
+                        frame += 1
+                        if cfg.docker is .Auto && !docker_registered {
+                            let _ = sched.register(
+                                SourceSpec.new(
+                                    "docker",
+                                    SCHED_CADENCE_DOCKER_NS,
+                                    DOCKER_STATS_DEADLINE_NS
+                                ),
+                                done
+                            )
+                            docker_registered = true
+                        }
+                    }
+                },
+                .Timeout { attempt_id: _, source_id: _ } => {},
+            }
+        }
+        let wake_now = std.sys.Clock.now()
+        let wake = sched.next_wakeup_ns(wake_now)
+        let wait_ns = if wake > wake_now { wake - wake_now } else { 1_000_000u64 }
+        std.sys.Clock.sleep(std.time.Duration { ns: wait_ns.to_i64() })
     }
     0
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
-    let cli = parse_args(std.os.args())
+priv fn run_watch(
+    cfg: Config,
+    kind: WatchKind,
+    cli: Cli
+) -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Stdio,
+    std.sys.Clock,
+    std.tasks.Tasks
+} {
+    if cfg.docker is .Auto {
+        scope {
+            let jobs = std.sync.Channel.new<DockerJob>(1u64)
+            let job_sink = jobs.sink()
+            let results = std.sync.Channel.new<DockerResult>(1u64)
+            let result_sink = results.sink()
+            let task = fork {
+                let docker_collector = DockerCollector.new()
+                docker_worker_loop(mut docker_collector, jobs, result_sink)
+            }
+            let rc = run_watch_loop(cfg, kind, cli, job_sink, results)
+            std.sync.Sink.close(job_sink)
+            std.sync.Sink.release(move job_sink)
+            let _ = std.tasks.Task.join_ok(move task)
+            std.sync.Sink.release(move result_sink)
+            std.sync.Channel.release<DockerJob>(move jobs)
+            std.sync.Channel.release<DockerResult>(move results)
+            rc
+        }
+    } else {
+        let jobs = std.sync.Channel.new<DockerJob>(1u64)
+        let job_sink = jobs.sink()
+        let results = std.sync.Channel.new<DockerResult>(1u64)
+        let rc = run_watch_loop(cfg, kind, cli, job_sink, results)
+        std.sync.Sink.release(move job_sink)
+        std.sync.Channel.release<DockerJob>(move jobs)
+        std.sync.Channel.release<DockerResult>(move results)
+        rc
+    }
+}
+
+priv fn run_plain_watch(
+    cli: Cli,
+    cfg: Config
+) -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Stdio,
+    std.sys.Clock,
+    std.tasks.Tasks
+} {
+    run_watch(cfg, .Plain, cli)
+}
+
+priv fn run_json_once(
+    cli: Cli,
+    cfg: Config
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    let live = collect_live_for_command(cfg, cli.command)
+    let at = std.time.wall_ns()
+    let out = json_record(live, cli.command, cli.limit, at, cfg)
+    out.push("\n")
+    write_stdout(out)
+}
+
+priv fn run_json_watch(
+    cli: Cli,
+    cfg: Config
+) -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Stdio,
+    std.sys.Clock,
+    std.tasks.Tasks
+} {
+    run_watch(cfg, .Json, cli)
+}
+
+priv fn run_json(
+    cli: Cli,
+    cfg: Config
+) -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Stdio,
+    std.sys.Clock,
+    std.tasks.Tasks
+} {
+    if cli.mode is .Watch {
+        run_json_watch(cli, cfg)
+    } else {
+        run_json_once(cli, cfg)
+    }
+}
+
+priv fn nav_esc() -> str {
+    std.text.from_scalar(27)
+}
+
+priv fn nav_page_rows(term_rows: u16) -> u64 {
+    let r = term_rows.to_u64()
+    if r > 2 { r - 2 } else { 1 }
+}
+
+/// Prefix a screen line with an absolute cursor position. dashboard.blood
+/// already truncates each line to the terminal width in display cells, so
+/// rows never wrap.
+priv fn nav_position(mut out: str, row: u64, line: str) {
+    out.push(nav_esc())
+    out.push("[")
+    std.text.push_u64(mut out, row)
+    out.push(";1H")
+    out.push(line)
+}
+
+priv fn draw_interactive(
+    term: Terminal,
+    state: NavigationState,
+    live: LiveSnapshot,
+    history: LiveHistory,
+    cfg: Config,
+    palette: Palette,
+    frame: u64
+) -> bool needs { std.sys.Stdio } {
+    let size = Terminal.size(term)
+    let cols = if size.cols == 0 { 1 } else { size.cols.to_u64() }
+    let height = if size.rows == 0 { 1 } else { size.rows.to_u64() }
+    let opts = DashboardOpts {
+        palette: palette,
+        width: cols,
+        height: height,
+        frame: frame,
+        window_ns: 0,
+        thresholds: cfg.thresholds,
+    }
+    let lines = render_dashboard(live, history, state, opts)
+    let out = ""
+    out.push(nav_esc())
+    out.push("[2J")
+    let i = 0u64
+    while i < lines.len() && i < height {
+        nav_position(mut out, i + 1, lines[i])
+        out.push(nav_esc())
+        out.push("[K")
+        i += 1
+    }
+    Terminal.write(term, out)
+}
+
+priv fn main_signal_code(signal: TerminalSignal) -> u8 {
+    match signal {
+        .Interrupt => 130,
+        .Terminate => 143,
+        .Hangup => 129,
+        .Quit => 131,
+        .User1 => 138,
+        .User2 => 140,
+    }
+}
+
+priv fn nav_wait_ms(due_ns: u64) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if due_ns <= now {
+        return 1
+    }
+    let diff = due_ns - now
+    let ms = (diff + 999_999) / 1_000_000
+    if ms == 0 { 1 } else if ms > 1000 { 1000 } else { ms }
+}
+
+priv fn run_interactive_loop(
+    cfg: Config,
+    palette: Palette,
+    mut term: Terminal,
+    mut state: NavigationState,
+    mut collector: LiveCollector,
+    job_sink: std.sync.Sink<DockerJob>,
+    results: std.sync.Channel<DockerResult>
+) -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Stdio,
+    std.sys.Clock,
+    std.sys.Tty,
+    std.sys.Signals,
+    std.sys.Poll
+} {
+    let refresh = nav_refresh_ns(cfg)
+    let sched_cfg = SchedulerConfig.new(
+        refresh,
+        SCHED_POLL_INTERVAL_NS,
+        SCHED_MAX_INFLIGHT,
+        SCHED_MAX_BACKOFF_NS
+    )
+    let sched: Scheduler<SchedPayload> = Scheduler.new<SchedPayload>(sched_cfg)
+    // Fast first frame: host /proc, processes and storage only. Docker is not
+    // registered or started until after this first paint.
+    let displayed = collector.collect(std.sys.Clock.now(), nav_pending_docker(cfg))
+    let latest = displayed.clone()
+    let frame = 0u64
+    let shown_frame = 0u64
+    let size0 = Terminal.size(term)
+    let rows0 = nav_rows(displayed)
+    let containers0 = dashboard_container_items(displayed)
+    NavigationState.set_page_size(mut state, rows0, nav_page_rows(size0.rows))
+    NavigationState.set_docker_page_size(mut state, containers0, nav_page_rows(size0.rows))
+    NavigationState.refresh_with_containers(mut state, rows0, containers0)
+    if !draw_interactive(term, state, displayed, collector.history, cfg, palette, shown_frame) {
+        return 1
+    }
+    let t_after = std.sys.Clock.now()
+    let _ = sched.register(
+        SourceSpec.new("host", refresh, SCHED_CADENCE_HOST_NS),
+        t_after + CPU_SAMPLE_NS.to_u64()
+    )
+    if cfg.docker is .Auto {
+        let _ = sched.register(
+            SourceSpec.new("docker", SCHED_CADENCE_DOCKER_NS, DOCKER_STATS_DEADLINE_NS),
+            t_after
+        )
+    }
+
+    while true {
+        let now = std.sys.Clock.now()
+        nav_drain_docker_results(mut sched, results)
+        let actions = sched.poll(now)
+        for action in actions {
+            match action {
+                .Start { attempt_id, source_id, deadline_ns: _ } => {
+                    if source_id == "docker" {
+                        let job = DockerJob { attempt_id: attempt_id, now_ns: now }
+                        match job_sink.try_send(job) {
+                            .Ok(_) => {},
+                            .Err(_) => {
+                                let _ = sched.fail(attempt_id, now, "worker_unavailable")
+                            },
+                        }
+                    } else if source_id == "host" {
+                        let snap_now = std.sys.Clock.now()
+                        let sched_snap = sched.snapshot(frame, snap_now)
+                        let dm: Option<DockerMetrics> = if cfg.docker is .Off {
+                            Option<DockerMetrics>.None
+                        } else {
+                            sched_docker_metrics(sched_snap, snap_now)
+                        }
+                        let live = nav_live_sample(mut collector, snap_now, cfg, dm)
+                        let done = std.sys.Clock.now()
+                        let _ = sched.complete(
+                            attempt_id,
+                            done,
+                            probe_ok<SchedPayload>(SchedPayload.Host { captured_ns: done })
+                        )
+                        frame += 1
+                        latest = live.clone()
+                        if !state.paused {
+                            displayed = live.clone()
+                            shown_frame = frame
+                            let rows = nav_rows(displayed)
+                            let containers = dashboard_container_items(displayed)
+                            let size = Terminal.size(term)
+                            let page = nav_page_rows(size.rows)
+                            NavigationState.set_page_size(mut state, rows, page)
+                            NavigationState.set_docker_page_size(mut state, containers, page)
+                            NavigationState.refresh_with_containers(mut state, rows, containers)
+                            if !draw_interactive(term, state, displayed, collector.history, cfg, palette, shown_frame) {
+                                return 1
+                            }
+                        }
+                    }
+                },
+                .Timeout { attempt_id: _, source_id: _ } => {
+                    // Keep the UI non-blocking: the worker's own deadline reaps
+                    // the helper and the late result releases the scheduler slot.
+                },
+            }
+        }
+        let wake_now = std.sys.Clock.now()
+        let wake = sched.next_wakeup_ns(wake_now)
+        let wait_ms = nav_wait_ms(wake)
+        match Terminal.poll(mut term, wait_ms) {
+            .None => {},
+            .Resize(_) => {
+                let rows = nav_rows(displayed)
+                let containers = dashboard_container_items(displayed)
+                let size = Terminal.size(term)
+                let page = nav_page_rows(size.rows)
+                NavigationState.set_page_size(mut state, rows, page)
+                NavigationState.set_docker_page_size(mut state, containers, page)
+                NavigationState.refresh_with_containers(mut state, rows, containers)
+                if !draw_interactive(term, state, displayed, collector.history, cfg, palette, shown_frame) {
+                    return 1
+                }
+            },
+            .Key(key) => {
+                let size = Terminal.size(term)
+                let page = nav_page_rows(size.rows)
+                let rows = nav_rows(displayed)
+                let containers = dashboard_container_items(displayed)
+                NavigationState.set_page_size(mut state, rows, page)
+                NavigationState.set_docker_page_size(mut state, containers, page)
+                let was_paused = state.paused
+                let action = NavigationState.handle_key_with_containers(
+                    mut state,
+                    key,
+                    rows,
+                    containers,
+                    page
+                )
+                match action {
+                    .Quit => return 0,
+                    .Interrupt => return 130,
+                    .Changed => {
+                        if was_paused && !state.paused {
+                            displayed = latest.clone()
+                            shown_frame = frame
+                            let fresh_rows = nav_rows(displayed)
+                            let fresh_containers = dashboard_container_items(displayed)
+                            NavigationState.set_page_size(mut state, fresh_rows, page)
+                            NavigationState.set_docker_page_size(mut state, fresh_containers, page)
+                            NavigationState.refresh_with_containers(mut state, fresh_rows, fresh_containers)
+                        }
+                        if !draw_interactive(term, state, displayed, collector.history, cfg, palette, shown_frame) {
+                            return 1
+                        }
+                    },
+                    .None => {},
+                }
+            },
+            .Signal(sig) => return main_signal_code(sig),
+            .Hangup => return 129,
+            .Failure => return 125,
+        }
+    }
+    0
+}
+
+priv fn run_interactive_session(
+    cfg: Config,
+    palette: Palette,
+    move term: Terminal
+) -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Stdio,
+    std.sys.Clock,
+    std.sys.Tty,
+    std.sys.Signals,
+    std.sys.Poll,
+    std.tasks.Tasks
+} {
+    defer Terminal.close(move term)
+    if cfg.docker is .Auto {
+        scope {
+            let jobs = std.sync.Channel.new<DockerJob>(1u64)
+            let job_sink = jobs.sink()
+            let results = std.sync.Channel.new<DockerResult>(1u64)
+            let result_sink = results.sink()
+            let task = fork {
+                let docker_collector = DockerCollector.new()
+                docker_worker_loop(mut docker_collector, jobs, result_sink)
+            }
+            let state = NavigationState.new()
+            let collector = LiveCollector.new(cfg)
+            let rc = run_interactive_loop(
+                cfg,
+                palette,
+                mut term,
+                mut state,
+                mut collector,
+                job_sink,
+                results
+            )
+            std.sync.Sink.close(job_sink)
+            std.sync.Sink.release(move job_sink)
+            let _ = std.tasks.Task.join_ok(move task)
+            std.sync.Sink.release(move result_sink)
+            std.sync.Channel.release<DockerJob>(move jobs)
+            std.sync.Channel.release<DockerResult>(move results)
+            rc
+        }
+    } else {
+        let jobs = std.sync.Channel.new<DockerJob>(1u64)
+        let job_sink = jobs.sink()
+        let results = std.sync.Channel.new<DockerResult>(1u64)
+        let state = NavigationState.new()
+        let collector = LiveCollector.new(cfg)
+        let rc = run_interactive_loop(
+            cfg,
+            palette,
+            mut term,
+            mut state,
+            mut collector,
+            job_sink,
+            results
+        )
+        std.sync.Sink.release(move job_sink)
+        std.sync.Channel.release<DockerJob>(move jobs)
+        std.sync.Channel.release<DockerResult>(move results)
+        rc
+    }
+}
+
+priv fn run_interactive(
+    cfg: Config,
+    palette: Palette
+) -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Stdio,
+    std.sys.Clock,
+    std.sys.Tty,
+    std.sys.Signals,
+    std.sys.Poll,
+    std.tasks.Tasks
+} {
+    let term = try {
+        Terminal.enter()?
+    } catch {
+        TerminalError.NotInteractive => return run_plain_once(cfg),
+        TerminalError.UnsupportedTerm => return run_plain_once(cfg),
+        e => {
+            std.sys.Stdio.eprintln("bloodstat: ${TerminalError.message(e)}")
+            return 1
+        }
+    }
+    run_interactive_session(cfg, palette, move term)
+}
+
+priv fn run_cli(cli: Cli) -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Stdio,
+    std.sys.Clock,
+    std.sys.Tty,
+    std.sys.Signals,
+    std.sys.Poll,
+    std.tasks.Tasks
+} {
+    let cfg = try {
+        load_effective_config(cli.overrides)?
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("bloodstat: ${err.message()}")
+            return 2
+        }
+    }
+    if cli.json || cli.command != .Monitor {
+        return run_json(cli, cfg)
+    }
     match cli.mode {
         .Help => write_stdout(help_text()),
-        .Error => {
-            std.sys.Stdio.eprintln("bloodstat: unknown option: ${sanitize(cli.detail)}")
-            std.sys.Stdio.eprintln("Try 'bloodstat --help'.")
-            2
+        .Error => 2,
+        .Once => run_plain_once(cfg),
+        .Watch => {
+            if usable_terminal() {
+                run_interactive(cfg, detect_palette())
+            } else {
+                run_plain_watch(cli, cfg)
+            }
         },
-        .Report => run_report(),
-        .Watch => run_watch(),
+        .Report => {
+            if usable_terminal() {
+                run_interactive(cfg, detect_palette())
+            } else {
+                run_plain_once(cfg)
+            }
+        },
+    }
+}
+
+pub fn main() -> u8 needs {
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Stdio,
+    std.sys.Clock,
+    std.sys.Tty,
+    std.sys.Signals,
+    std.sys.Poll
+} {
+    provide { std.tasks.PoolTasks, std.sys.Env.Snapshot } {
+        let cli = parse_args(std.os.args())
+        match cli.mode {
+            .Help => write_stdout(help_text()),
+            .Error => {
+                if cli.detail.starts_with("-") && !cli.detail.contains(" ") {
+                    std.sys.Stdio.eprintln("bloodstat: unknown option: ${sanitize(cli.detail)}")
+                } else {
+                    std.sys.Stdio.eprintln("bloodstat: ${sanitize(cli.detail)}")
+                }
+                std.sys.Stdio.eprintln("Try 'bloodstat --help'.")
+                2
+            },
+            _ => run_cli(cli),
+        }
     }
 }
 
@@ -749,193 +1021,81 @@ test "parse args handles report, watch, help and errors" {
     assert e.mode is .Error && e.detail == "--bogus"
 }
 
-test "parse proc stat aggregate and core count" {
-    let text = "cpu  10 2 3 40 5 6 7 8 9 10\ncpu0 5 1 1 20 2 3 3 4 4 5\ncpu1 5 1 2 20 3 3 4 4 5 5\nintr 1\n"
-    let s = parse_cpu_stat(text)
-    assert s.cores == 2
-    let .Some(t) = s.times else { assert false }
-    assert t.total == 81
-    assert t.idle == 45
-}
+test "parse args covers once, json, scoped commands, limits and conflicts" {
+    let once = parse_args(["--once"])
+    assert once.mode is .Once && !once.json
+    let j = parse_args(["--json"])
+    assert j.mode is .Report && j.json && j.command == .Monitor
+    let wj = parse_args(["--watch", "--json"])
+    assert wj.mode is .Watch && wj.json
+    let p = parse_args(["processes", "--json", "--limit", "10"])
+    assert p.command == .Processes && p.json && p.limit == .Some(10)
+    let d = parse_args(["docker", "--json"])
+    assert d.command == .Docker && d.json && d.limit.is_none()
+    let st = parse_args(["storage", "--json"])
+    assert st.command == .Storage
+    let dg = parse_args(["diagnose", "--json"])
+    assert dg.command == .Diagnose
+    let ov = parse_args(["--refresh", "3s", "--history=15m", "--docker", "off"])
+    assert ov.overrides.refresh == .Some("3s")
+    assert ov.overrides.history == .Some("15m")
+    assert ov.overrides.docker == .Some("off")
 
-test "parse proc stat rejects missing or short aggregate" {
-    assert parse_cpu_stat("cpu0 1 2 3 4\n").times.is_none()
-    assert parse_cpu_stat("cpu 1 2 3\n").times.is_none()
-    assert parse_cpu_stat("cpu 1 x 3 4 5\n").times.is_none()
-}
-
-test "cpu delta metrics ignore idle and clamp edge cases" {
-    let a: Option<CpuTimes> = .Some(CpuTimes { total: 100, idle: 80 })
-    let b: Option<CpuTimes> = .Some(CpuTimes { total: 200, idle: 130 })
-    let pct = cpu_usage_pct(a, b) ?? -1.0
-    assert pct > 49.9 && pct < 50.1
-
-    let a2: Option<CpuTimes> = .Some(CpuTimes { total: 10, idle: 2 })
-    let b2: Option<CpuTimes> = .Some(CpuTimes { total: 20, idle: 7 })
-    let p2 = cpu_usage_pct(a2, b2) ?? -1.0
-    assert p2 == 50.0
-
-    let a3: Option<CpuTimes> = .Some(CpuTimes { total: 10, idle: 2 })
-    let b3: Option<CpuTimes> = .Some(CpuTimes { total: 20, idle: 15 })
-    let p3 = cpu_usage_pct(a3, b3) ?? -1.0
-    assert p3 == 0.0
-
-    let idle_a: Option<CpuTimes> = .Some(CpuTimes { total: 10, idle: 5 })
-    let idle_b: Option<CpuTimes> = .Some(CpuTimes { total: 30, idle: 25 })
-    assert (cpu_usage_pct(idle_a, idle_b) ?? -1.0) == 0.0
-    assert (cpu_usage_pct(a, a) ?? -1.0) == 0.0
-    assert cpu_usage_pct(.None, b).is_none()
-    assert cpu_usage_pct(a, .None).is_none()
-}
-
-test "memory parse uses MemAvailable and derives percent" {
-    let text = "MemTotal:       16000 kB\nMemFree:         1000 kB\nMemAvailable:    4000 kB\nBuffers:          200 kB\n"
-    let m = parse_meminfo(text) ?? MemInfo { total_kb: 0, available_kb: 0 }
-    assert m.total_kb == 16000
-    assert m.available_kb == 4000
-    assert mem_used_pct(m) == 75.0
-    assert parse_meminfo("MemTotal: 16000 kB\n").is_none()
-    assert parse_meminfo("MemTotal: 0 kB\nMemAvailable: 0 kB\n").is_none()
-    let clamped = MemInfo { total_kb: 100, available_kb: 200 }
-    assert mem_used_pct(clamped) == 0.0
-}
-
-test "df parse returns root used and free blocks" {
-    let text = "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/sda1 1000 750 250 75% /\n"
-    let d = parse_df(text) ?? DiskInfo { total_kb: 0, used_kb: 0, available_kb: 0 }
-    assert d.total_kb == 1000 && d.used_kb == 750 && d.available_kb == 250
-    assert disk_used_pct(d) == 75.0
-    assert parse_df("Filesystem 1024-blocks Used Available Capacity Mounted on\n").is_none()
-}
-
-test "rss parser and rank by rss then pid" {
-    assert (parse_vm_rss_kb("Name:\tpython\nVmRSS:\t   2048 kB\n") ?? 0) == 2048
-    assert parse_vm_rss_kb("Name:\tpython\n").is_none()
-
-    let procs: Vec<ProcInfo> = [
-        ProcInfo { pid: 9, rss_kb: 100, name: "a" },
-        ProcInfo { pid: 2, rss_kb: 500, name: "b" },
-        ProcInfo { pid: 7, rss_kb: 100, name: "c" },
-    ]
-    rank_processes(mut procs)
-    assert procs[0].pid == 2
-    assert procs[1].pid == 7
-    assert procs[2].pid == 9
-}
-
-test "docker parse splits tabs and sanitizes names" {
-    let e = std.text.from_scalar(27)
-    let text = "web\tUp 2 hours\nbad${e}[31mname\tUp 3 days (healthy)\n\n"
-    let cs = parse_docker_ps(text)
-    assert cs.len() == 2
-    assert cs[0].name == "web" && cs[0].status == "Up 2 hours"
-    assert cs[1].name == "bad?[31mname"
-    assert cs[1].status == "Up 3 days (healthy)"
-}
-
-test "sanitize strips terminal controls and truncate keeps utf8" {
-    let e = std.text.from_scalar(27)
-    let c1 = std.text.from_scalar(0x85)
-    let raw = "a\tb\nc${e}[2Jd${c1}e\x7ff"
-    let clean = sanitize(raw)
-    assert clean == "a?b?c?[2Jd?e?f"
-    assert !sanitize(clean).contains(std.text.from_scalar(27))
-
-    let long = "abcdefghij"
-    assert truncate(long, 10) == "abcdefghij"
-    assert truncate(long, 6) == "abc..."
-    assert truncate(long, 3) == "abc"
-    assert truncate("héllo", 4) == "h..."
-}
-
-test "bar, size and percent formatting" {
-    assert bar_filled(0.0, 20) == 0
-    assert bar_filled(50.0, 20) == 10
-    assert bar_filled(100.0, 20) == 20
-    assert bar_filled(150.0, 20) == 20
-    assert bar_filled(-5.0, 20) == 0
-
-    assert fmt_size(0) == "0K"
-    assert fmt_size(500) == "500K"
-    assert fmt_size(1024) == "1.0M"
-    assert fmt_size(1_048_576) == "1.0G"
-    assert fmt_size(12_211_396) == "11.6G"
-}
-
-priv fn sample_snapshot() -> Snapshot {
-    let procs: Vec<ProcInfo> = [
-        ProcInfo { pid: 42, rss_kb: 1_048_576, name: "python3" },
-        ProcInfo { pid: 7, rss_kb: 2048, name: "bad${std.text.from_scalar(27)}[31m" },
-    ]
-    let containers: Vec<Container> = [
-        Container { name: "web", status: "Up 2 hours" },
-        Container { name: "a-very-long-container-name-here", status: "Up 3 days (healthy) with an extremely long status that should be truncated to fit in eighty columns nicely" },
-    ]
-    Snapshot {
-        cpu_pct: .Some(34.2),
-        cores: 4,
-        mem: .Some(MemInfo { total_kb: 12_211_396, available_kb: 4_000_000 }),
-        disk: .Some(DiskInfo { total_kb: 48_000_000, used_kb: 40_000_000, available_kb: 8_000_000 }),
-        procs: procs,
-        docker_available: true,
-        containers: containers,
-    }
-}
-
-test "plain report is aligned within 80 cols and has no ansi" {
-    let text = render_report(sample_snapshot(), RenderOpts { rich: false, watch: false, frame: 0 })
-    let esc = std.text.from_scalar(27)
-    assert !text.contains(esc)
-    assert text.contains("CPU")
-    assert text.contains("34.2%")
-    assert text.contains("Memory")
-    assert text.contains("Disk /")
-    assert text.contains("Top processes by RSS")
-    assert text.contains("python3")
-    assert text.contains("Docker  2 running")
-    for line in text.lines() {
-        assert char_len(line) <= 80
-    }
-}
-
-test "rich report uses ansi color and still fits visible width" {
-    let text = render_report(sample_snapshot(), RenderOpts { rich: true, watch: true, frame: 2 })
-    let esc = std.text.from_scalar(27)
-    assert text.contains(esc)
-    assert text.contains("frame 3")
-    assert text.contains("Ctrl-C to quit")
-    assert text.contains("█")
-    for line in text.lines() {
-        assert char_len(line) <= 100
-    }
-}
-
-test "report gracefully shows unavailable sources and empty lists" {
-    let snap = Snapshot {
-        cpu_pct: .None,
-        cores: 0,
-        mem: .None,
-        disk: .None,
-        procs: [],
-        docker_available: false,
-        containers: [],
-    }
-    let text = render_report(snap, RenderOpts { rich: false, watch: false, frame: 0 })
-    assert text.contains("CPU     unavailable")
-    assert text.contains("Memory  unavailable")
-    assert text.contains("Disk /  unavailable")
-    assert text.contains("(no readable processes)")
-    assert text.contains("Docker  unavailable")
-    let esc = std.text.from_scalar(27)
-    assert !text.contains(esc)
+    assert parse_args(["--once", "--watch"]).mode is .Error
+    assert parse_args(["processes", "--json", "--limit", "0"]).mode is .Error
+    assert parse_args(["processes", "--limit", "x"]).mode is .Error
+    assert parse_args(["--limit", "3"]).mode is .Error
+    assert parse_args(["--watch", "processes"]).mode is .Error
+    assert parse_args(["bogus"]).mode is .Error
+    assert parse_args(["--refresh"]).mode is .Error
+    assert parse_args(["processes", "storage"]).mode is .Error
 }
 
 test "help text documents flags and stays within 80 cols" {
     let h = help_text()
     assert h.contains("--watch")
+    assert h.contains("--once")
+    assert h.contains("--json")
     assert h.contains("--help")
     assert h.contains("Ctrl-C")
+    assert h.contains("processes")
+    assert h.contains("diagnose")
     for line in h.lines() {
-        assert char_len(line) <= 80
+        assert display_width(line) <= 80
+    }
+}
+
+test "palette detection honors tty no color dumb and color depth" {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.set_tty(false)
+        assert detect_palette() is .Ascii
+    }
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.set_tty(true)
+        std.sys.Env.Test.set("NO_COLOR", "")
+        std.sys.Env.Test.set("TERM", "xterm-256color")
+        assert detect_palette() is .Ascii
+        assert report_width() == DEFAULT_WIDTH
+        std.sys.Env.Test.set("COLUMNS", "40")
+        assert report_width() == 40
+        std.sys.Env.Test.set("COLUMNS", "bogus")
+        assert report_width() == DEFAULT_WIDTH
+    }
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.set_tty(true)
+        std.sys.Env.Test.set("TERM", "dumb")
+        assert detect_palette() is .Ascii
+    }
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.set_tty(true)
+        std.sys.Env.Test.set("TERM", "xterm-256color")
+        assert detect_palette() is .Ansi256
+        std.sys.Env.Test.set("COLORTERM", "truecolor")
+        assert detect_palette() is .TrueColor
+    }
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.set_tty(true)
+        std.sys.Env.Test.set("TERM", "xterm-color")
+        assert detect_palette() is .Ansi16
     }
 }

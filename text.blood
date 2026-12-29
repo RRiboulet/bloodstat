@@ -1,0 +1,354 @@
+/// String hygiene and display-width helpers shared by parsers and renderers.
+namespace main
+
+/// Number of Unicode scalar values in a string (not display cells).
+priv fn char_len(s: str) -> u64 {
+    let i = 0
+    let n = 0
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        i += d.len
+        n += 1
+    }
+    n
+}
+
+/// Terminal display cells occupied by one scalar value.
+pub fn char_cells(c: u32) -> u64 {
+    if c == 0 {
+        return 0
+    }
+    // Combining marks and other zero-width formatting scalars.
+    if (c >= 0x0300 && c <= 0x036f) ||
+        (c >= 0x0483 && c <= 0x0489) ||
+        (c >= 0x0591 && c <= 0x05bd) ||
+        (c >= 0x0610 && c <= 0x061a) ||
+        (c >= 0x064b && c <= 0x065f) ||
+        (c >= 0x06d6 && c <= 0x06dc) ||
+        (c >= 0x06df && c <= 0x06e4) ||
+        (c >= 0x06e7 && c <= 0x06e8) ||
+        (c >= 0x06ea && c <= 0x06ed) ||
+        (c >= 0x0711 && c <= 0x0711) ||
+        (c >= 0x0730 && c <= 0x074a) ||
+        (c >= 0x07a6 && c <= 0x07b0) ||
+        (c >= 0x07eb && c <= 0x07f3) ||
+        (c >= 0x0816 && c <= 0x0819) ||
+        (c >= 0x081b && c <= 0x0823) ||
+        (c >= 0x0825 && c <= 0x0827) ||
+        (c >= 0x0829 && c <= 0x082d) ||
+        (c >= 0x0859 && c <= 0x085b) ||
+        (c >= 0x08d3 && c <= 0x0902) ||
+        (c >= 0x093a && c <= 0x093a) ||
+        (c >= 0x093c && c <= 0x093c) ||
+        (c >= 0x0941 && c <= 0x0948) ||
+        (c >= 0x094d && c <= 0x094d) ||
+        (c >= 0x0951 && c <= 0x0957) ||
+        (c >= 0x0962 && c <= 0x0963) ||
+        (c >= 0x1ab0 && c <= 0x1aff) ||
+        (c >= 0x1dc0 && c <= 0x1dff) ||
+        (c >= 0x200b && c <= 0x200f) ||
+        (c >= 0x202a && c <= 0x202e) ||
+        (c >= 0x2060 && c <= 0x2064) ||
+        (c >= 0x2066 && c <= 0x206f) ||
+        (c >= 0x20d0 && c <= 0x20ff) ||
+        (c >= 0xfe00 && c <= 0xfe0f) ||
+        (c >= 0xfe20 && c <= 0xfe2f) ||
+        (c >= 0xfeff && c <= 0xfeff) ||
+        (c >= 0xe0100 && c <= 0xe01ef) {
+        return 0
+    }
+    // East Asian wide and fullwidth ranges, plus common emoji blocks.
+    if (c >= 0x1100 && c <= 0x115f) ||
+        (c >= 0x2329 && c <= 0x232a) ||
+        (c >= 0x2e80 && c <= 0x303e) ||
+        (c >= 0x3041 && c <= 0x33ff) ||
+        (c >= 0x3400 && c <= 0x4dbf) ||
+        (c >= 0x4e00 && c <= 0x9fff) ||
+        (c >= 0xa000 && c <= 0xa4cf) ||
+        (c >= 0xa960 && c <= 0xa97f) ||
+        (c >= 0xac00 && c <= 0xd7a3) ||
+        (c >= 0xf900 && c <= 0xfaff) ||
+        (c >= 0xfe10 && c <= 0xfe19) ||
+        (c >= 0xfe30 && c <= 0xfe6f) ||
+        (c >= 0xff00 && c <= 0xff60) ||
+        (c >= 0xffe0 && c <= 0xffe6) ||
+        (c >= 0x1f1e6 && c <= 0x1f1ff) ||
+        (c >= 0x1f300 && c <= 0x1f64f) ||
+        (c >= 0x1f680 && c <= 0x1f6ff) ||
+        (c >= 0x1f900 && c <= 0x1f9ff) ||
+        (c >= 0x1fa70 && c <= 0x1faff) ||
+        (c >= 0x20000 && c <= 0x3fffd) {
+        return 2
+    }
+    1
+}
+
+/// Bytes consumed by an ANSI escape sequence starting at ESC in `s`.
+priv fn skip_esc(s: str, start: u64) -> u64 {
+    let n = s.len()
+    if start + 1 >= n {
+        return 1
+    }
+    let b = s.byte(start + 1)
+    if b == 0x5b {
+        return skip_csi(s, start + 2) - start
+    }
+    if b == 0x5d {
+        return skip_string(s, start + 2) - start
+    }
+    if b == 0x50 || b == 0x58 || b == 0x5e || b == 0x5f {
+        return skip_string(s, start + 2) - start
+    }
+    let i = start + 1
+    while i < n && s.byte(i) >= 0x20 && s.byte(i) <= 0x2f {
+        i += 1
+    }
+    if i < n && s.byte(i) >= 0x30 && s.byte(i) <= 0x7e {
+        i += 1
+    }
+    if i == start + 1 {
+        return 1
+    }
+    i - start
+}
+
+/// Index just past a CSI sequence body beginning after its `[`/C1 CSI byte.
+priv fn skip_csi(s: str, from: u64) -> u64 {
+    let n = s.len()
+    let i = from
+    while i < n {
+        let b = s.byte(i)
+        if b >= 0x40 && b <= 0x7e {
+            return i + 1
+        }
+        if b >= 0x20 && b <= 0x3f {
+            i += 1
+        } else {
+            return i
+        }
+    }
+    n
+}
+
+/// Index just past an OSC/DCS/PM/APC string terminator or the end of input.
+priv fn skip_string(s: str, from: u64) -> u64 {
+    let n = s.len()
+    let i = from
+    while i < n {
+        let b = s.byte(i)
+        if b == 0x07 || b == 0x18 || b == 0x1a {
+            return i + 1
+        }
+        if b == 0x1b && i + 1 < n && s.byte(i + 1) == 0x5c {
+            return i + 2
+        }
+        // UTF-8 encoding of C1 ST (U+009C).
+        if b == 0xc2 && i + 1 < n && s.byte(i + 1) == 0x9c {
+            return i + 2
+        }
+        i += 1
+    }
+    n
+}
+
+/// True when a scalar is a C1 sequence introducer rather than plain text.
+priv fn is_c1_introducer(c: u32) -> bool {
+    c == 0x90 || c == 0x9b || c == 0x9d || c == 0x9e || c == 0x9f
+}
+
+/// Visible terminal cells occupied by a string. ANSI escape sequences and
+/// control characters contribute zero cells; wide and combining scalars follow
+/// their display-cell widths.
+pub fn display_width(s: str) -> u64 {
+    let width = 0u64
+    let i = 0u64
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        let c = d.c
+        if c == 0x1b {
+            i += skip_esc(s, i)
+            continue
+        }
+        if c >= 0x80 && c <= 0x9f {
+            if c == 0x9b {
+                i = skip_csi(s, i + d.len)
+            } else if is_c1_introducer(c) {
+                i = skip_string(s, i + d.len)
+            } else {
+                i += d.len
+            }
+            continue
+        }
+        if c < 0x20 || c == 0x7f {
+            i += d.len
+            continue
+        }
+        width += char_cells(c)
+        i += d.len
+    }
+    width
+}
+
+/// Remove ANSI control sequences and replace remaining C0/DEL/C1 controls with
+/// `?`. No ESC, BEL or C1 byte from hostile external text survives.
+pub fn sanitize(s: str) -> str {
+    let out = ""
+    let i = 0u64
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        let c = d.c
+        if c == 0x1b {
+            i += skip_esc(s, i)
+            continue
+        }
+        if c >= 0x80 && c <= 0x9f {
+            if c == 0x9b {
+                i = skip_csi(s, i + d.len)
+            } else if is_c1_introducer(c) {
+                i = skip_string(s, i + d.len)
+            } else {
+                out.push("?")
+                i += d.len
+            }
+            continue
+        }
+        if c < 0x20 || c == 0x7f {
+            out.push("?")
+        } else {
+            std.text.push_scalar(mut out, c)
+        }
+        i += d.len
+    }
+    out
+}
+
+/// Longest prefix of `s` whose display width does not exceed `max_cells`.
+priv fn take_head_cells(s: str, max_cells: u64) -> str {
+    let out = ""
+    let used = 0u64
+    let i = 0u64
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        let w = char_cells(d.c)
+        if used + w > max_cells {
+            break
+        }
+        std.text.push_scalar(mut out, d.c)
+        used += w
+        i += d.len
+    }
+    out
+}
+
+/// Longest suffix of `s` whose display width does not exceed `max_cells`.
+priv fn take_tail_cells(s: str, max_cells: u64) -> str {
+    let out = ""
+    let total = display_width(s)
+    if total <= max_cells {
+        return s.clone()
+    }
+    let i = 0u64
+    let prefix = 0u64
+    while i < s.len() && total - prefix > max_cells {
+        let d = std.text.decode_char(s, i)
+        prefix += char_cells(d.c)
+        i += d.len
+    }
+    // Do not start a suffix with a combining mark detached from its base.
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        if char_cells(d.c) != 0 {
+            break
+        }
+        i += d.len
+    }
+    out.push(s[i..s.len()].clone())
+    out
+}
+
+/// Sanitized prefix occupying at most `max_cells` display cells.
+pub fn prefix_cells(s: str, max_cells: u64) -> str {
+    let clean = sanitize(s)
+    take_head_cells(clean, max_cells)
+}
+
+/// Sanitized suffix occupying at most `max_cells` display cells.
+pub fn suffix_cells(s: str, max_cells: u64) -> str {
+    let clean = sanitize(s)
+    take_tail_cells(clean, max_cells)
+}
+
+/// Truncate to `max_cells` display cells, appending `...` when there is room.
+pub fn truncate_cells(s: str, max_cells: u64) -> str {
+    let clean = sanitize(s)
+    if display_width(clean) <= max_cells {
+        return clean
+    }
+    if max_cells <= 3 {
+        return take_head_cells(clean, max_cells)
+    }
+    let out = take_head_cells(clean, max_cells - 3)
+    out.push("...")
+    out
+}
+
+/// Backwards-compatible alias; the limit is display cells, not scalar count.
+priv fn truncate(s: str, max_cells: u64) -> str {
+    truncate_cells(s, max_cells)
+}
+
+test "sanitize strips escape, osc c1 and control bytes" {
+    let e = std.text.from_scalar(27)
+    let c1 = std.text.from_scalar(0x85)
+    let osc_bel = std.text.from_scalar(7)
+    let raw = "a\tb\nc${e}[2Jd${c1}e${e}]0;evil title${osc_bel}f\x7fg"
+    let clean = sanitize(raw)
+    assert clean == "a?b?cd?ef?g"
+    assert !clean.contains(e)
+    assert !clean.contains(osc_bel)
+    assert !clean.contains(c1)
+    assert !sanitize(clean).contains(e)
+
+    // C1 CSI (U+009B) and ST-terminated OSC are stripped as whole sequences.
+    let csi = std.text.from_scalar(0x9b)
+    let st = std.text.from_scalar(0x9c)
+    let cjk = std.text.from_scalar(0x754c)
+    assert sanitize("x${csi}31mred${st}y") == "xred?y"
+    assert sanitize("x${e}]8;;http://bad${e}\\label") == "xlabel"
+    assert sanitize("x${e}${cjk}y") == "x${cjk}y"
+}
+
+test "display width counts combining and wide characters" {
+    let acute = std.text.from_scalar(0x0301)
+    let cjk = std.text.from_scalar(0x754c)
+    let emoji = std.text.from_scalar(0x1f600)
+    assert display_width("abc") == 3
+    assert display_width("e${acute}") == 1
+    assert display_width("${cjk}") == 2
+    assert display_width("a${cjk}b") == 4
+    assert display_width(emoji) == 2
+    assert char_len("a${cjk}b") == 3
+}
+
+test "truncate respects display cell boundaries and ellipsis" {
+    let long = "abcdefghij"
+    assert truncate(long, 10) == "abcdefghij"
+    assert truncate(long, 6) == "abc..."
+    assert truncate(long, 3) == "abc"
+    assert truncate("héllo", 4) == "h..."
+    assert display_width(truncate("héllo", 4)) <= 4
+
+    let cjk = std.text.from_scalar(0x754c)
+    let wide = "a${cjk}b${cjk}c"
+    assert display_width(wide) == 7
+    let cut = truncate_cells(wide, 5)
+    assert display_width(cut) <= 5
+    assert cut == "a..."
+    assert prefix_cells(wide, 3) == "a${cjk}"
+    assert suffix_cells(wide, 3) == "${cjk}c"
+    assert suffix_cells(wide, 0) == ""
+
+    let acute = std.text.from_scalar(0x0301)
+    let combined = "e${acute}xyzw"
+    assert truncate_cells(combined, 4) == "e${acute}..."
+}

@@ -1,0 +1,370 @@
+/// Acquisition and normalization: the only module that reads host state into a Snapshot.
+namespace main
+
+pub const CPU_SAMPLE_NS: i64 = 250_000_000
+pub const COMMAND_TIMEOUT_NS: u64 = 1_500_000_000
+
+/// Parsed source reads staged before normalization. Each slot is single-use: the pending
+/// flags make a second read of any source fail loudly in fixture and production paths.
+pub struct Provider {
+    pub now_ns: u64
+    pub cpu_before: Option<CpuTimes>
+    pub cpu_after: Option<CpuTimes>
+    pub cores: u64
+    pub mem: Option<MemInfo>
+    pub disk: Option<DiskInfo>
+    pub procs: Option<Vec<ProcInfo>>
+    pub docker: Option<Vec<Container>>
+    pub cpu_pending: bool
+    pub mem_pending: bool
+    pub disk_pending: bool
+    pub procs_pending: bool
+    pub docker_pending: bool
+}
+
+priv fn make_provider(
+    now_ns: u64,
+    cpu_before: Option<CpuTimes>,
+    cpu_after: Option<CpuTimes>,
+    cores: u64,
+    mem: Option<MemInfo>,
+    disk: Option<DiskInfo>,
+    procs: Option<Vec<ProcInfo>>,
+    docker: Option<Vec<Container>>
+) -> Provider {
+    Provider {
+        now_ns: now_ns,
+        cpu_before: cpu_before,
+        cpu_after: cpu_after,
+        cores: cores,
+        mem: mem,
+        disk: disk,
+        procs: procs.clone(),
+        docker: docker.clone(),
+        cpu_pending: true,
+        mem_pending: true,
+        disk_pending: true,
+        procs_pending: true,
+        docker_pending: true,
+    }
+}
+
+priv fn snapshot_from_provider(mut p: Provider) -> Snapshot {
+    assert p.cpu_pending
+    p.cpu_pending = false
+    let captured = p.now_ns
+    let pct = cpu_usage_pct(p.cpu_before, p.cpu_after)
+    let cpu = match pct {
+        .Some(v) => CpuSource {
+            status: .Ok,
+            captured_ns: .Some(captured),
+            usage_percent: .Some(v),
+            cores: if p.cores > 0 { .Some(p.cores) } else { .None },
+        },
+        .None => CpuSource {
+            status: .Unavailable,
+            captured_ns: .None,
+            usage_percent: .None,
+            cores: if p.cores > 0 { .Some(p.cores) } else { .None },
+        },
+    }
+
+    assert p.mem_pending
+    p.mem_pending = false
+    let memory = match p.mem {
+        .Some(m) => MemorySource {
+            status: .Ok,
+            captured_ns: .Some(captured),
+            total_bytes: .Some(m.total_kb * 1024),
+            available_bytes: .Some(std.num.min(m.available_kb, m.total_kb) * 1024),
+        },
+        .None => MemorySource {
+            status: .Unavailable,
+            captured_ns: .None,
+            total_bytes: .None,
+            available_bytes: .None,
+        },
+    }
+
+    assert p.disk_pending
+    p.disk_pending = false
+    let root = match p.disk {
+        .Some(d) => DiskSource {
+            status: .Ok,
+            captured_ns: .Some(captured),
+            total_bytes: .Some(d.total_kb * 1024),
+            used_bytes: .Some(d.used_kb * 1024),
+            available_bytes: .Some(d.available_kb * 1024),
+        },
+        .None => DiskSource {
+            status: .Unavailable,
+            captured_ns: .None,
+            total_bytes: .None,
+            used_bytes: .None,
+            available_bytes: .None,
+        },
+    }
+
+    assert p.procs_pending
+    p.procs_pending = false
+    let procs_opt = p.procs.clone()
+    let processes = match procs_opt {
+        .Some(list) => {
+            let entries: Vec<ProcessEntry> = []
+            for pr in list {
+                entries.push(ProcessEntry {
+                    pid: pr.pid,
+                    rss_bytes: pr.rss_kb * 1024,
+                    name: pr.name.clone(),
+                })
+            }
+            ProcessSource { status: .Ok, captured_ns: .Some(captured), entries: entries }
+        },
+        .None => ProcessSource { status: .Unavailable, captured_ns: .None, entries: [] },
+    }
+
+    assert p.docker_pending
+    p.docker_pending = false
+    let docker_opt = p.docker.clone()
+    let docker = match docker_opt {
+        .Some(list) => {
+            let containers: Vec<ContainerEntry> = []
+            for c in list {
+                containers.push(ContainerEntry { name: c.name.clone(), status: c.status.clone() })
+            }
+            DockerSource { status: .Ok, captured_ns: .Some(captured), containers: containers }
+        },
+        .None => DockerSource { status: .Unavailable, captured_ns: .None, containers: [] },
+    }
+
+    Snapshot {
+        captured_ns: captured,
+        cpu: cpu,
+        memory: memory,
+        root: root,
+        processes: processes,
+        docker: docker,
+    }
+}
+
+priv fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+pub fn read_cpu_snap() -> CpuSnap needs { std.sys.Fs } {
+    let text = read_text_opt("/proc/stat") ?? ""
+    parse_cpu_stat(text)
+}
+
+priv fn read_meminfo() -> Option<MemInfo> needs { std.sys.Fs } {
+    let text = read_text_opt("/proc/meminfo") ?? ""
+    parse_meminfo(text)
+}
+
+priv fn exit_ok(e: std.sys.Exit) -> bool {
+    match e {
+        .Code { code } => code == 0,
+        _ => false,
+    }
+}
+
+priv fn read_disk() -> Option<DiskInfo> needs { std.sys.Process } {
+    let cmd = std.sys.command("df")
+    std.sys.arg(mut cmd, "-P")
+    std.sys.arg(mut cmd, "-k")
+    std.sys.arg(mut cmd, "/")
+    std.sys.timeout(mut cmd, COMMAND_TIMEOUT_NS)
+    let out: Option<std.sys.Output> = try {
+        .Some(std.sys.Process.run_status(cmd)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(o) = out else { return .None }
+    if !exit_ok(o.status) {
+        return .None
+    }
+    parse_df(o.stdout)
+}
+
+priv fn is_pid(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    let i = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 48 || b > 57 {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn read_processes() -> Option<Vec<ProcInfo>> needs { std.sys.Fs } {
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list("/proc")?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let procs: Vec<ProcInfo> = []
+    for e in entries {
+        if is_pid(e.name) {
+            let pid = parse_u64_opt_for_collect(e.name)
+            let comm = read_text_opt("/proc/${pid}/comm") ?? ""
+            let cleaned = sanitize(comm.trim())
+            if !cleaned.is_empty() {
+                let status = read_text_opt("/proc/${pid}/status") ?? ""
+                let rss = parse_vm_rss_kb(status) ?? 0
+                if rss > 0 {
+                    procs.push(ProcInfo { pid: pid, rss_kb: rss, name: cleaned })
+                }
+            }
+        }
+    }
+    rank_processes(mut procs)
+    .Some(procs)
+}
+
+priv fn parse_u64_opt_for_collect(s: str) -> u64 {
+    try {
+        std.num.parse_u64(s)?
+    } catch {
+        std.Malformed { .. } => 0,
+        std.Overflow {} => 0,
+    }
+}
+
+priv fn read_docker() -> Option<Vec<Container>> needs { std.sys.Process } {
+    let cmd = std.sys.command("docker")
+    std.sys.arg(mut cmd, "ps")
+    std.sys.arg(mut cmd, "--format")
+    std.sys.arg(mut cmd, "{{.Names}}\t{{.Status}}")
+    std.sys.timeout(mut cmd, COMMAND_TIMEOUT_NS)
+    let out: Option<std.sys.Output> = try {
+        .Some(std.sys.Process.run_status(cmd)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(o) = out else { return .None }
+    if !exit_ok(o.status) {
+        return .None
+    }
+    .Some(parse_docker_ps(o.stdout))
+}
+
+pub fn capture_snapshot(
+    cpu_before: Option<CpuTimes>,
+    cpu_after: Option<CpuTimes>,
+    cores: u64
+) -> Snapshot needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let p = make_provider(
+        now,
+        cpu_before,
+        cpu_after,
+        cores,
+        read_meminfo(),
+        read_disk(),
+        read_processes(),
+        read_docker()
+    )
+    snapshot_from_provider(mut p)
+}
+
+pub fn collect_once() -> Snapshot needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let first = read_cpu_snap()
+    std.sys.Clock.sleep(std.time.Duration { ns: CPU_SAMPLE_NS })
+    let second = read_cpu_snap()
+    capture_snapshot(first.times, second.times, second.cores)
+}
+
+test "fixture provider is read once and normalizes raw values into canonical units" {
+    let procs: Vec<ProcInfo> = [
+        ProcInfo { pid: 42, rss_kb: 1024, name: "python3" },
+        ProcInfo { pid: 7, rss_kb: 2, name: "sh" },
+    ]
+    let containers: Vec<Container> = [
+        Container { name: "web", status: "Up 2 hours" },
+    ]
+    let p = make_provider(
+        5_000_000_000,
+        .Some(CpuTimes { total: 100, idle: 70 }),
+        .Some(CpuTimes { total: 200, idle: 130 }),
+        4,
+        .Some(MemInfo { total_kb: 16_000, available_kb: 4_000 }),
+        .Some(DiskInfo { total_kb: 1_000, used_kb: 750, available_kb: 250 }),
+        .Some(procs),
+        .Some(containers)
+    )
+    let snap = snapshot_from_provider(mut p)
+    assert snap.captured_ns == 5_000_000_000
+    assert snap.cpu.status == .Ok
+    assert snap.cpu.captured_ns == .Some(5_000_000_000)
+    assert (snap.cpu.usage_percent ?? -1.0) == 40.0
+    assert snap.cpu.cores == .Some(4)
+    assert snap.memory.status == .Ok
+    assert snap.memory.total_bytes == .Some(16_384_000)
+    assert snap.memory.available_bytes == .Some(4_096_000)
+    assert memory_used_percent(snap.memory) == .Some(75.0)
+    assert snap.root.status == .Ok
+    assert snap.root.used_bytes == .Some(768_000)
+    assert snap.root.available_bytes == .Some(256_000)
+    assert snap.processes.status == .Ok
+    assert snap.processes.entries.len() == 2
+    assert snap.processes.entries[0].pid == 42
+    assert snap.processes.entries[0].rss_bytes == 1_048_576
+    assert snap.docker.status == .Ok
+    assert snap.docker.containers.len() == 1
+    assert snap.docker.containers[0].name == "web"
+    // Every slot is spent; asking the fixture provider to normalize again would fail its
+    // single-read assertions, and rendering never receives the provider at all.
+    assert !p.cpu_pending && !p.mem_pending && !p.disk_pending
+    assert !p.procs_pending && !p.docker_pending
+}
+
+test "empty successful collections differ from unavailable and zero readings" {
+    let empty_snap = snapshot_from_provider(mut make_provider(
+        9,
+        .Some(CpuTimes { total: 100, idle: 50 }),
+        .Some(CpuTimes { total: 100, idle: 50 }),
+        2,
+        .Some(MemInfo { total_kb: 100, available_kb: 100 }),
+        .Some(DiskInfo { total_kb: 100, used_kb: 0, available_kb: 100 }),
+        .Some([]),
+        .Some([])
+    ))
+    assert empty_snap.cpu.status == .Ok
+    assert empty_snap.cpu.usage_percent == .Some(0.0)
+    assert memory_used_percent(empty_snap.memory) == .Some(0.0)
+    assert disk_used_percent(empty_snap.root) == .Some(0.0)
+    assert empty_snap.processes.status == .Ok && empty_snap.processes.entries.is_empty()
+    assert empty_snap.docker.status == .Ok && empty_snap.docker.containers.is_empty()
+
+    let missing_snap = snapshot_from_provider(mut make_provider(
+        9,
+        .None,
+        .None,
+        0,
+        .None,
+        .None,
+        .None,
+        .None
+    ))
+    assert missing_snap.cpu.status == .Unavailable
+    assert missing_snap.cpu.usage_percent.is_none()
+    assert missing_snap.cpu.captured_ns.is_none()
+    assert missing_snap.memory.status == .Unavailable
+    assert missing_snap.memory.total_bytes.is_none()
+    assert missing_snap.root.status == .Unavailable
+    assert missing_snap.root.used_bytes.is_none()
+    assert missing_snap.processes.status == .Unavailable
+    assert missing_snap.processes.entries.is_empty()
+    assert missing_snap.docker.status == .Unavailable
+    assert missing_snap.docker.containers.is_empty()
+}

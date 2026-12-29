@@ -1,0 +1,662 @@
+/// Process acquisition, stable-identity CPU deltas, sorting and plain report helpers.
+///
+/// Policy:
+/// - Only `/proc/<pid>/stat`, `/proc/<pid>/status`, the `/proc` directory listing and
+///   `/etc/passwd` are read. Command lines and environments are never accessed.
+/// - Stable identity is `(pid, start_time_ticks)` from field 22 of
+///   `/proc/<pid>/stat`. A changed start time means PID reuse and never inherits a
+///   previous CPU delta.
+/// - CPU percent comes from `(utime + stime)` tick deltas over monotonic elapsed
+///   time with 100 Hz Linux USER_HZ; 100% is one logical core and multi-threaded
+///   values may exceed 100%. Missing baselines, zero elapsed time and counter
+///   rollbacks yield `None`, not zero.
+/// - RSS prefers `VmRSS` from status and falls back to stat RSS pages * 4096.
+///   Missing or denied fields stay unavailable; one vanished or denied process does
+///   not fail the rest of the collection.
+/// - User names come from `/etc/passwd` when available, otherwise the numeric UID
+///   is the user identity. Default ordering is CPU descending, RSS descending, PID
+///   ascending, with missing CPU samples last; RSS ordering uses the same tie-breaks.
+namespace main
+
+pub const PROCESS_CLK_TCK: u64 = 100
+pub const PROCESS_PAGE_BYTES: u64 = 4096
+
+pub struct ProcessStat {
+    pub pid: u64
+    pub name: str
+    pub cpu_ticks: u64
+    pub start_time_ticks: u64
+    pub rss_pages: Option<u64>
+}
+
+@derive(Copy)
+pub struct ProcessStatus {
+    pub uid: Option<u64>
+    pub rss_bytes: Option<u64>
+}
+
+pub struct ProcessSample {
+    pub pid: u64
+    pub name: str
+    pub start_time_ticks: u64
+    pub cpu_ticks: u64
+    pub uid: Option<u64>
+    pub user: Option<str>
+    pub rss_bytes: Option<u64>
+}
+
+@derive(Copy)
+pub struct ProcessCpuCounter {
+    pub pid: u64
+    pub start_time_ticks: u64
+    pub cpu_ticks: u64
+}
+
+pub struct ProcessRecord {
+    pub pid: u64
+    pub start_time_ticks: u64
+    pub name: str
+    pub uid: Option<u64>
+    pub user: Option<str>
+    pub rss_bytes: Option<u64>
+    pub cpu_percent: Option<f64>
+}
+
+pub struct ProcessMetrics {
+    pub captured_ns: Option<u64>
+    pub status: SourceStatus
+    pub reason: Option<str>
+    pub records: Vec<ProcessRecord>
+}
+
+@derive(Copy, Eq)
+pub enum ProcessSortKey {
+    Cpu
+    Rss
+}
+
+pub struct ProcessCollector {
+    prev_ns: Option<u64>
+    prev_counters: Vec<ProcessCpuCounter>
+}
+
+pub fn ProcessCollector.new() -> ProcessCollector {
+    ProcessCollector { prev_ns: .None, prev_counters: [] }
+}
+
+priv fn process_read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn process_parse_u64(text: str) -> Option<u64> {
+    try {
+        .Some(std.num.parse_u64(text)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow {} => .None,
+    }
+}
+
+/// Parse `/proc/<pid>/stat`. The comm field is between the first `(` and last `)`
+/// so names containing spaces or parentheses stay intact.
+pub fn process_parse_stat(text: str) -> Option<ProcessStat> {
+    let open: Option<u64> = .None
+    let close: Option<u64> = .None
+    let i = 0u64
+    while i < text.len() {
+        let b = text.byte(i)
+        if open.is_none() && b == 40 {
+            open = .Some(i)
+        }
+        if b == 41 {
+            close = .Some(i)
+        }
+        i += 1
+    }
+    let .Some(op) = open else { return .None }
+    let .Some(cl) = close else { return .None }
+    if cl <= op + 1 {
+        return .None
+    }
+    let .Some(pid) = process_parse_u64(text[0..op].trim()) else { return .None }
+    let name = sanitize(text[op + 1..cl])
+    let rest = text[cl + 1..text.len()].trim()
+    let fields = rest.split_whitespace()
+    if fields.len() < 22 {
+        return .None
+    }
+    let .Some(utime) = process_parse_u64(fields[11]) else { return .None }
+    let .Some(stime) = process_parse_u64(fields[12]) else { return .None }
+    if stime > std.u64.MAX - utime {
+        return .None
+    }
+    let .Some(start_time) = process_parse_u64(fields[19]) else { return .None }
+    .Some(ProcessStat {
+        pid: pid,
+        name: name,
+        cpu_ticks: utime + stime,
+        start_time_ticks: start_time,
+        rss_pages: process_parse_u64(fields[21]),
+    })
+}
+
+/// Parse the fields used from `/proc/<pid>/status`; denied or absent fields remain
+/// `None` instead of becoming zero.
+pub fn process_parse_status(text: str) -> ProcessStatus {
+    let uid: Option<u64> = .None
+    let rss_bytes: Option<u64> = .None
+    for line in text.lines() {
+        let fields = line.split_whitespace()
+        if fields.len() >= 2 {
+            if fields[0] == "Uid:" && uid.is_none() {
+                uid = process_parse_u64(fields[1])
+            } else if fields[0] == "VmRSS:" && rss_bytes.is_none() {
+                if process_parse_u64(fields[1]) is .Some(kb) {
+                    if kb <= std.u64.MAX / 1024 {
+                        rss_bytes = .Some(kb * 1024)
+                    }
+                }
+            }
+        }
+    }
+    ProcessStatus { uid: uid, rss_bytes: rss_bytes }
+}
+
+/// Parse the uid-to-name map from `/etc/passwd`.
+pub fn process_parse_passwd(text: str) -> Map<u64, str> {
+    let users: Map<u64, str> = Map.new()
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() || trimmed.starts_with("#") {
+            continue
+        }
+        let fields = trimmed.split(":")
+        if fields.len() < 3 {
+            continue
+        }
+        let .Some(uid) = process_parse_u64(fields[2]) else { continue }
+        let name = sanitize(fields[0])
+        if !name.is_empty() && users.lookup(uid).is_none() {
+            users.insert(uid, name)
+        }
+    }
+    users
+}
+
+pub fn process_sample_from_texts(
+    stat_text: str,
+    status_text: str,
+    users: Map<u64, str>
+) -> Option<ProcessSample> {
+    let .Some(stat) = process_parse_stat(stat_text) else { return .None }
+    let status = process_parse_status(status_text)
+    let stat_rss: Option<u64> = match stat.rss_pages {
+        .Some(pages) => if pages > std.u64.MAX / PROCESS_PAGE_BYTES {
+            .None
+        } else {
+            .Some(pages * PROCESS_PAGE_BYTES)
+        },
+        .None => .None,
+    }
+    let rss_bytes: Option<u64> = match status.rss_bytes {
+        .Some(value) => .Some(value),
+        .None => stat_rss,
+    }
+    let user: Option<str> = .None
+    if status.uid is .Some(uid) {
+        user = match users.lookup(uid) {
+            .Some(name) => .Some(name),
+            .None => .Some("${uid}"),
+        }
+    }
+    .Some(ProcessSample {
+        pid: stat.pid,
+        name: stat.name,
+        start_time_ticks: stat.start_time_ticks,
+        cpu_ticks: stat.cpu_ticks,
+        uid: status.uid,
+        user: user,
+        rss_bytes: rss_bytes,
+    })
+}
+
+/// CPU percent for one stable process identity. 100% equals one logical core.
+pub fn process_cpu_percent(
+    previous: Option<ProcessCpuCounter>,
+    current: ProcessCpuCounter,
+    elapsed_ns: u64
+) -> Option<f64> {
+    let .Some(prev) = previous else { return .None }
+    if prev.pid != current.pid || prev.start_time_ticks != current.start_time_ticks {
+        return .None
+    }
+    if elapsed_ns == 0 || current.cpu_ticks < prev.cpu_ticks {
+        return .None
+    }
+    let delta_ticks = current.cpu_ticks - prev.cpu_ticks
+    let cpu_seconds = delta_ticks.to_f64() / PROCESS_CLK_TCK.to_f64()
+    let elapsed_seconds = elapsed_ns.to_f64() / 1_000_000_000.0
+    if elapsed_seconds <= 0.0 {
+        return .None
+    }
+    .Some((cpu_seconds / elapsed_seconds) * 100.0)
+}
+
+priv fn process_find_counter(previous: Vec<ProcessCpuCounter>, pid: u64) -> Option<ProcessCpuCounter> {
+    for p in previous {
+        if p.pid == pid {
+            return .Some(p)
+        }
+    }
+    .None
+}
+
+pub fn process_build_records(
+    samples: Vec<ProcessSample>,
+    previous: Vec<ProcessCpuCounter>,
+    elapsed_ns: Option<u64>
+) -> Vec<ProcessRecord> {
+    let records: Vec<ProcessRecord> = []
+    for sample in samples {
+        let counter = ProcessCpuCounter {
+            pid: sample.pid,
+            start_time_ticks: sample.start_time_ticks,
+            cpu_ticks: sample.cpu_ticks,
+        }
+        let cpu_percent: Option<f64> = match elapsed_ns {
+            .Some(elapsed) => process_cpu_percent(process_find_counter(previous, sample.pid), counter, elapsed),
+            .None => .None,
+        }
+        records.push(ProcessRecord {
+            pid: sample.pid,
+            start_time_ticks: sample.start_time_ticks,
+            name: sample.name.clone(),
+            uid: sample.uid,
+            user: sample.user.clone(),
+            rss_bytes: sample.rss_bytes,
+            cpu_percent: cpu_percent,
+        })
+    }
+    records
+}
+
+priv fn process_compare_u64_opt(a: Option<u64>, b: Option<u64>, descending: bool) -> std.Ordering {
+    match (a, b) {
+        (.None, .None) => .Equal,
+        (.None, .Some(_)) => .Greater,
+        (.Some(_), .None) => .Less,
+        (.Some(x), .Some(y)) => {
+            if x == y {
+                .Equal
+            } else if descending {
+                if x > y { .Less } else { .Greater }
+            } else {
+                if x < y { .Less } else { .Greater }
+            }
+        }
+    }
+}
+
+priv fn process_compare_f64_opt(a: Option<f64>, b: Option<f64>, descending: bool) -> std.Ordering {
+    match (a, b) {
+        (.None, .None) => .Equal,
+        (.None, .Some(_)) => .Greater,
+        (.Some(_), .None) => .Less,
+        (.Some(x), .Some(y)) => {
+            if x == y {
+                .Equal
+            } else if descending {
+                if x > y { .Less } else { .Greater }
+            } else {
+                if x < y { .Less } else { .Greater }
+            }
+        }
+    }
+}
+
+/// Sort records in place. Missing values always sort last; ties break by RSS
+/// descending and then PID ascending for both keys.
+pub fn process_sort_records(mut records: Vec<ProcessRecord>, key: ProcessSortKey, reverse: bool) {
+    records.sort_by { a, b =>
+        match key {
+            .Cpu => {
+                let primary = process_compare_f64_opt(a.cpu_percent, b.cpu_percent, !reverse)
+                match primary {
+                    .Equal => {
+                        let secondary = process_compare_u64_opt(a.rss_bytes, b.rss_bytes, true)
+                        match secondary {
+                            .Equal => a.pid.cmp(b.pid),
+                            o => o,
+                        }
+                    }
+                    o => o,
+                }
+            }
+            .Rss => {
+                let primary = process_compare_u64_opt(a.rss_bytes, b.rss_bytes, !reverse)
+                match primary {
+                    .Equal => {
+                        let secondary = process_compare_f64_opt(a.cpu_percent, b.cpu_percent, true)
+                        match secondary {
+                            .Equal => a.pid.cmp(b.pid),
+                            o => o,
+                        }
+                    }
+                    o => o,
+                }
+            }
+        }
+    }
+}
+
+priv fn process_is_pid(text: str) -> bool {
+    if text.is_empty() {
+        return false
+    }
+    let i = 0u64
+    while i < text.len() {
+        let b = text.byte(i)
+        if b < 48 || b > 57 {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn process_read_samples() -> Option<Vec<ProcessSample>> needs { std.sys.Fs } {
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list("/proc")?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let users = process_parse_passwd(process_read_text_opt("/etc/passwd") ?? "")
+    let samples: Vec<ProcessSample> = []
+    for entry in entries {
+        if !process_is_pid(entry.name) {
+            continue
+        }
+        let pid = process_parse_u64(entry.name) ?? 0
+        if pid == 0 {
+            continue
+        }
+        let stat_text = process_read_text_opt("/proc/${pid}/stat")
+        if stat_text is .Some(text) {
+            let status_text = process_read_text_opt("/proc/${pid}/status") ?? ""
+            let sample = process_sample_from_texts(text, status_text, users)
+            if sample is .Some(value) {
+                samples.push(value)
+            }
+        }
+    }
+    .Some(samples)
+}
+
+/// Read `/proc` once, applying CPU deltas to the collector's previous baseline.
+pub fn ProcessCollector.collect(mut c: ProcessCollector, now_ns: u64) -> ProcessMetrics needs { std.sys.Fs } {
+    let samples_opt = process_read_samples()
+    let .Some(samples) = samples_opt else {
+        c.prev_ns = .None
+        c.prev_counters = []
+        return ProcessMetrics {
+            captured_ns: .None,
+            status: .Unavailable,
+            reason: .Some("proc_unavailable"),
+            records: [],
+        }
+    }
+    let elapsed: Option<u64> = match c.prev_ns {
+        .Some(prev_ns) => if now_ns > prev_ns { .Some(now_ns - prev_ns) } else { .None },
+        .None => .None,
+    }
+    let records = process_build_records(samples, c.prev_counters, elapsed)
+    process_sort_records(mut records, .Cpu, false)
+    let counters: Vec<ProcessCpuCounter> = []
+    for sample in samples {
+        counters.push(ProcessCpuCounter {
+            pid: sample.pid,
+            start_time_ticks: sample.start_time_ticks,
+            cpu_ticks: sample.cpu_ticks,
+        })
+    }
+    let update_baseline = match c.prev_ns {
+        .Some(prev_ns) => now_ns > prev_ns,
+        .None => true,
+    }
+    if update_baseline {
+        c.prev_ns = .Some(now_ns)
+        c.prev_counters = counters
+    }
+    ProcessMetrics {
+        captured_ns: .Some(now_ns),
+        status: .Ok,
+        reason: .None,
+        records: records,
+    }
+}
+
+priv fn process_status_name(status: SourceStatus) -> str {
+    match status {
+        .Collecting => "collecting",
+        .Ok => "ok",
+        .Stale => "stale",
+        .Unavailable => "unavailable",
+        .Disabled => "disabled",
+    }
+}
+
+priv fn process_fmt_bytes(bytes: u64) -> str {
+    let b = bytes.to_f64()
+    if b >= 1_073_741_824.0 {
+        let tenths = (b * 10.0 / 1_073_741_824.0 + 0.5).to_u64()
+        "${tenths / 10}.${tenths % 10} GiB"
+    } else if b >= 1_048_576.0 {
+        let tenths = (b * 10.0 / 1_048_576.0 + 0.5).to_u64()
+        "${tenths / 10}.${tenths % 10} MiB"
+    } else if b >= 1024.0 {
+        let tenths = (b * 10.0 / 1024.0 + 0.5).to_u64()
+        "${tenths / 10}.${tenths % 10} KiB"
+    } else {
+        "${bytes} B"
+    }
+}
+
+priv fn process_fmt_opt_bytes(bytes: Option<u64>) -> str {
+    match bytes {
+        .Some(v) => process_fmt_bytes(v),
+        .None => "n/a",
+    }
+}
+
+priv fn process_fmt_cpu(cpu: Option<f64>) -> str {
+    match cpu {
+        .Some(v) if std.f64.is_finite(v) => {
+            let tenths = (v * 10.0 + 0.5).to_u64()
+            "${tenths / 10}.${tenths % 10}%"
+        }
+        _ => "n/a",
+    }
+}
+
+/// Self-contained plain-text report fragment in the records' current order.
+/// `limit == 0` renders every record.
+pub fn processes_plain_report(m: ProcessMetrics, limit: u64) -> str {
+    let out = "Processes: ${process_status_name(m.status)}\n"
+    if m.reason is .Some(reason) {
+        out.push("  reason: ${sanitize(reason)}\n")
+    }
+    if m.records.is_empty() {
+        if m.status is .Ok {
+            out.push("  no processes reported\n")
+        }
+        return out
+    }
+    out.push("PID       USER        CPU%     RSS         NAME\n")
+    let shown = 0u64
+    for rec in m.records {
+        if limit > 0 && shown >= limit {
+            break
+        }
+        let user = match rec.user {
+            .Some(name) => sanitize(name),
+            .None => "-",
+        }
+        out.push("${rec.pid}")
+        out.push("  ${user}")
+        out.push("  ${process_fmt_cpu(rec.cpu_percent)}")
+        out.push("  ${process_fmt_opt_bytes(rec.rss_bytes)}")
+        out.push("  ${sanitize(rec.name)}\n")
+        shown += 1
+    }
+    if limit > 0 && m.records.len() > limit {
+        out.push("  ... ${m.records.len() - limit} more\n")
+    }
+    out
+}
+
+priv fn process_delta_fixture(pid: u64, start: u64, ticks: u64) -> ProcessCpuCounter {
+    ProcessCpuCounter { pid: pid, start_time_ticks: start, cpu_ticks: ticks }
+}
+
+test "stat parser handles comm parentheses, field indices and malformed input" {
+    let stat_text = "1234 (my (weird) proc) S 1 2 3 4 5 6 7 8 9 10 100 50 0 0 20 0 1 0 987654 12345 48 0 0"
+    let stat = process_parse_stat(stat_text) ?? ProcessStat { pid: 0, name: "", cpu_ticks: 0, start_time_ticks: 0, rss_pages: .None }
+    assert stat.pid == 1234
+    assert stat.name == "my (weird) proc"
+    assert stat.cpu_ticks == 150
+    assert stat.start_time_ticks == 987654
+    assert stat.rss_pages == .Some(48)
+    assert process_parse_stat("1234 (short) S 1 2 3").is_none()
+    assert process_parse_stat("bad (name) S 1 2").is_none()
+    assert process_parse_stat("1234 no-parens").is_none()
+    let hostile = process_parse_stat("55 (bad${std.text.from_scalar(27)}[31m) S 1 2 3 4 5 6 7 8 9 10 1 2 0 0 20 0 1 0 5 1 0") ?? ProcessStat { pid: 0, name: "", cpu_ticks: 0, start_time_ticks: 0, rss_pages: .None }
+    assert hostile.name == "bad"
+    assert !hostile.name.contains(std.text.from_scalar(27))
+}
+
+test "status parser and sample keep missing fields explicit and resolve users" {
+    let status_ok = "Name:\tpython\nUid:\t1000\t1000\t1000\t1000\nVmRSS:\t   2048 kB\n"
+    let parsed = process_parse_status(status_ok)
+    assert parsed.uid == .Some(1000)
+    assert parsed.rss_bytes == .Some(2_097_152)
+    let denied = process_parse_status("Uid:\tdenied\nVmRSS:\tbad kB\n")
+    assert denied.uid.is_none() && denied.rss_bytes.is_none()
+    assert process_parse_status("").uid.is_none()
+
+    let users = process_parse_passwd("root:x:0:0:root:/root:/bin/sh\nalice:x:1000:1000::/home/alice:/bin/sh\n")
+    let stat_text = "1234 (python) S 1 2 3 4 5 6 7 8 9 10 100 50 0 0 20 0 1 0 987654 12345 48 0 0"
+    let sample = process_sample_from_texts(stat_text, status_ok, users) ?? ProcessSample { pid: 0, name: "", start_time_ticks: 0, cpu_ticks: 0, uid: .None, user: .None, rss_bytes: .None }
+    assert sample.uid == .Some(1000)
+    assert sample.user == .Some("alice")
+    assert sample.rss_bytes == .Some(2_097_152)
+
+    // Missing/denied status still yields a row, using stat pages and numeric UID fallback.
+    let denied_status = "Uid:\t4242\t4242\t4242\t4242\n"
+    let fallback = process_sample_from_texts(stat_text, denied_status, users) ?? ProcessSample { pid: 0, name: "", start_time_ticks: 0, cpu_ticks: 0, uid: .None, user: .None, rss_bytes: .None }
+    assert fallback.uid == .Some(4242)
+    assert fallback.user == .Some("4242")
+    assert fallback.rss_bytes == .Some(196_608)
+    let empty_status = process_sample_from_texts(stat_text, "", users) ?? ProcessSample { pid: 0, name: "", start_time_ticks: 0, cpu_ticks: 0, uid: .None, user: .None, rss_bytes: .None }
+    assert empty_status.uid.is_none() && empty_status.user.is_none()
+    assert empty_status.rss_bytes == .Some(196_608)
+}
+
+test "cpu delta uses one-core percentage, allows multicore and rejects pid reuse or reset" {
+    let prev = process_delta_fixture(7, 100, 1000)
+    let cur = process_delta_fixture(7, 100, 1200)
+    assert process_cpu_percent(.Some(prev), cur, 2_000_000_000) == .Some(100.0)
+    assert process_cpu_percent(.Some(prev), process_delta_fixture(7, 100, 1800), 2_000_000_000) == .Some(400.0)
+    assert process_cpu_percent(.Some(prev), process_delta_fixture(7, 101, 1200), 2_000_000_000).is_none()
+    assert process_cpu_percent(.Some(prev), process_delta_fixture(7, 100, 900), 2_000_000_000).is_none()
+    assert process_cpu_percent(.Some(prev), cur, 0).is_none()
+    assert process_cpu_percent(.None, cur, 2_000_000_000).is_none()
+
+    let samples: Vec<ProcessSample> = [
+        ProcessSample { pid: 7, name: "worker", start_time_ticks: 100, cpu_ticks: 1200, uid: .Some(1), user: .Some("root"), rss_bytes: .Some(10) },
+    ]
+    let records = process_build_records(samples, [prev], .Some(2_000_000_000))
+    assert records[0].cpu_percent == .Some(100.0)
+    let reused: Vec<ProcessSample> = [
+        ProcessSample { pid: 7, name: "other", start_time_ticks: 101, cpu_ticks: 1200, uid: .None, user: .None, rss_bytes: .None },
+    ]
+    let fresh_start = process_build_records(reused, [prev], .Some(2_000_000_000))
+    assert fresh_start[0].cpu_percent.is_none()
+}
+
+priv fn process_fixture_record(pid: u64, cpu: Option<f64>, rss: Option<u64>) -> ProcessRecord {
+    ProcessRecord {
+        pid: pid,
+        start_time_ticks: 1,
+        name: "p${pid}",
+        uid: .None,
+        user: .None,
+        rss_bytes: rss,
+        cpu_percent: cpu,
+    }
+}
+
+test "sorting orders by cpu then rss then pid with missing samples last and supports rss" {
+    let records: Vec<ProcessRecord> = [
+        process_fixture_record(9, .None, .Some(900)),
+        process_fixture_record(4, .Some(25.0), .Some(100)),
+        process_fixture_record(2, .Some(25.0), .Some(300)),
+        process_fixture_record(7, .Some(25.0), .Some(300)),
+        process_fixture_record(1, .Some(50.0), .Some(10)),
+    ]
+    process_sort_records(mut records, .Cpu, false)
+    assert records[0].pid == 1
+    assert records[1].pid == 2
+    assert records[2].pid == 7
+    assert records[3].pid == 4
+    assert records[4].pid == 9
+
+    process_sort_records(mut records, .Rss, false)
+    assert records[0].pid == 9
+    assert records[1].pid == 2
+    assert records[2].pid == 7
+    assert records[3].pid == 4
+    assert records[4].pid == 1
+
+    // Reverse RSS keeps missing values last and keeps deterministic PID ties.
+    process_sort_records(mut records, .Rss, true)
+    assert records[0].pid == 1
+    assert records[1].pid == 4
+    assert records[2].pid == 2
+    assert records[3].pid == 7
+    assert records[4].pid == 9
+}
+
+test "process plain report respects limit, missing values and hostile names" {
+    let records: Vec<ProcessRecord> = [
+        ProcessRecord {
+            pid: 7,
+            start_time_ticks: 1,
+            name: "bad${std.text.from_scalar(27)}[31m",
+            uid: .Some(1),
+            user: .Some("root"),
+            rss_bytes: .Some(2_097_152),
+            cpu_percent: .Some(12.5),
+        },
+        process_fixture_record(8, .None, .None),
+    ]
+    let m = ProcessMetrics {
+        captured_ns: .Some(10),
+        status: .Ok,
+        reason: .None,
+        records: records,
+    }
+    let text = processes_plain_report(m, 1)
+    assert text.contains("12.5%")
+    assert text.contains("2.0 MiB")
+    assert text.contains("... 1 more")
+    assert !text.contains(std.text.from_scalar(27))
+    let empty = ProcessMetrics { captured_ns: .None, status: .Unavailable, reason: .Some("proc_unavailable"), records: [] }
+    let missing = processes_plain_report(empty, 5)
+    assert missing.contains("unavailable")
+    assert missing.contains("proc_unavailable")
+}

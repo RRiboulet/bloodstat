@@ -1,0 +1,924 @@
+/// Independent source scheduling for bloodstat.
+///
+/// The scheduler state machine owns cadence, at-most-one-in-flight per source,
+/// bounded global concurrency, per-source deadlines and backoff, and per-source
+/// freshness. It is deliberately non-blocking: the main event loop registers
+/// sources and calls `poll` at its own wakeups, starts a worker for every
+/// `Start` action, and reports completion through `complete`/`fail`. Timeouts
+/// are reported as actions so the caller can cancel and reap its worker while
+/// the source slot stays occupied until completion. This guarantees that no
+/// source ever has two calls in flight.
+///
+/// Asynchronous worker integration (forked workers, channels and helper
+/// reaping) is intentionally left pending a separate adapter built on this
+/// public tick/poll state API; no background worker is started here.
+namespace main
+
+/// Resolved stale-age rule (M3): a successful sample becomes stale at twice its
+/// nominal cadence, or earlier after a failed refresh.
+pub const SCHED_STALE_MULTIPLIER: u64 = 2
+pub const SCHED_FRAME_INTERVAL_NS: u64 = 2_000_000_000
+pub const SCHED_POLL_INTERVAL_NS: u64 = 25_000_000
+pub const SCHED_MAX_INFLIGHT: u64 = 8
+pub const SCHED_MAX_BACKOFF_NS: u64 = 30_000_000_000
+
+/// Default per-source cadences from the v0.1.0 measurement contract.
+pub const SCHED_CADENCE_HOST_NS: u64 = 2_000_000_000
+pub const SCHED_CADENCE_FILESYSTEM_NS: u64 = 10_000_000_000
+pub const SCHED_CADENCE_DOCKER_NS: u64 = 5_000_000_000
+pub const SCHED_DEFAULT_TIMEOUT_NS: u64 = 1_500_000_000
+
+@derive(Copy)
+pub struct SchedulerConfig {
+    pub frame_interval_ns: u64
+    pub poll_interval_ns: u64
+    pub max_inflight: u64
+    pub max_backoff_ns: u64
+}
+
+pub fn default_scheduler_config() -> SchedulerConfig {
+    SchedulerConfig {
+        frame_interval_ns: SCHED_FRAME_INTERVAL_NS,
+        poll_interval_ns: SCHED_POLL_INTERVAL_NS,
+        max_inflight: SCHED_MAX_INFLIGHT,
+        max_backoff_ns: SCHED_MAX_BACKOFF_NS,
+    }
+}
+
+pub fn SchedulerConfig.new(
+    frame_interval_ns: u64,
+    poll_interval_ns: u64,
+    max_inflight: u64,
+    max_backoff_ns: u64,
+) -> SchedulerConfig {
+    SchedulerConfig {
+        frame_interval_ns: frame_interval_ns,
+        poll_interval_ns: poll_interval_ns,
+        max_inflight: max_inflight,
+        max_backoff_ns: max_backoff_ns,
+    }
+}
+
+pub struct SourceSpec {
+    pub id: str
+    pub cadence_ns: u64
+    pub timeout_ns: u64
+    pub enabled: bool
+}
+
+pub fn SourceSpec.new(id: str, cadence_ns: u64, timeout_ns: u64) -> SourceSpec {
+    SourceSpec { id: id.clone(), cadence_ns: cadence_ns, timeout_ns: timeout_ns, enabled: true }
+}
+
+priv fn SourceSpec.disabled(id: str, cadence_ns: u64, timeout_ns: u64) -> SourceSpec {
+    SourceSpec { id: id.clone(), cadence_ns: cadence_ns, timeout_ns: timeout_ns, enabled: false }
+}
+
+/// Source-level observation returned by a probe. `ok` plus `data` is a success;
+/// anything else is a failure with a safe reason code.
+pub struct ProbeOutcome<T> {
+    pub ok: bool
+    pub data: Option<T>
+    pub reason: str
+}
+
+pub fn probe_ok<T>(move data: T) -> ProbeOutcome<T> {
+    ProbeOutcome<T> { ok: true, data: .Some(move data), reason: "" }
+}
+
+pub fn probe_fail<T>(reason: str) -> ProbeOutcome<T> {
+    ProbeOutcome<T> { ok: false, data: .None, reason: reason.clone() }
+}
+
+/// Non-blocking instructions emitted by `Scheduler.poll`/`tick`.
+pub enum SchedulerAction {
+    Start { attempt_id: u64, source_id: str, deadline_ns: u64 },
+    Timeout { attempt_id: u64, source_id: str },
+}
+
+/// Per-source status and freshness at a frame time. `age_ns` is present only
+/// after a success; disabled and never-successful sources use `None` rather
+/// than a fabricated timestamp.
+pub struct SourceView<T> {
+    pub id: str
+    pub status: SourceStatus
+    pub last_success_ns: Option<u64>
+    pub age_ns: Option<u64>
+    pub data: Option<T>
+    pub reason: str
+    pub consecutive_failures: u64
+    pub enabled: bool
+    pub in_flight: bool
+    pub timed_out: bool
+    pub cadence_ns: u64
+    pub timeout_ns: u64
+    pub next_attempt_ns: Option<u64>
+}
+
+pub struct SchedulerSnapshot<T> {
+    pub sequence: u64
+    pub sampled_at_ns: u64,
+    pub sources: Vec<SourceView<T>>,
+}
+
+pub fn SchedulerSnapshot.find<T>(snap: SchedulerSnapshot<T>, id: str) -> Option<u64> {
+    let i = 0u64
+    while i < snap.sources.len() {
+        if snap.sources[i].id == id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+pub fn SchedulerSnapshot.source<T: std.Clone>(snap: SchedulerSnapshot<T>, id: str) -> Option<SourceView<T>> {
+    match SchedulerSnapshot.find<T>(snap, id) {
+        .Some(i) => .Some(SourceView<T> {
+            id: snap.sources[i].id.clone(),
+            status: snap.sources[i].status,
+            last_success_ns: snap.sources[i].last_success_ns,
+            age_ns: snap.sources[i].age_ns,
+            data: snap.sources[i].data.clone(),
+            reason: snap.sources[i].reason.clone(),
+            consecutive_failures: snap.sources[i].consecutive_failures,
+            enabled: snap.sources[i].enabled,
+            in_flight: snap.sources[i].in_flight,
+            timed_out: snap.sources[i].timed_out,
+            cadence_ns: snap.sources[i].cadence_ns,
+            timeout_ns: snap.sources[i].timeout_ns,
+            next_attempt_ns: snap.sources[i].next_attempt_ns,
+        }),
+        .None => .None,
+    }
+}
+
+priv fn sat_add(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+
+priv fn sat_sub(a: u64, b: u64) -> u64 {
+    if a >= b { a - b } else { 0 }
+}
+
+priv fn sat_mul(a: u64, b: u64) -> u64 {
+    if a == 0 || b == 0 {
+        return 0
+    }
+    if a > std.u64.MAX / b {
+        return std.u64.MAX
+    }
+    a * b
+}
+
+priv fn safe_reason(text: str) -> str {
+    if text.is_empty() {
+        return "error"
+    }
+    let out = std.bytes.Bytes.new()
+    let i = 0u64
+    let n = std.num.min(text.len(), 48u64)
+    while i < n {
+        let b = text.byte(i)
+        let ok = (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95 || b == 45
+        if ok {
+            out.push_byte(b)
+        } else if b >= 65 && b <= 90 {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(95)
+        }
+        i += 1u64
+    }
+    if out.is_empty() {
+        return "error"
+    }
+    out.to_str() ?? "error"
+}
+
+priv fn effective_config(config: SchedulerConfig) -> SchedulerConfig {
+    SchedulerConfig {
+        frame_interval_ns: std.num.max(config.frame_interval_ns, 1u64),
+        poll_interval_ns: std.num.max(config.poll_interval_ns, 1u64),
+        max_inflight: std.num.max(config.max_inflight, 1u64),
+        max_backoff_ns: config.max_backoff_ns,
+    }
+}
+
+priv fn normalized_spec(spec: SourceSpec) -> SourceSpec {
+    let cadence = std.num.max(spec.cadence_ns, 1u64)
+    let timeout = if spec.timeout_ns == 0u64 { cadence } else { spec.timeout_ns }
+    SourceSpec {
+        id: spec.id.clone(),
+        cadence_ns: cadence,
+        timeout_ns: std.num.max(timeout, 1u64),
+        enabled: spec.enabled,
+    }
+}
+
+/// Exponential failure backoff capped at the configured maximum (never below
+/// one cadence). First failure waits at least twice the cadence.
+pub fn scheduler_backoff_ns(cadence_ns: u64, max_backoff_ns: u64, consecutive_failures: u64) -> u64 {
+    let cadence = std.num.max(cadence_ns, 1u64)
+    let cap = if max_backoff_ns == 0u64 { cadence } else { std.num.max(max_backoff_ns, cadence) }
+    let shift = if consecutive_failures <= 1u64 { 0u64 } else {
+        std.num.min(consecutive_failures - 1u64, 30u64)
+    }
+    let factor = 1u64 << shift.to_u32()
+    let base = sat_mul(cadence, 2u64)
+    let delay = sat_mul(base, factor)
+    if delay > cap { cap } else { delay }
+}
+
+priv struct SourceRuntime<T> {
+    pub id: str
+    pub cadence_ns: u64,
+    pub timeout_ns: u64,
+    pub enabled: bool,
+    pub last_success_ns: Option<u64>,
+    pub data: Option<T>,
+    pub reason: str,
+    pub consecutive_failures: u64,
+    pub next_attempt_ns: u64,
+    pub active_attempt: u64,
+}
+
+@derive(Copy)
+priv struct ActiveAttempt {
+    pub id: u64,
+    pub source_index: u64,
+    pub started_ns: u64,
+    pub deadline_ns: u64,
+    pub timed_out: bool,
+}
+
+/// Public scheduler state owned by the main event loop. All operations are
+/// non-blocking and take the caller's monotonic `now_ns`.
+pub struct Scheduler<T> {
+    pub config: SchedulerConfig,
+    priv sources: Vec<SourceRuntime<T>>,
+    priv active: Vec<ActiveAttempt>,
+    priv next_attempt_id: u64,
+    priv attempts_total: u64,
+    priv completed_total: u64,
+    priv timed_out_total: u64,
+}
+
+pub fn Scheduler.new<T>(config: SchedulerConfig) -> Scheduler<T> {
+    Scheduler<T> {
+        config: effective_config(config),
+        sources: Vec.new<SourceRuntime<T>>(),
+        active: Vec.new<ActiveAttempt>(),
+        next_attempt_id: 0u64,
+        attempts_total: 0u64,
+        completed_total: 0u64,
+        timed_out_total: 0u64,
+    }
+}
+
+priv fn new_runtime<T>(spec: SourceSpec, now_ns: u64) -> SourceRuntime<T> {
+    let s = normalized_spec(spec)
+    SourceRuntime<T> {
+        id: s.id.clone(),
+        cadence_ns: s.cadence_ns,
+        timeout_ns: s.timeout_ns,
+        enabled: s.enabled,
+        last_success_ns: .None,
+        data: .None,
+        reason: if s.enabled { "collecting" } else { "disabled" },
+        consecutive_failures: 0u64,
+        next_attempt_ns: if s.enabled { now_ns } else { std.u64.MAX },
+        active_attempt: 0u64,
+    }
+}
+
+priv fn find_source<T>(sources: Vec<SourceRuntime<T>>, id: str) -> Option<u64> {
+    let i = 0u64
+    while i < sources.len() {
+        if sources[i].id == id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Register one source. Returns false when the id already exists; the first
+/// registration wins so an in-flight source is never replaced.
+pub fn Scheduler.register<T>(mut s: Scheduler<T>, spec: SourceSpec, now_ns: u64) -> bool {
+    if find_source<T>(s.sources, spec.id) is .Some(_) {
+        return false
+    }
+    s.sources.push(new_runtime<T>(spec, now_ns))
+    true
+}
+
+pub fn Scheduler.contains<T>(s: Scheduler<T>, id: str) -> bool {
+    find_source<T>(s.sources, id) is .Some(_)
+}
+
+pub fn Scheduler.source_count<T>(s: Scheduler<T>) -> u64 {
+    s.sources.len()
+}
+
+priv fn Scheduler.in_flight<T>(s: Scheduler<T>) -> u64 {
+    s.active.len()
+}
+
+priv fn Scheduler.attempts<T>(s: Scheduler<T>) -> u64 {
+    s.attempts_total
+}
+
+priv fn Scheduler.completed<T>(s: Scheduler<T>) -> u64 {
+    s.completed_total
+}
+
+priv fn Scheduler.timed_out<T>(s: Scheduler<T>) -> u64 {
+    s.timed_out_total
+}
+
+priv fn apply_success<T>(
+    mut sources: Vec<SourceRuntime<T>>,
+    index: u64,
+    now_ns: u64,
+    started_ns: u64,
+    move value: T,
+) {
+    sources[index].last_success_ns = .Some(now_ns)
+    sources[index].data = .Some(move value)
+    sources[index].consecutive_failures = 0u64
+    sources[index].reason = "ok"
+    let next = sat_add(started_ns, sources[index].cadence_ns)
+    sources[index].next_attempt_ns = if next < now_ns { now_ns } else { next }
+}
+
+priv fn apply_failure<T>(
+    mut sources: Vec<SourceRuntime<T>>,
+    index: u64,
+    now_ns: u64,
+    reason: str,
+    config: SchedulerConfig,
+) {
+    let failures = sources[index].consecutive_failures
+    let next_failures = if failures == std.u64.MAX { std.u64.MAX } else { failures + 1u64 }
+    sources[index].consecutive_failures = next_failures
+    sources[index].reason = safe_reason(reason)
+    let delay = scheduler_backoff_ns(sources[index].cadence_ns, config.max_backoff_ns, next_failures)
+    sources[index].next_attempt_ns = sat_add(now_ns, delay)
+}
+
+priv fn view_at<T: std.Clone>(s: SourceRuntime<T>, now_ns: u64) -> SourceView<T> {
+    let in_flight = s.active_attempt != 0u64
+    let timed_out = false
+    if !s.enabled {
+        return SourceView<T> {
+            id: s.id.clone(),
+            status: .Disabled,
+            last_success_ns: .None,
+            age_ns: .None,
+            data: .None,
+            reason: "disabled",
+            consecutive_failures: 0u64,
+            enabled: false,
+            in_flight: in_flight,
+            timed_out: timed_out,
+            cadence_ns: s.cadence_ns,
+            timeout_ns: s.timeout_ns,
+            next_attempt_ns: .None,
+        }
+    }
+    let age: Option<u64> = match s.last_success_ns {
+        .Some(t) => .Some(sat_sub(now_ns, t)),
+        .None => .None,
+    }
+    let stale_after = sat_mul(s.cadence_ns, SCHED_STALE_MULTIPLIER)
+    let status = SourceStatus.Ok
+    let reason = s.reason.clone()
+    let data = s.data.clone()
+    let last_success = s.last_success_ns
+    let out_age = age
+    if s.last_success_ns is .Some(_) {
+        let age_ns = age ?? 0u64
+        if s.consecutive_failures > 0u64 {
+            status = .Stale
+        } else if age_ns >= stale_after {
+            status = .Stale
+            reason = "stale_age"
+        }
+    } else if s.consecutive_failures > 0u64 {
+        status = .Unavailable
+        reason = s.reason.clone()
+        data = .None
+    } else {
+        status = .Collecting
+        reason = "collecting"
+        data = .None
+        last_success = .None
+        out_age = .None
+    }
+    SourceView<T> {
+        id: s.id.clone(),
+        status: status,
+        last_success_ns: last_success,
+        age_ns: out_age,
+        data: data,
+        reason: reason,
+        consecutive_failures: s.consecutive_failures,
+        enabled: true,
+        in_flight: in_flight,
+        timed_out: timed_out,
+        cadence_ns: s.cadence_ns,
+        timeout_ns: s.timeout_ns,
+        next_attempt_ns: .Some(s.next_attempt_ns),
+    }
+}
+
+/// Capture per-source status and freshness. This is O(sources) and never
+/// touches a worker or blocks.
+pub fn Scheduler.snapshot<T: std.Clone>(
+    s: Scheduler<T>,
+    sequence: u64,
+    now_ns: u64,
+) -> SchedulerSnapshot<T> {
+    let views: Vec<SourceView<T>> = Vec.with_capacity<SourceView<T>>(s.sources.len())
+    let i = 0u64
+    while i < s.sources.len() {
+        let mut_view = view_at<T>(s.sources[i], now_ns)
+        // Mark a timed-out in-flight attempt so renderers can distinguish a
+        // stalled helper from an ordinary active sample.
+        let tid = s.sources[i].active_attempt
+        if tid != 0u64 {
+            let j = 0u64
+            while j < s.active.len() {
+                if s.active[j].id == tid && s.active[j].timed_out {
+                    mut_view.timed_out = true
+                }
+                j += 1u64
+            }
+        }
+        views.push(mut_view)
+        i += 1u64
+    }
+    SchedulerSnapshot<T> { sequence: sequence, sampled_at_ns: now_ns, sources: views }
+}
+
+pub fn Scheduler.source<T: std.Clone>(
+    s: Scheduler<T>,
+    id: str,
+    sequence: u64,
+    now_ns: u64,
+) -> Option<SourceView<T>> {
+    let snap = s.snapshot(sequence, now_ns)
+    SchedulerSnapshot.source<T>(snap, id)
+}
+
+/// Earliest monotonic time when the caller should poll again: the next source
+/// deadline, next due attempt, or the configured poll slice. Always at least
+/// `now_ns`. Non-blocking.
+pub fn Scheduler.next_wakeup_ns<T>(s: Scheduler<T>, now_ns: u64) -> u64 {
+    let wake = sat_add(now_ns, s.config.poll_interval_ns)
+    let i = 0u64
+    while i < s.active.len() {
+        if !s.active[i].timed_out && s.active[i].deadline_ns < wake {
+            wake = std.num.max(s.active[i].deadline_ns, now_ns)
+        }
+        i += 1u64
+    }
+    if s.active.len() < s.config.max_inflight {
+        let j = 0u64
+        while j < s.sources.len() {
+            if s.sources[j].enabled && s.sources[j].active_attempt == 0u64 {
+                if s.sources[j].next_attempt_ns < wake {
+                    wake = std.num.max(s.sources[j].next_attempt_ns, now_ns)
+                }
+            }
+            j += 1u64
+        }
+    }
+    wake
+}
+
+priv fn remove_active<T>(mut s: Scheduler<T>, active_index: u64) -> bool {
+    try {
+        let _removed = s.active.remove(active_index)?
+        true
+    } catch {
+        std.NotFound { .. } => false,
+    }
+}
+
+priv fn release_attempt<T>(mut s: Scheduler<T>, active_index: u64, attempt_id: u64) {
+    let source_index = s.active[active_index].source_index
+    let _ = remove_active<T>(mut s, active_index)
+    if source_index < s.sources.len() && s.sources[source_index].active_attempt == attempt_id {
+        s.sources[source_index].active_attempt = 0u64
+    }
+}
+
+priv fn active_index_of<T>(s: Scheduler<T>, attempt_id: u64) -> Option<u64> {
+    let i = 0u64
+    while i < s.active.len() {
+        if s.active[i].id == attempt_id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Apply an explicit failure to an active attempt and release its slot.
+pub fn Scheduler.fail<T>(mut s: Scheduler<T>, attempt_id: u64, now_ns: u64, reason: str) -> bool {
+    let .Some(ai) = active_index_of<T>(s, attempt_id) else { return false }
+    let src = s.active[ai].source_index
+    if src >= s.sources.len() {
+        let _ = remove_active<T>(mut s, ai)
+        return false
+    }
+    let timed_out = s.active[ai].timed_out
+    let deadline = s.active[ai].deadline_ns
+    let late_timeout = !timed_out && now_ns >= deadline
+    if timed_out || late_timeout {
+        if !timed_out {
+            apply_failure<T>(mut s.sources, src, now_ns, "timeout", s.config)
+            s.timed_out_total += 1u64
+        }
+    } else {
+        apply_failure<T>(mut s.sources, src, now_ns, reason, s.config)
+    }
+    release_attempt<T>(mut s, ai, attempt_id)
+    s.completed_total += 1u64
+    true
+}
+
+/// Complete an active attempt. A late result that arrives at or after the
+/// deadline is ignored; the timeout failure already applied by `poll` (or
+/// applied here when `poll` has not run yet) remains. Returns true when the
+/// attempt was found and finalized.
+pub fn Scheduler.complete<T>(
+    mut s: Scheduler<T>,
+    attempt_id: u64,
+    now_ns: u64,
+    move outcome: ProbeOutcome<T>,
+) -> bool {
+    let .Some(ai) = active_index_of<T>(s, attempt_id) else { return false }
+    let src = s.active[ai].source_index
+    if src >= s.sources.len() {
+        let _ = remove_active<T>(mut s, ai)
+        return false
+    }
+    let already_timed_out = s.active[ai].timed_out
+    let deadline = s.active[ai].deadline_ns
+    let started = s.active[ai].started_ns
+    let late_timeout = !already_timed_out && now_ns >= deadline
+    if already_timed_out || late_timeout {
+        if !already_timed_out {
+            apply_failure<T>(mut s.sources, src, now_ns, "timeout", s.config)
+            s.timed_out_total += 1u64
+        }
+        release_attempt<T>(mut s, ai, attempt_id)
+        s.completed_total += 1u64
+        return true
+    }
+    if outcome.ok && outcome.data is .Some(_) {
+        match outcome.data {
+            .Some(d) => {
+                apply_success<T>(mut s.sources, src, now_ns, started, move d)
+            },
+            .None => {},
+        }
+    } else {
+        let reason = if outcome.reason.is_empty() {
+            if outcome.ok { "missing_data" } else { "error" }
+        } else {
+            outcome.reason
+        }
+        apply_failure<T>(mut s.sources, src, now_ns, reason, s.config)
+    }
+    release_attempt<T>(mut s, ai, attempt_id)
+    s.completed_total += 1u64
+    true
+}
+
+/// Mark any running attempt whose deadline has passed as timed out, apply the
+/// timeout failure once, and return Timeout actions for the caller to cancel
+/// and reap. The slot remains occupied until `complete`/`fail` is called.
+pub fn Scheduler.timeout_due<T>(mut s: Scheduler<T>, now_ns: u64) -> Vec<SchedulerAction> {
+    let actions: Vec<SchedulerAction> = Vec.new<SchedulerAction>()
+    let i = 0u64
+    while i < s.active.len() {
+        if !s.active[i].timed_out && now_ns >= s.active[i].deadline_ns {
+            s.active[i].timed_out = true
+            let attempt_id = s.active[i].id
+            let src = s.active[i].source_index
+            if src < s.sources.len() {
+                apply_failure<T>(mut s.sources, src, now_ns, "timeout", s.config)
+                let source_id = s.sources[src].id.clone()
+                actions.push(SchedulerAction.Timeout {
+                    attempt_id: attempt_id,
+                    source_id: source_id,
+                })
+            }
+            s.timed_out_total += 1u64
+        }
+        i += 1u64
+    }
+    actions
+}
+
+/// Start every due source that fits under the global in-flight bound and that
+/// has no active attempt. Returns Start actions; the slot is already reserved
+/// before this returns so a second poll can never start a duplicate.
+pub fn Scheduler.start_due<T>(mut s: Scheduler<T>, now_ns: u64) -> Vec<SchedulerAction> {
+    let actions: Vec<SchedulerAction> = Vec.new<SchedulerAction>()
+    let i = 0u64
+    while i < s.sources.len() && s.active.len() < s.config.max_inflight {
+        let enabled = s.sources[i].enabled
+        let idle = s.sources[i].active_attempt == 0u64
+        let due = now_ns >= s.sources[i].next_attempt_ns
+        if enabled && idle && due {
+            s.next_attempt_id += 1u64
+            let attempt_id = s.next_attempt_id
+            s.attempts_total += 1u64
+            let deadline = sat_add(now_ns, s.sources[i].timeout_ns)
+            let source_id = s.sources[i].id.clone()
+            s.sources[i].active_attempt = attempt_id
+            s.active.push(ActiveAttempt {
+                id: attempt_id,
+                source_index: i,
+                started_ns: now_ns,
+                deadline_ns: deadline,
+                timed_out: false,
+            })
+            actions.push(SchedulerAction.Start {
+                attempt_id: attempt_id,
+                source_id: source_id,
+                deadline_ns: deadline,
+            })
+        }
+        i += 1u64
+    }
+    actions
+}
+
+/// One non-blocking scheduler step: retire timed-out attempts, then start due
+/// work under the concurrency bound. Main loops call this on each wakeup and
+/// then dispatch returned actions.
+pub fn Scheduler.poll<T>(mut s: Scheduler<T>, now_ns: u64) -> Vec<SchedulerAction> {
+    let actions = s.timeout_due(now_ns)
+    let starts = s.start_due(now_ns)
+    for action in move starts {
+        actions.push(action)
+    }
+    actions
+}
+
+/// Alias for `poll`, emphasising that one call advances the scheduler by one
+/// non-blocking tick of the event loop.
+pub fn Scheduler.tick<T>(mut s: Scheduler<T>, now_ns: u64) -> Vec<SchedulerAction> {
+    s.poll(now_ns)
+}
+
+test "backoff doubles from twice cadence and respects cap" {
+    assert scheduler_backoff_ns(2_000_000_000, 30_000_000_000, 1) == 4_000_000_000
+    assert scheduler_backoff_ns(2_000_000_000, 30_000_000_000, 2) == 8_000_000_000
+    assert scheduler_backoff_ns(2_000_000_000, 30_000_000_000, 3) == 16_000_000_000
+    assert scheduler_backoff_ns(2_000_000_000, 30_000_000_000, 4) == 30_000_000_000
+    assert scheduler_backoff_ns(2_000_000_000, 0, 10) == 2_000_000_000
+}
+
+test "cadence prevents overlap and keeps independent sources flowing" {
+    let cfg = SchedulerConfig {
+        frame_interval_ns: 2_000_000_000,
+        poll_interval_ns: 25_000_000,
+        max_inflight: 8,
+        max_backoff_ns: 30_000_000_000,
+    }
+    let s: Scheduler<u64> = Scheduler.new<u64>(cfg)
+    assert s.register(SourceSpec.new("cpu", 2_000_000_000, 1_000_000_000), 0)
+    assert s.register(SourceSpec.new("docker", 5_000_000_000, 5_000_000_000), 0)
+    assert !s.register(SourceSpec.new("cpu", 2_000_000_000, 1_000_000_000), 0)
+
+    let a0 = s.poll(0)
+    assert a0.len() == 2
+    assert s.in_flight() == 2
+    assert s.attempts() == 2
+    let cpu_id = match a0[0] {
+        .Start { source_id, attempt_id, .. } => {
+            assert source_id == "cpu"
+            attempt_id
+        },
+        _ => 0,
+    }
+    assert cpu_id == 1
+
+    // Docker remains stuck; host CPU completes and is rescheduled at cadence
+    // without waiting for Docker and never concurrently.
+    assert s.complete(cpu_id, 500_000_000, probe_ok<u64>(11))
+    assert s.poll(500_000_000).len() == 0
+    assert s.in_flight() == 1 // docker only
+
+    let a2 = s.poll(2_500_000_000)
+    assert a2.len() == 1
+    let cpu2 = match a2[0] {
+        .Start { source_id, attempt_id, .. } => {
+            assert source_id == "cpu"
+            attempt_id
+        },
+        _ => 0,
+    }
+    assert cpu2 == 3 // docker got attempt 2 at time 0
+    assert s.in_flight() == 2
+
+    let snap = s.snapshot(2, 2_500_000_000)
+    let .Some(cpu_view) = snap.source("cpu") else { return }
+    assert cpu_view.status == .Ok
+    assert cpu_view.last_success_ns == .Some(500_000_000)
+    assert cpu_view.age_ns == .Some(2_000_000_000)
+    assert cpu_view.data == .Some(11)
+    assert cpu_view.in_flight == true
+    let .Some(docker_view) = snap.source("docker") else { return }
+    assert docker_view.status == .Collecting
+    assert docker_view.last_success_ns == .None
+    assert docker_view.age_ns == .None
+    assert docker_view.in_flight == true
+}
+
+test "timeout keeps one slot, ignores late success, and recovery clears staleness" {
+    let cfg = SchedulerConfig {
+        frame_interval_ns: 1_000_000_000,
+        poll_interval_ns: 10_000_000,
+        max_inflight: 2,
+        max_backoff_ns: 8_000_000_000,
+    }
+    let s: Scheduler<u64> = Scheduler.new<u64>(cfg)
+    assert s.register(SourceSpec.new("docker", 2_000_000_000, 100_000_000), 0)
+
+    let a0 = s.poll(0)
+    assert a0.len() == 1
+    let id1 = match a0[0] {
+        .Start { attempt_id, .. } => attempt_id,
+        _ => 0,
+    }
+    // Before deadline no timeout and no second start.
+    assert s.poll(100_000_000).len() == 1 // timeout action at exact deadline
+    assert s.in_flight() == 1
+    assert s.timed_out() == 1
+    assert s.poll(100_000_000).len() == 0 // timeout reported once
+
+    let snap1 = s.snapshot(1, 100_000_000)
+    let .Some(v1) = snap1.source("docker") else { return }
+    assert v1.status == .Unavailable
+    assert v1.reason == "timeout"
+    assert v1.age_ns == .None
+    assert v1.last_success_ns == .None
+    assert v1.consecutive_failures == 1
+    assert v1.in_flight == true
+    assert v1.timed_out == true
+
+    // Still occupied, so would-be next attempt cannot overlap even long after.
+    assert s.poll(2_100_000_000).len() == 0
+    assert s.in_flight() == 1
+    // Late completion releases the slot but its data is ignored.
+    assert s.complete(id1, 2_100_000_000, probe_ok<u64>(999))
+    assert s.in_flight() == 0
+    assert s.completed() == 1
+    let snap2 = s.snapshot(2, 2_100_000_000)
+    let .Some(v2) = snap2.source("docker") else { return }
+    assert v2.status == .Unavailable
+    assert v2.data == .None
+
+    // Backoff after first failure is 2 * cadence = 4s from timeout time 0.1s.
+    let a3 = s.poll(4_100_000_000)
+    assert a3.len() == 1
+    let id2 = match a3[0] {
+        .Start { attempt_id, .. } => attempt_id,
+        _ => 0,
+    }
+    assert id2 == 2
+    assert s.complete(id2, 4_150_000_000, probe_ok<u64>(7))
+    let snap3 = s.snapshot(3, 4_150_000_000)
+    let .Some(v3) = snap3.source("docker") else { return }
+    assert v3.status == .Ok
+    assert v3.data == .Some(7)
+    assert v3.age_ns == .Some(0)
+    assert v3.consecutive_failures == 0
+    assert v3.reason == "ok"
+
+    // No fresh sample arrives; at twice cadence the success becomes stale-age.
+    let snap4 = s.snapshot(4, 8_150_000_000)
+    let .Some(v4) = snap4.source("docker") else { return }
+    assert v4.status == .Stale
+    assert v4.reason == "stale_age"
+    assert v4.age_ns == .Some(4_000_000_000)
+    assert v4.last_success_ns == .Some(4_150_000_000)
+    assert v4.data == .Some(7)
+}
+
+test "failed refresh marks stale with age while disabled and collecting lack age" {
+    let cfg = SchedulerConfig.new(1_000_000_000, 10_000_000, 4, 30_000_000_000)
+    let s: Scheduler<u64> = Scheduler.new<u64>(cfg)
+    assert s.register(SourceSpec.disabled("docker", 5_000_000_000, 1_500_000_000), 0)
+    assert s.register(SourceSpec.new("host", 2_000_000_000, 2_000_000_000), 0)
+
+    let snap0 = s.snapshot(1, 0)
+    let .Some(host0) = snap0.source("host") else { return }
+    assert host0.status == .Collecting
+    assert host0.age_ns == .None && host0.last_success_ns == .None
+    let .Some(docker0) = snap0.source("docker") else { return }
+    assert docker0.status == .Disabled
+    assert docker0.enabled == false
+    assert docker0.age_ns == .None && docker0.last_success_ns == .None
+
+    let a0 = s.poll(0)
+    assert a0.len() == 1 // disabled docker never starts
+    let id1 = match a0[0] {
+        .Start { source_id, attempt_id, .. } => {
+            assert source_id == "host"
+            attempt_id
+        },
+        _ => 0,
+    }
+    assert s.complete(id1, 1_000_000_000, probe_ok<u64>(5))
+    assert s.poll(3_000_000_000).len() == 1
+    let snap1 = s.snapshot(2, 3_000_000_000)
+    let .Some(host1) = snap1.source("host") else { return }
+    assert host1.in_flight == true
+    // force failure on the second attempt
+    assert s.fail(2, 3_100_000_000, "Permission Denied!")
+    let snap2 = s.snapshot(3, 3_100_000_000)
+    let .Some(host2) = snap2.source("host") else { return }
+    assert host2.status == .Stale
+    assert host2.reason == "permission_denied_"
+    assert host2.age_ns == .Some(2_100_000_000)
+    assert host2.last_success_ns == .Some(1_000_000_000)
+    assert host2.data == .Some(5)
+    assert host2.consecutive_failures == 1
+    assert host2.in_flight == false
+    // Backoff is 2 * cadence from failure time 3.1s => 7.1s.
+    assert s.poll(7_000_000_000).len() == 0
+    assert s.poll(7_100_000_000).len() == 1
+}
+
+test "global max_inflight bounds concurrent attempt starts" {
+    let cfg = SchedulerConfig.new(1_000_000_000, 10_000_000, 1, 30_000_000_000)
+    let s: Scheduler<u64> = Scheduler.new<u64>(cfg)
+    assert s.register(SourceSpec.new("a", 2_000_000_000, 500_000_000), 0)
+    assert s.register(SourceSpec.new("b", 2_000_000_000, 500_000_000), 0)
+    let a0 = s.poll(0)
+    assert a0.len() == 1
+    let id1 = match a0[0] {
+        .Start { source_id, attempt_id, .. } => {
+            assert source_id == "a"
+            attempt_id
+        },
+        _ => 0,
+    }
+    assert s.poll(0).len() == 0
+    assert s.in_flight() == 1
+    assert s.complete(id1, 100_000_000, probe_ok<u64>(1))
+    let a1 = s.poll(100_000_000)
+    assert a1.len() == 1
+    match a1[0] {
+        .Start { source_id, .. } => assert source_id == "b",
+        _ => assert false,
+    }
+    assert s.in_flight() == 1
+}
+
+test "late completion at deadline is a timeout without success" {
+    let cfg = SchedulerConfig.new(1_000_000_000, 10_000_000, 2, 30_000_000_000)
+    let s: Scheduler<u64> = Scheduler.new<u64>(cfg)
+    assert s.register(SourceSpec.new("host", 2_000_000_000, 500_000_000), 0)
+    let a0 = s.poll(0)
+    assert a0.len() == 1
+    let id1 = match a0[0] {
+        .Start { attempt_id, .. } => attempt_id,
+        _ => 0,
+    }
+    assert s.complete(id1, 500_000_000, probe_ok<u64>(9))
+    assert s.timed_out() == 1
+    assert s.in_flight() == 0
+    let snap = s.snapshot(1, 500_000_000)
+    let .Some(v) = snap.source("host") else { return }
+    assert v.status == .Unavailable
+    assert v.reason == "timeout"
+    assert v.data == .None
+    assert v.timed_out == false
+
+    // Explicit failure past the deadline records one timeout, not a double
+    // failure that would skip an extra backoff step.
+    let s2: Scheduler<u64> = Scheduler.new<u64>(cfg)
+    assert s2.register(SourceSpec.new("host", 2_000_000_000, 500_000_000), 0)
+    let b0 = s2.poll(0)
+    assert b0.len() == 1
+    let bid = match b0[0] {
+        .Start { attempt_id, .. } => attempt_id,
+        _ => 0,
+    }
+    assert s2.fail(bid, 600_000_000, "io")
+    assert s2.timed_out() == 1
+    let snap2 = s2.snapshot(1, 600_000_000)
+    let .Some(v2) = snap2.source("host") else { return }
+    assert v2.reason == "timeout"
+    assert v2.consecutive_failures == 1
+}

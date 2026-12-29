@@ -1,0 +1,896 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "bloodstat schema v1",
+  "description": "Machine-readable envelope for bloodstat v0.1.0 JSON and NDJSON reports. Additive fields are allowed within v1; unit, type or semantic changes require a new major schema_version.",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "scope",
+    "sampled_at",
+    "sources",
+    "diagnostics",
+    "coverage"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "scope": {
+      "$ref": "#/$defs/scope"
+    },
+    "sampled_at": {
+      "$ref": "#/$defs/timestamp"
+    },
+    "sources": {
+      "$ref": "#/$defs/sources"
+    },
+    "host": {
+      "$ref": "#/$defs/host"
+    },
+    "network": {
+      "$ref": "#/$defs/network"
+    },
+    "storage": {
+      "$ref": "#/$defs/storage"
+    },
+    "processes": {
+      "$ref": "#/$defs/processes"
+    },
+    "docker": {
+      "$ref": "#/$defs/docker"
+    },
+    "diagnostics": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/diagnostic"
+      }
+    },
+    "coverage": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/coverage"
+      }
+    }
+  },
+  "$defs": {
+    "timestamp": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$"
+    },
+    "nullableTimestamp": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/timestamp"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "nullableString": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "reason": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]*$"
+    },
+    "nullableReason": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^[a-z][a-z0-9_]*$"
+    },
+    "sourceStatus": {
+      "enum": [
+        "ok",
+        "collecting",
+        "stale",
+        "unavailable",
+        "disabled"
+      ]
+    },
+    "severity": {
+      "enum": [
+        "critical",
+        "warning",
+        "info"
+      ]
+    },
+    "ruleCode": {
+      "enum": [
+        "DISK_USAGE_HIGH",
+        "MEMORY_AVAILABLE_LOW",
+        "CPU_USAGE_HIGH",
+        "LOAD_PER_CORE_HIGH",
+        "CONTAINER_UNHEALTHY",
+        "CONTAINER_RESTART_LOOP",
+        "COLLECTOR_FAILURE"
+      ]
+    },
+    "coverageStatus": {
+      "enum": [
+        "evaluated",
+        "waiting",
+        "stale",
+        "unavailable",
+        "disabled",
+        "optional_absent"
+      ]
+    },
+    "scope": {
+      "type": "object",
+      "required": [
+        "command",
+        "limit"
+      ],
+      "properties": {
+        "command": {
+          "enum": [
+            "monitor",
+            "processes",
+            "docker",
+            "storage",
+            "diagnose"
+          ]
+        },
+        "limit": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "command": {
+                "const": "processes"
+              }
+            }
+          },
+          "then": {}
+        },
+        {
+          "if": {
+            "properties": {
+              "command": {
+                "not": {
+                  "const": "processes"
+                }
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "limit": {
+                "type": "null"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "source": {
+      "type": "object",
+      "required": [
+        "status",
+        "last_success",
+        "age_seconds",
+        "fresh",
+        "reason"
+      ],
+      "properties": {
+        "status": {
+          "$ref": "#/$defs/sourceStatus"
+        },
+        "last_success": {
+          "$ref": "#/$defs/nullableTimestamp"
+        },
+        "age_seconds": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "fresh": {
+          "type": "boolean"
+        },
+        "reason": {
+          "$ref": "#/$defs/nullableReason"
+        }
+      }
+    },
+    "sources": {
+      "type": "object",
+      "minProperties": 1,
+      "properties": {
+        "host": {
+          "$ref": "#/$defs/source"
+        },
+        "cpu": {
+          "$ref": "#/$defs/source"
+        },
+        "memory": {
+          "$ref": "#/$defs/source"
+        },
+        "disk": {
+          "$ref": "#/$defs/source"
+        },
+        "processes": {
+          "$ref": "#/$defs/source"
+        },
+        "network": {
+          "$ref": "#/$defs/source"
+        },
+        "storage_mounts": {
+          "$ref": "#/$defs/source"
+        },
+        "storage_devices": {
+          "$ref": "#/$defs/source"
+        },
+        "docker": {
+          "$ref": "#/$defs/source"
+        }
+      }
+    },
+    "hostCore": {
+      "type": "object",
+      "required": [
+        "name",
+        "usage_percent"
+      ],
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "usage_percent": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 100
+        }
+      }
+    },
+    "hostMemory": {
+      "type": "object",
+      "required": [
+        "total_bytes",
+        "available_bytes",
+        "used_bytes",
+        "used_percent",
+        "available_percent"
+      ],
+      "properties": {
+        "total_bytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "available_bytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "used_bytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "used_percent": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 100
+        },
+        "available_percent": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 100
+        }
+      }
+    },
+    "hostSwap": {
+      "type": "object",
+      "required": [
+        "total_bytes",
+        "free_bytes",
+        "used_bytes",
+        "used_percent"
+      ],
+      "properties": {
+        "total_bytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "free_bytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "used_bytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "used_percent": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 100
+        }
+      }
+    },
+    "host": {
+      "type": "object",
+      "required": [
+        "hostname",
+        "kernel",
+        "architecture",
+        "logical_cores",
+        "uptime_seconds",
+        "load_1m",
+        "load_5m",
+        "load_15m",
+        "cpu_usage_percent",
+        "cores",
+        "memory",
+        "swap"
+      ],
+      "properties": {
+        "hostname": {
+          "$ref": "#/$defs/nullableString"
+        },
+        "kernel": {
+          "$ref": "#/$defs/nullableString"
+        },
+        "architecture": {
+          "$ref": "#/$defs/nullableString"
+        },
+        "logical_cores": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "uptime_seconds": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "load_1m": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "load_5m": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "load_15m": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "cpu_usage_percent": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 100
+        },
+        "cores": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/hostCore"
+          }
+        },
+        "memory": {
+          "$ref": "#/$defs/hostMemory"
+        },
+        "swap": {
+          "$ref": "#/$defs/hostSwap"
+        }
+      }
+    },
+    "interface": {
+      "type": "object",
+      "required": [
+        "id",
+        "name",
+        "is_loopback",
+        "rx_bytes_per_second",
+        "tx_bytes_per_second"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^interface:"
+        },
+        "name": {
+          "type": "string"
+        },
+        "is_loopback": {
+          "type": "boolean"
+        },
+        "rx_bytes_per_second": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "tx_bytes_per_second": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        }
+      }
+    },
+    "network": {
+      "type": "object",
+      "required": [
+        "aggregate_rx_bytes_per_second",
+        "aggregate_tx_bytes_per_second",
+        "interfaces"
+      ],
+      "properties": {
+        "aggregate_rx_bytes_per_second": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "aggregate_tx_bytes_per_second": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "interfaces": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/interface"
+          }
+        }
+      }
+    },
+    "mount": {
+      "type": "object",
+      "required": [
+        "id",
+        "source",
+        "mount_point",
+        "fs_type",
+        "total_bytes",
+        "used_bytes",
+        "available_bytes",
+        "used_percent",
+        "status"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^mount:"
+        },
+        "source": {
+          "type": "string"
+        },
+        "mount_point": {
+          "type": "string"
+        },
+        "fs_type": {
+          "type": "string"
+        },
+        "total_bytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "used_bytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "available_bytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "used_percent": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 100
+        },
+        "status": {
+          "$ref": "#/$defs/sourceStatus"
+        }
+      }
+    },
+    "device": {
+      "type": "object",
+      "required": [
+        "id",
+        "name",
+        "read_bytes_per_second",
+        "write_bytes_per_second"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^device:"
+        },
+        "name": {
+          "type": "string"
+        },
+        "read_bytes_per_second": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "write_bytes_per_second": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        }
+      }
+    },
+    "storage": {
+      "type": "object",
+      "required": [
+        "mounts",
+        "devices"
+      ],
+      "properties": {
+        "mounts": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/mount"
+          }
+        },
+        "devices": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/device"
+          }
+        }
+      }
+    },
+    "process": {
+      "type": "object",
+      "required": [
+        "id",
+        "pid",
+        "start_time_ticks",
+        "name",
+        "uid",
+        "user",
+        "cpu_percent",
+        "rss_bytes"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^process:[0-9]+:[0-9]+$"
+        },
+        "pid": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "start_time_ticks": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "name": {
+          "type": "string"
+        },
+        "uid": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "user": {
+          "$ref": "#/$defs/nullableString"
+        },
+        "cpu_percent": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "rss_bytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        }
+      }
+    },
+    "processes": {
+      "type": "object",
+      "required": [
+        "total",
+        "returned",
+        "records"
+      ],
+      "properties": {
+        "total": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "returned": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "records": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/process"
+          }
+        }
+      }
+    },
+    "container": {
+      "type": "object",
+      "required": [
+        "resource_id",
+        "name",
+        "status"
+      ],
+      "properties": {
+        "resource_id": {
+          "type": "string",
+          "pattern": "^container:"
+        },
+        "name": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string"
+        },
+        "id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "state": {
+          "$ref": "#/$defs/nullableString"
+        },
+        "health": {
+          "enum": [
+            "unknown",
+            "none",
+            "healthy",
+            "starting",
+            "unhealthy"
+          ]
+        },
+        "restart_count": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "cpu_percent": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "memory_usage_bytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "memory_limit_bytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "captured_at": {
+          "$ref": "#/$defs/nullableTimestamp"
+        },
+        "stats_observed_at": {
+          "$ref": "#/$defs/nullableTimestamp"
+        },
+        "inspect_observed_at": {
+          "$ref": "#/$defs/nullableTimestamp"
+        }
+      }
+    },
+    "docker": {
+      "type": "object",
+      "required": [
+        "containers"
+      ],
+      "properties": {
+        "containers": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/container"
+          }
+        }
+      }
+    },
+    "diagnostic": {
+      "type": "object",
+      "required": [
+        "code",
+        "severity",
+        "resource",
+        "observed_value",
+        "threshold",
+        "unit",
+        "window_seconds",
+        "observed_window_seconds",
+        "first_observed_at",
+        "observed_at",
+        "fresh",
+        "age_seconds",
+        "state_detail",
+        "suggestion"
+      ],
+      "properties": {
+        "code": {
+          "$ref": "#/$defs/ruleCode"
+        },
+        "severity": {
+          "$ref": "#/$defs/severity"
+        },
+        "resource": {
+          "type": "string",
+          "minLength": 1
+        },
+        "observed_value": {
+          "type": "number"
+        },
+        "threshold": {
+          "type": "number"
+        },
+        "unit": {
+          "type": "string"
+        },
+        "window_seconds": {
+          "type": "number",
+          "minimum": 0
+        },
+        "observed_window_seconds": {
+          "type": "number",
+          "minimum": 0
+        },
+        "first_observed_at": {
+          "$ref": "#/$defs/nullableTimestamp"
+        },
+        "observed_at": {
+          "$ref": "#/$defs/nullableTimestamp"
+        },
+        "fresh": {
+          "type": "boolean"
+        },
+        "age_seconds": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "state_detail": {
+          "type": "string"
+        },
+        "suggestion": {
+          "type": "string"
+        }
+      }
+    },
+    "coverage": {
+      "type": "object",
+      "required": [
+        "code",
+        "resource",
+        "status",
+        "fresh",
+        "observed_window_seconds",
+        "required_window_seconds",
+        "reason"
+      ],
+      "properties": {
+        "code": {
+          "$ref": "#/$defs/ruleCode"
+        },
+        "resource": {
+          "type": "string",
+          "minLength": 1
+        },
+        "status": {
+          "$ref": "#/$defs/coverageStatus"
+        },
+        "fresh": {
+          "type": "boolean"
+        },
+        "observed_window_seconds": {
+          "type": "number",
+          "minimum": 0
+        },
+        "required_window_seconds": {
+          "type": "number",
+          "minimum": 0
+        },
+        "reason": {
+          "$ref": "#/$defs/reason"
+        }
+      }
+    }
+  }
+}

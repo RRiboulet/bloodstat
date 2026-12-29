@@ -1,0 +1,1433 @@
+/// Pure interactive navigation state for the bloodstat dashboard.
+///
+/// The state owns view/focus, process filtering and sorting, stable process
+/// selection by `(pid, start_time_ticks)`, full-screen inspection, pause/help
+/// flags, search-input editing and a bounded view-history stack. It performs no
+/// terminal, clock or host I/O; `main.blood` feeds decoded keys and process rows
+/// in and renders the resulting state.
+namespace main
+
+pub const NAV_HISTORY_LIMIT: u64 = 32
+const NAV_DEFAULT_PAGE: u64 = 10
+
+@derive(Copy, Eq)
+pub enum View {
+    Overview
+    Processes
+    Docker
+    Network
+    Storage
+    System
+}
+
+pub fn View.number(v: View) -> u64 {
+    match v {
+        .Overview => 1,
+        .Processes => 2,
+        .Docker => 3,
+        .Network => 4,
+        .Storage => 5,
+        .System => 6,
+    }
+}
+
+pub fn View.title(v: View) -> str {
+    match v {
+        .Overview => "Overview",
+        .Processes => "Processes",
+        .Docker => "Docker",
+        .Network => "Network",
+        .Storage => "Storage",
+        .System => "System",
+    }
+}
+
+pub fn View.from_key(c: u32) -> Option<View> {
+    match c {
+        49 => .Some(.Overview),
+        50 => .Some(.Processes),
+        51 => .Some(.Docker),
+        52 => .Some(.Network),
+        53 => .Some(.Storage),
+        54 => .Some(.System),
+        _ => .None,
+    }
+}
+
+pub fn View.panel_count(v: View) -> u64 {
+    match v {
+        .Overview => 5,
+        .Processes => 2,
+        .Docker => 2,
+        .Network => 2,
+        .Storage => 2,
+        .System => 2,
+    }
+}
+
+@derive(Copy, Eq)
+pub enum SortKey {
+    Cpu
+    Rss
+    Pid
+    Name
+}
+
+pub fn SortKey.label(k: SortKey) -> str {
+    match k {
+        .Cpu => "cpu",
+        .Rss => "rss",
+        .Pid => "pid",
+        .Name => "name",
+    }
+}
+
+pub fn SortKey.next(k: SortKey) -> SortKey {
+    match k {
+        .Cpu => .Rss,
+        .Rss => .Pid,
+        .Pid => .Name,
+        .Name => .Cpu,
+    }
+}
+
+/// Stable process identity. A reused PID with a different start time is a
+/// different identity and never inherits selection or inspection.
+@derive(Copy, Eq)
+pub struct ProcessIdentity {
+    pub pid: u64
+    pub start_time_ticks: u64,
+}
+
+pub fn ProcessIdentity.describe(id: ProcessIdentity) -> str {
+    "PID ${id.pid}"
+}
+
+pub struct ProcessItem {
+    pub pid: u64
+    pub start_time_ticks: u64
+    pub name: str
+    pub rss_bytes: Option<u64>
+    pub cpu_percent: Option<f64>
+    pub user: Option<str>
+}
+
+pub fn ProcessItem.new(
+    pid: u64,
+    start_time_ticks: u64,
+    name: str,
+    rss_bytes: Option<u64>,
+    cpu_percent: Option<f64>,
+    user: Option<str>
+) -> ProcessItem {
+    ProcessItem {
+        pid: pid,
+        start_time_ticks: start_time_ticks,
+        name: name.clone(),
+        rss_bytes: rss_bytes,
+        cpu_percent: cpu_percent,
+        user: user.clone(),
+    }
+}
+
+pub fn ProcessItem.identity(i: ProcessItem) -> ProcessIdentity {
+    ProcessIdentity { pid: i.pid, start_time_ticks: i.start_time_ticks }
+}
+
+pub fn ProcessItem.clone_item(i: ProcessItem) -> ProcessItem {
+    ProcessItem {
+        pid: i.pid,
+        start_time_ticks: i.start_time_ticks,
+        name: i.name.clone(),
+        rss_bytes: i.rss_bytes,
+        cpu_percent: i.cpu_percent,
+        user: i.user.clone(),
+    }
+}
+
+/// One Docker container row used by the interactive Docker view. Every field
+/// except a known name/status is optional: partial Docker data stays explicit
+/// and is never replaced with a fabricated zero, empty ID or synthetic health.
+pub struct ContainerItem {
+    pub id: str
+    pub name: str
+    pub state: str
+    pub status: str
+    pub health: ContainerHealth
+    pub restart_count: Option<u64>
+    pub cpu_percent: Option<f64>
+    pub memory_usage_bytes: Option<u64>
+    pub memory_limit_bytes: Option<u64>
+    pub captured_ns: Option<u64>
+    pub stats_captured_ns: Option<u64>
+    pub inspect_captured_ns: Option<u64>
+}
+
+pub struct ContainerFields {
+    pub id: str
+    pub name: str
+    pub state: str
+    pub status: str
+}
+
+pub fn ContainerItem.new(fields: ContainerFields) -> ContainerItem {
+    ContainerItem {
+        id: fields.id.clone(),
+        name: fields.name.clone(),
+        state: fields.state.clone(),
+        status: fields.status.clone(),
+        health: .Unknown,
+        restart_count: .None,
+        cpu_percent: .None,
+        memory_usage_bytes: .None,
+        memory_limit_bytes: .None,
+        captured_ns: .None,
+        stats_captured_ns: .None,
+        inspect_captured_ns: .None,
+    }
+}
+
+/// Stable inspection identity: the full container ID when Docker supplied one.
+/// If an ID is missing (partial data), fall back to an explicitly namespaced
+/// name key so it can never be confused with a real hexadecimal ID.
+pub fn ContainerItem.key(c: ContainerItem) -> str {
+    if c.id.is_empty() {
+        "name:${c.name}"
+    } else {
+        c.id.clone()
+    }
+}
+
+pub fn ContainerItem.clone_item(c: ContainerItem) -> ContainerItem {
+    ContainerItem {
+        id: c.id.clone(),
+        name: c.name.clone(),
+        state: c.state.clone(),
+        status: c.status.clone(),
+        health: c.health,
+        restart_count: c.restart_count,
+        cpu_percent: c.cpu_percent,
+        memory_usage_bytes: c.memory_usage_bytes,
+        memory_limit_bytes: c.memory_limit_bytes,
+        captured_ns: c.captured_ns,
+        stats_captured_ns: c.stats_captured_ns,
+        inspect_captured_ns: c.inspect_captured_ns,
+    }
+}
+
+@derive(Copy)
+pub struct NavHistoryEntry {
+    pub view: View
+    pub focus: u64
+}
+
+@derive(Copy, Eq)
+pub enum NavAction {
+    None
+    Changed
+    Quit
+    Interrupt
+}
+
+pub struct NavigationState {
+    pub view: View
+    pub focus: u64
+    pub process_filter: str
+    pub docker_filter: str
+    pub sort_key: SortKey
+    pub reverse: bool
+    pub selected_process: Option<ProcessIdentity>
+    pub inspected_process: Option<ProcessIdentity>
+    pub inspected_missing: bool
+    pub selected_container: Option<str>
+    pub inspected_container: Option<str>
+    pub inspected_container_missing: bool
+    pub paused: bool
+    pub help_visible: bool
+    pub search_mode: bool
+    pub search_buffer: str
+    pub scroll: u64
+    pub docker_scroll: u64
+    pub page_size: u64
+    pub history_window_ns: u64
+    pub history: Vec<NavHistoryEntry>
+    pub history_limit: u64
+}
+
+pub fn NavigationState.new() -> NavigationState {
+    NavigationState {
+        view: .Overview,
+        focus: 0,
+        process_filter: "",
+        docker_filter: "",
+        sort_key: .Cpu,
+        reverse: false,
+        selected_process: .None,
+        inspected_process: .None,
+        inspected_missing: false,
+        selected_container: .None,
+        inspected_container: .None,
+        inspected_container_missing: false,
+        paused: false,
+        help_visible: false,
+        search_mode: false,
+        search_buffer: "",
+        scroll: 0,
+        docker_scroll: 0,
+        page_size: NAV_DEFAULT_PAGE,
+        history_window_ns: 0,
+        history: [],
+        history_limit: NAV_HISTORY_LIMIT,
+    }
+}
+
+priv fn nav_ascii_lower(s: str) -> str {
+    let out = ""
+    let i = 0u64
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        let c = d.c
+        if c >= 65 && c <= 90 {
+            std.text.push_scalar(mut out, c + 32)
+        } else {
+            std.text.push_scalar(mut out, c)
+        }
+        i += d.len
+    }
+    out
+}
+
+priv fn nav_item_matches(item: ProcessItem, query: str) -> bool {
+    if query.is_empty() {
+        return true
+    }
+    let q = nav_ascii_lower(query)
+    if nav_ascii_lower(item.name).contains(q) {
+        return true
+    }
+    if "${item.pid}".contains(q) {
+        return true
+    }
+    if item.user is .Some(user) {
+        if nav_ascii_lower(user).contains(q) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn nav_compare_u64_opt(a: Option<u64>, b: Option<u64>, descending: bool) -> std.Ordering {
+    match (a, b) {
+        (.None, .None) => .Equal,
+        (.None, .Some(_)) => .Greater,
+        (.Some(_), .None) => .Less,
+        (.Some(x), .Some(y)) => {
+            if x == y {
+                .Equal
+            } else if descending {
+                if x > y { .Less } else { .Greater }
+            } else {
+                if x < y { .Less } else { .Greater }
+            }
+        }
+    }
+}
+
+priv fn nav_compare_f64_opt(a: Option<f64>, b: Option<f64>, descending: bool) -> std.Ordering {
+    match (a, b) {
+        (.None, .None) => .Equal,
+        (.None, .Some(_)) => .Greater,
+        (.Some(_), .None) => .Less,
+        (.Some(x), .Some(y)) => {
+            if x == y {
+                .Equal
+            } else if descending {
+                if x > y { .Less } else { .Greater }
+            } else {
+                if x < y { .Less } else { .Greater }
+            }
+        }
+    }
+}
+
+priv fn nav_compare_name(a: str, b: str, descending: bool) -> std.Ordering {
+    let c = a.cmp(b)
+    if !descending {
+        return c
+    }
+    match c {
+        .Less => .Greater,
+        .Greater => .Less,
+        .Equal => .Equal,
+    }
+}
+
+priv fn nav_compare_primary(a: ProcessItem, b: ProcessItem, key: SortKey, reverse: bool) -> std.Ordering {
+    match key {
+        .Cpu => nav_compare_f64_opt(a.cpu_percent, b.cpu_percent, !reverse),
+        .Rss => nav_compare_u64_opt(a.rss_bytes, b.rss_bytes, !reverse),
+        .Pid => {
+            let c = a.pid.cmp(b.pid)
+            if !reverse {
+                c
+            } else {
+                match c {
+                    .Less => .Greater,
+                    .Greater => .Less,
+                    .Equal => .Equal,
+                }
+            }
+        },
+        .Name => nav_compare_name(a.name, b.name, reverse),
+    }
+}
+
+priv fn nav_tie_break(a: ProcessItem, b: ProcessItem, key: SortKey) -> std.Ordering {
+    match key {
+        .Cpu => match nav_compare_u64_opt(a.rss_bytes, b.rss_bytes, true) {
+            .Equal => a.pid.cmp(b.pid),
+            o => o,
+        },
+        .Rss => match nav_compare_f64_opt(a.cpu_percent, b.cpu_percent, true) {
+            .Equal => a.pid.cmp(b.pid),
+            o => o,
+        },
+        .Pid => match nav_compare_name(a.name, b.name, false) {
+            .Equal => a.start_time_ticks.cmp(b.start_time_ticks),
+            o => o,
+        },
+        .Name => match a.pid.cmp(b.pid) {
+            .Equal => a.start_time_ticks.cmp(b.start_time_ticks),
+            o => o,
+        },
+    }
+}
+
+/// Filtered and sorted process rows for the current navigation state. Missing
+/// CPU/RSS values always sort last; ties fall back to deterministic keys.
+pub fn NavigationState.visible_processes(s: NavigationState, rows: Vec<ProcessItem>) -> Vec<ProcessItem> {
+    let out: Vec<ProcessItem> = []
+    for item in rows {
+        if nav_item_matches(item, s.process_filter) {
+            out.push(ProcessItem.clone_item(item))
+        }
+    }
+    out.sort_by { a, b =>
+        let primary = nav_compare_primary(a, b, s.sort_key, s.reverse)
+        match primary {
+            .Equal => nav_tie_break(a, b, s.sort_key),
+            o => o,
+        }
+    }
+    out
+}
+
+pub fn NavigationState.selected_index(s: NavigationState, rows: Vec<ProcessItem>) -> Option<u64> {
+    let .Some(id) = s.selected_process else { return .None }
+    let vis = NavigationState.visible_processes(s, rows)
+    let i = 0u64
+    while i < vis.len() {
+        if vis[i].identity() == id {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn NavigationState.selected_item(s: NavigationState, rows: Vec<ProcessItem>) -> Option<ProcessItem> {
+    let .Some(idx) = NavigationState.selected_index(s, rows) else { return .None }
+    let vis = NavigationState.visible_processes(s, rows)
+    if idx < vis.len() {
+        return .Some(ProcessItem.clone_item(vis[idx]))
+    }
+    .None
+}
+
+pub fn NavigationState.inspected_item(s: NavigationState, rows: Vec<ProcessItem>) -> Option<ProcessItem> {
+    let .Some(id) = s.inspected_process else { return .None }
+    let i = 0u64
+    while i < rows.len() {
+        if rows[i].identity() == id {
+            return .Some(ProcessItem.clone_item(rows[i]))
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn nav_container_matches(item: ContainerItem, query: str) -> bool {
+    if query.is_empty() {
+        return true
+    }
+    let q = nav_ascii_lower(query)
+    if nav_ascii_lower(item.name).contains(q) {
+        return true
+    }
+    if !item.id.is_empty() && nav_ascii_lower(item.id).contains(q) {
+        return true
+    }
+    if !item.state.is_empty() && nav_ascii_lower(item.state).contains(q) {
+        return true
+    }
+    if !item.status.is_empty() && nav_ascii_lower(item.status).contains(q) {
+        return true
+    }
+    false
+}
+
+/// Filtered Docker rows for the current navigation state. Ordering remains the
+/// inventory order so selection is tracked only by container identity.
+pub fn NavigationState.visible_containers(s: NavigationState, containers: Vec<ContainerItem>) -> Vec<ContainerItem> {
+    let out: Vec<ContainerItem> = []
+    for item in containers {
+        if nav_container_matches(item, s.docker_filter) {
+            out.push(ContainerItem.clone_item(item))
+        }
+    }
+    out
+}
+
+pub fn NavigationState.selected_container_index(s: NavigationState, containers: Vec<ContainerItem>) -> Option<u64> {
+    let .Some(key) = s.selected_container else { return .None }
+    let vis = NavigationState.visible_containers(s, containers)
+    let i = 0u64
+    while i < vis.len() {
+        if ContainerItem.key(vis[i]) == key {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn NavigationState.selected_container_item(s: NavigationState, containers: Vec<ContainerItem>) -> Option<ContainerItem> {
+    let .Some(idx) = NavigationState.selected_container_index(s, containers) else { return .None }
+    let vis = NavigationState.visible_containers(s, containers)
+    if idx < vis.len() {
+        return .Some(ContainerItem.clone_item(vis[idx]))
+    }
+    .None
+}
+
+pub fn NavigationState.inspected_container_item(s: NavigationState, containers: Vec<ContainerItem>) -> Option<ContainerItem> {
+    let .Some(key) = s.inspected_container else { return .None }
+    let i = 0u64
+    while i < containers.len() {
+        if ContainerItem.key(containers[i]) == key {
+            return .Some(ContainerItem.clone_item(containers[i]))
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn nav_ensure_docker_scroll(mut s: NavigationState, containers: Vec<ContainerItem>) {
+    let page = if s.page_size == 0 { 1 } else { s.page_size }
+    let vis = NavigationState.visible_containers(s, containers)
+    let len = vis.len()
+    if NavigationState.selected_container_index(s, containers) is .Some(idx) {
+        if idx < s.docker_scroll {
+            s.docker_scroll = idx
+        } else if idx >= s.docker_scroll + page {
+            s.docker_scroll = idx - page + 1
+        }
+    }
+    let max_scroll = if len > page { len - page } else { 0 }
+    if s.docker_scroll > max_scroll {
+        s.docker_scroll = max_scroll
+    }
+}
+
+/// Reconcile Docker selection and inspection against a fresh inventory. A
+/// container recreated with the same name but a different ID is a different
+/// identity: selection is dropped and inspection reports disappearance.
+pub fn NavigationState.refresh_containers(mut s: NavigationState, containers: Vec<ContainerItem>) {
+    if s.inspected_container is .Some(key) {
+        let found = false
+        let i = 0u64
+        while i < containers.len() {
+            if ContainerItem.key(containers[i]) == key {
+                found = true
+                break
+            }
+            i += 1
+        }
+        s.inspected_container_missing = !found
+    } else {
+        s.inspected_container_missing = false
+    }
+    if s.selected_container is .Some(_) {
+        if NavigationState.selected_container_index(s, containers) is .None {
+            s.selected_container = .None
+        }
+    }
+    nav_ensure_docker_scroll(mut s, containers)
+}
+
+pub fn NavigationState.set_docker_page_size(mut s: NavigationState, containers: Vec<ContainerItem>, page_size: u64) {
+    s.page_size = if page_size == 0 { 1 } else { page_size }
+    nav_ensure_docker_scroll(mut s, containers)
+}
+
+/// Reconcile both process and Docker identities after a displayed frame changes.
+pub fn NavigationState.refresh_with_containers(
+    mut s: NavigationState,
+    rows: Vec<ProcessItem>,
+    containers: Vec<ContainerItem>
+) {
+    NavigationState.refresh(mut s, rows)
+    NavigationState.refresh_containers(mut s, containers)
+}
+
+priv fn nav_ensure_scroll(mut s: NavigationState, rows: Vec<ProcessItem>) {
+    let page = if s.page_size == 0 { 1 } else { s.page_size }
+    let vis = NavigationState.visible_processes(s, rows)
+    let len = vis.len()
+    if NavigationState.selected_index(s, rows) is .Some(idx) {
+        if idx < s.scroll {
+            s.scroll = idx
+        } else if idx >= s.scroll + page {
+            s.scroll = idx - page + 1
+        }
+    }
+    let max_scroll = if len > page { len - page } else { 0 }
+    if s.scroll > max_scroll {
+        s.scroll = max_scroll
+    }
+}
+
+/// Reconcile selection and inspection against a freshly displayed snapshot.
+/// Inspection keeps its identity and reports disappearance instead of jumping
+/// to another row; selection never transfers to a different identity.
+pub fn NavigationState.refresh(mut s: NavigationState, rows: Vec<ProcessItem>) {
+    if s.inspected_process is .Some(id) {
+        let found = false
+        let i = 0u64
+        while i < rows.len() {
+            if rows[i].identity() == id {
+                found = true
+                break
+            }
+            i += 1
+        }
+        s.inspected_missing = !found
+    } else {
+        s.inspected_missing = false
+    }
+    if s.selected_process is .Some(_) {
+        if NavigationState.selected_index(s, rows) is .None {
+            s.selected_process = .None
+        }
+    }
+    nav_ensure_scroll(mut s, rows)
+}
+
+pub fn NavigationState.set_page_size(mut s: NavigationState, rows: Vec<ProcessItem>, page_size: u64) {
+    s.page_size = if page_size == 0 { 1 } else { page_size }
+    nav_ensure_scroll(mut s, rows)
+}
+
+priv fn nav_select_index(mut s: NavigationState, rows: Vec<ProcessItem>, index: u64) {
+    let vis = NavigationState.visible_processes(s, rows)
+    if vis.is_empty() {
+        s.selected_process = .None
+        return
+    }
+    let idx = if index >= vis.len() { vis.len() - 1 } else { index }
+    s.selected_process = .Some(vis[idx].identity())
+}
+
+priv fn nav_move_down(mut s: NavigationState, rows: Vec<ProcessItem>, count: u64) {
+    let step = if count == 0 { 1 } else { count }
+    let vis = NavigationState.visible_processes(s, rows)
+    if vis.is_empty() {
+        s.selected_process = .None
+        return
+    }
+    match NavigationState.selected_index(s, rows) {
+        .Some(i) => {
+            let next = if i + step >= vis.len() { vis.len() - 1 } else { i + step }
+            s.selected_process = .Some(vis[next].identity())
+        },
+        .None => {
+            s.selected_process = .Some(vis[0].identity())
+        },
+    }
+}
+
+priv fn nav_move_up(mut s: NavigationState, rows: Vec<ProcessItem>, count: u64) {
+    let step = if count == 0 { 1 } else { count }
+    let vis = NavigationState.visible_processes(s, rows)
+    if vis.is_empty() {
+        s.selected_process = .None
+        return
+    }
+    match NavigationState.selected_index(s, rows) {
+        .Some(i) => {
+            let next = if i < step { 0 } else { i - step }
+            s.selected_process = .Some(vis[next].identity())
+        },
+        .None => {
+            s.selected_process = .Some(vis[vis.len() - 1].identity())
+        },
+    }
+}
+
+fn push_history(mut s: NavigationState, view: View, focus: u64) {
+    let limit = if s.history_limit == 0 { 1 } else { s.history_limit }
+    s.history.push(NavHistoryEntry { view: view, focus: focus })
+    while s.history.len() > limit {
+        s.history.drop_front(1)
+    }
+}
+
+priv fn nav_container_select_index(mut s: NavigationState, containers: Vec<ContainerItem>, index: u64) {
+    let vis = NavigationState.visible_containers(s, containers)
+    if vis.is_empty() {
+        s.selected_container = .None
+        return
+    }
+    let idx = if index >= vis.len() { vis.len() - 1 } else { index }
+    s.selected_container = .Some(ContainerItem.key(vis[idx]))
+    nav_ensure_docker_scroll(mut s, containers)
+}
+
+priv fn nav_container_move_down(mut s: NavigationState, containers: Vec<ContainerItem>, count: u64) {
+    let step = if count == 0 { 1 } else { count }
+    let vis = NavigationState.visible_containers(s, containers)
+    if vis.is_empty() {
+        s.selected_container = .None
+        return
+    }
+    match NavigationState.selected_container_index(s, containers) {
+        .Some(i) => {
+            let next = if i + step >= vis.len() { vis.len() - 1 } else { i + step }
+            s.selected_container = .Some(ContainerItem.key(vis[next]))
+        },
+        .None => {
+            s.selected_container = .Some(ContainerItem.key(vis[0]))
+        },
+    }
+    nav_ensure_docker_scroll(mut s, containers)
+}
+
+priv fn nav_container_move_up(mut s: NavigationState, containers: Vec<ContainerItem>, count: u64) {
+    let step = if count == 0 { 1 } else { count }
+    let vis = NavigationState.visible_containers(s, containers)
+    if vis.is_empty() {
+        s.selected_container = .None
+        return
+    }
+    match NavigationState.selected_container_index(s, containers) {
+        .Some(i) => {
+            let next = if i < step { 0 } else { i - step }
+            s.selected_container = .Some(ContainerItem.key(vis[next]))
+        },
+        .None => {
+            s.selected_container = .Some(ContainerItem.key(vis[vis.len() - 1]))
+        },
+    }
+    nav_ensure_docker_scroll(mut s, containers)
+}
+
+/// Drill-down target for Enter on an Overview panel: CPU/memory open System,
+/// root disk opens Storage, network opens Network and Docker opens Docker.
+pub fn View.drilldown(focus: u64) -> Option<View> {
+    match focus {
+        0 => .Some(.System),
+        1 => .Some(.System),
+        2 => .Some(.Storage),
+        3 => .Some(.Network),
+        4 => .Some(.Docker),
+        _ => .None,
+    }
+}
+
+priv fn nav_cycle_history_window(mut s: NavigationState) {
+    let one = HISTORY_1M_NS.to_u64()
+    let five = HISTORY_5M_NS.to_u64()
+    let fifteen = HISTORY_15M_NS.to_u64()
+    if s.history_window_ns == one {
+        s.history_window_ns = five
+    } else if s.history_window_ns == five {
+        s.history_window_ns = fifteen
+    } else {
+        s.history_window_ns = one
+    }
+}
+
+priv fn nav_trim_last_scalar(text: str) -> str {
+    if text.len() == 0 {
+        return ""
+    }
+    let cut = text.len()
+    let i = 0u64
+    while i < text.len() {
+        let d = std.text.decode_char(text, i)
+        let next = i + d.len
+        if next >= text.len() {
+            cut = i
+            break
+        }
+        i = next
+    }
+    text[0..cut].clone()
+}
+
+priv fn nav_view_switch(mut s: NavigationState, v: View) {
+    if v == s.view {
+        return
+    }
+    push_history(mut s, s.view, s.focus)
+    s.view = v
+    s.focus = 0
+    s.help_visible = false
+}
+
+/// Handle one decoded key. In search mode printable keys (including shortcut
+/// letters such as q, s, p and digits) edit the query literally; Enter accepts
+/// and Escape cancels. Otherwise the v0.1.0 key map updates views, focus,
+/// selection, inspection, sorting, search, pause and help.
+priv fn NavigationState.handle_key(
+    mut s: NavigationState,
+    key: Key,
+    rows: Vec<ProcessItem>,
+    page_size: u64
+) -> NavAction {
+    nav_handle_key(mut s, key, rows, [], page_size, false)
+}
+
+/// Extended key handler that also reconciles Docker selection/inspection by
+/// container ID. Existing callers can keep using `handle_key`; callers that own
+/// Docker inventory should pass rich rows here (or call `refresh_with_containers`).
+pub fn NavigationState.handle_key_with_containers(
+    mut s: NavigationState,
+    key: Key,
+    rows: Vec<ProcessItem>,
+    containers: Vec<ContainerItem>,
+    page_size: u64
+) -> NavAction {
+    nav_handle_key(mut s, key, rows, containers, page_size, true)
+}
+
+priv fn nav_handle_key(
+    mut s: NavigationState,
+    key: Key,
+    rows: Vec<ProcessItem>,
+    containers: Vec<ContainerItem>,
+    page_size: u64,
+    manage_containers: bool
+) -> NavAction {
+    if page_size > 0 {
+        s.page_size = page_size
+    }
+    if key == .CtrlC {
+        return .Interrupt
+    }
+    if manage_containers {
+        NavigationState.refresh_containers(mut s, containers)
+    }
+    if s.search_mode {
+        if key is .Char(c) {
+            let printable = c >= 0x20 && c != 0x7f && (c < 0x80 || c > 0x9f)
+            if printable {
+                let buf = s.search_buffer.clone()
+                std.text.push_scalar(mut buf, c)
+                s.search_buffer = buf
+                return .Changed
+            }
+            return .None
+        }
+        if key == .Backspace {
+            s.search_buffer = nav_trim_last_scalar(s.search_buffer)
+            return .Changed
+        }
+        if key == .CtrlU {
+            s.search_buffer = ""
+            return .Changed
+        }
+        if key == .Enter {
+            if s.view == .Docker {
+                s.docker_filter = s.search_buffer.clone()
+            } else {
+                s.process_filter = s.search_buffer.clone()
+            }
+            s.search_mode = false
+            if manage_containers {
+                NavigationState.refresh_with_containers(mut s, rows, containers)
+            } else {
+                NavigationState.refresh(mut s, rows)
+            }
+            return .Changed
+        }
+        if key == .Escape {
+            s.search_mode = false
+            if s.view == .Docker {
+                s.search_buffer = s.docker_filter.clone()
+            } else {
+                s.search_buffer = s.process_filter.clone()
+            }
+            return .Changed
+        }
+        return .None
+    }
+
+    let changed = false
+    if key is .Char(c) {
+        if c == 113 {
+            return .Quit
+        }
+        if c == 63 {
+            s.help_visible = !s.help_visible
+            changed = true
+        } else if View.from_key(c) is .Some(v) {
+            nav_view_switch(mut s, v)
+            changed = true
+        } else if c == 106 {
+            if s.view == .Docker {
+                nav_container_move_down(mut s, containers, 1)
+            } else {
+                nav_move_down(mut s, rows, 1)
+            }
+            changed = true
+        } else if c == 107 {
+            if s.view == .Docker {
+                nav_container_move_up(mut s, containers, 1)
+            } else {
+                nav_move_up(mut s, rows, 1)
+            }
+            changed = true
+        } else if c == 103 {
+            if s.view == .Docker {
+                nav_container_select_index(mut s, containers, 0)
+            } else {
+                nav_select_index(mut s, rows, 0)
+            }
+            changed = true
+        } else if c == 71 {
+            if s.view == .Docker {
+                let vis = NavigationState.visible_containers(s, containers)
+                if vis.len() > 0 {
+                    nav_container_select_index(mut s, containers, vis.len() - 1)
+                }
+            } else {
+                let vis = NavigationState.visible_processes(s, rows)
+                if vis.len() > 0 {
+                    nav_select_index(mut s, rows, vis.len() - 1)
+                }
+            }
+            changed = true
+        } else if c == 47 {
+            s.search_mode = true
+            if s.view == .Docker {
+                s.search_buffer = s.docker_filter.clone()
+            } else {
+                s.search_buffer = s.process_filter.clone()
+            }
+            changed = true
+        } else if c == 115 {
+            s.sort_key = SortKey.next(s.sort_key)
+            changed = true
+        } else if c == 114 {
+            s.reverse = !s.reverse
+            changed = true
+        } else if c == 112 {
+            s.paused = !s.paused
+            changed = true
+        } else if c == 119 {
+            nav_cycle_history_window(mut s)
+            changed = true
+        }
+    } else if key == .Tab {
+        let count = View.panel_count(s.view)
+        s.focus = (s.focus + 1) % count
+        changed = true
+    } else if key == .BackTab {
+        let count = View.panel_count(s.view)
+        s.focus = if s.focus == 0 { count - 1 } else { s.focus - 1 }
+        changed = true
+    } else if key == .Down {
+        if s.view == .Docker {
+            nav_container_move_down(mut s, containers, 1)
+        } else {
+            nav_move_down(mut s, rows, 1)
+        }
+        changed = true
+    } else if key == .Up {
+        if s.view == .Docker {
+            nav_container_move_up(mut s, containers, 1)
+        } else {
+            nav_move_up(mut s, rows, 1)
+        }
+        changed = true
+    } else if key == .PageDown {
+        let page = if s.page_size == 0 { 1 } else { s.page_size }
+        if s.view == .Docker {
+            nav_container_move_down(mut s, containers, page)
+        } else {
+            nav_move_down(mut s, rows, page)
+        }
+        changed = true
+    } else if key == .PageUp {
+        let page = if s.page_size == 0 { 1 } else { s.page_size }
+        if s.view == .Docker {
+            nav_container_move_up(mut s, containers, page)
+        } else {
+            nav_move_up(mut s, rows, page)
+        }
+        changed = true
+    } else if key == .Home {
+        if s.view == .Docker {
+            nav_container_select_index(mut s, containers, 0)
+        } else {
+            nav_select_index(mut s, rows, 0)
+        }
+        changed = true
+    } else if key == .End {
+        if s.view == .Docker {
+            let vis = NavigationState.visible_containers(s, containers)
+            if vis.len() > 0 {
+                nav_container_select_index(mut s, containers, vis.len() - 1)
+            }
+        } else {
+            let vis = NavigationState.visible_processes(s, rows)
+            if vis.len() > 0 {
+                nav_select_index(mut s, rows, vis.len() - 1)
+            }
+        }
+        changed = true
+    } else if key == .Enter {
+        if s.view == .Processes && s.selected_process is .Some(id) {
+            s.inspected_process = .Some(id)
+            s.inspected_missing = false
+            s.help_visible = false
+            changed = true
+        } else if s.view == .Docker {
+            let vis = NavigationState.visible_containers(s, containers)
+            let selected = s.selected_container.clone()
+            let target: Option<str> = match selected {
+                .Some(selected_key) => {
+                    let found = NavigationState.selected_container_index(s, containers) is .Some(_)
+                    if found { .Some(selected_key.clone()) } else { .None }
+                },
+                .None => if vis.is_empty() { .None } else { .Some(ContainerItem.key(vis[0])) },
+            }
+            if target is .Some(container_key) {
+                s.selected_container = .Some(container_key.clone())
+                s.inspected_container = .Some(container_key)
+                s.inspected_container_missing = false
+                s.help_visible = false
+                changed = true
+            }
+        } else if s.view == .Overview {
+            match View.drilldown(s.focus) {
+                .Some(target) => {
+                    nav_view_switch(mut s, target)
+                    changed = true
+                },
+                .None => {},
+            }
+        }
+    } else if key == .Escape {
+        if s.help_visible {
+            s.help_visible = false
+            changed = true
+        } else if s.inspected_container is .Some(_) {
+            s.inspected_container = .None
+            s.inspected_container_missing = false
+            changed = true
+        } else if s.inspected_process is .Some(_) {
+            s.inspected_process = .None
+            s.inspected_missing = false
+            changed = true
+        } else if s.view == .Processes && !s.process_filter.is_empty() {
+            s.process_filter = ""
+            s.search_buffer = ""
+            changed = true
+        } else if s.view == .Docker && !s.docker_filter.is_empty() {
+            s.docker_filter = ""
+            s.search_buffer = ""
+            changed = true
+        } else if s.history.len() > 0 {
+            let last = s.history[s.history.len() - 1]
+            let popped = try {
+                s.history.pop()?
+            } catch {
+                std.NotFound { .. } => last
+            }
+            let _ = popped
+            s.view = last.view
+            s.focus = last.focus
+            changed = true
+        }
+    } else if key == .CtrlL {
+        changed = true
+    }
+
+    if changed {
+        if manage_containers {
+            NavigationState.refresh_with_containers(mut s, rows, containers)
+        } else {
+            NavigationState.refresh(mut s, rows)
+        }
+        return .Changed
+    }
+    .None
+}
+
+test "view keys cover 1 through 6 and panel focus cycles" {
+    for i in 49..=54 {
+        assert View.from_key(i.to_u32()).is_some()
+    }
+    assert View.from_key(48).is_none()
+    assert View.number(.Overview) == 1
+    assert View.number(.System) == 6
+
+    let rows: Vec<ProcessItem> = []
+    let s = NavigationState.new()
+    assert NavigationState.handle_key(mut s, .Char(50), rows, 10) is .Changed
+    assert s.view == .Processes
+    assert NavigationState.handle_key(mut s, .Tab, rows, 10) is .Changed
+    assert s.focus == 1
+    assert NavigationState.handle_key(mut s, .Tab, rows, 10) is .Changed
+    assert s.focus == 0
+    assert NavigationState.handle_key(mut s, .BackTab, rows, 10) is .Changed
+    assert s.focus == 1
+}
+
+test "selection follows identity across reorder and refuses PID reuse" {
+    let rows: Vec<ProcessItem> = [
+        ProcessItem.new(10, 100, "alpha", .Some(100), .Some(5.0), .None),
+        ProcessItem.new(20, 200, "beta", .Some(500), .Some(1.0), .None),
+        ProcessItem.new(30, 300, "gamma", .Some(300), .Some(10.0), .None),
+    ]
+    let s = NavigationState.new()
+    NavigationState.handle_key(mut s, .Char(50), rows, 10)
+    // Default CPU descending: gamma, alpha, beta.
+    let vis = NavigationState.visible_processes(s, rows)
+    assert vis[0].pid == 30 && vis[1].pid == 10 && vis[2].pid == 20
+    NavigationState.handle_key(mut s, .Down, rows, 10)
+    assert s.selected_process == .Some(ProcessIdentity { pid: 30, start_time_ticks: 300 })
+
+    // Reverse sort and reorder: selection still resolves to gamma.
+    NavigationState.handle_key(mut s, .Char(114), rows, 10)
+    assert s.selected_process == .Some(ProcessIdentity { pid: 30, start_time_ticks: 300 })
+    let vis2 = NavigationState.visible_processes(s, rows)
+    assert vis2[0].pid == 20 && vis2[2].pid == 30
+
+    // Same PID with a new start time is a replacement, not the old selection.
+    let reused: Vec<ProcessItem> = [
+        ProcessItem.new(30, 999, "gamma", .Some(300), .Some(10.0), .None),
+        ProcessItem.new(10, 100, "alpha", .Some(100), .Some(5.0), .None),
+    ]
+    NavigationState.refresh(mut s, reused)
+    assert s.selected_process.is_none()
+}
+
+test "filter and search treat printable shortcuts literally" {
+    let rows: Vec<ProcessItem> = [
+        ProcessItem.new(1, 10, "qserver", .Some(10), .None, .None),
+        ProcessItem.new(2, 20, "postgres", .Some(20), .None, .None),
+        ProcessItem.new(3, 30, "python", .Some(30), .None, .None),
+    ]
+    let s = NavigationState.new()
+    NavigationState.handle_key(mut s, .Char(50), rows, 10)
+    NavigationState.handle_key(mut s, .Char(47), rows, 10)
+    assert s.search_mode
+    // q, p, s, digit and slash are all literal in search input.
+    for c in [113u32, 112, 115, 50, 47] {
+        NavigationState.handle_key(mut s, .Char(c), rows, 10)
+    }
+    assert s.search_buffer == "qps2/"
+    assert s.search_mode
+    NavigationState.handle_key(mut s, .Escape, rows, 10)
+    assert !s.search_mode && s.process_filter.is_empty()
+
+    NavigationState.handle_key(mut s, .Char(47), rows, 10)
+    NavigationState.handle_key(mut s, .Char(113), rows, 10)
+    NavigationState.handle_key(mut s, .Enter, rows, 10)
+    assert !s.search_mode && s.process_filter == "q"
+    let vis = NavigationState.visible_processes(s, rows)
+    assert vis.len() == 1 && vis[0].name == "qserver"
+    // Escape clears the accepted filter before any view-history navigation.
+    NavigationState.handle_key(mut s, .Escape, rows, 10)
+    assert s.process_filter.is_empty()
+    assert s.view == .Processes
+
+    // Non-ASCII names are filtered without trapping or byte corruption.
+    let nonascii: Vec<ProcessItem> = [
+        ProcessItem.new(4, 40, "caf\u{e9}", .Some(1), .None, .None),
+    ]
+    NavigationState.handle_key(mut s, .Char(47), nonascii, 10)
+    NavigationState.handle_key(mut s, .Char(99), nonascii, 10)
+    NavigationState.handle_key(mut s, .Char(97), nonascii, 10)
+    NavigationState.handle_key(mut s, .Enter, nonascii, 10)
+    let uni = NavigationState.visible_processes(s, nonascii)
+    assert uni.len() == 1 && uni[0].pid == 4
+}
+
+test "inspection preserves context and reports disappearance" {
+    let rows: Vec<ProcessItem> = [
+        ProcessItem.new(7, 70, "one", .Some(100), .Some(1.0), .None),
+        ProcessItem.new(8, 80, "two", .Some(200), .Some(2.0), .None),
+    ]
+    let s = NavigationState.new()
+    NavigationState.handle_key(mut s, .Char(50), rows, 10)
+    NavigationState.handle_key(mut s, .Char(47), rows, 10)
+    NavigationState.handle_key(mut s, .Char(116), rows, 10)
+    NavigationState.handle_key(mut s, .Enter, rows, 10)
+    NavigationState.handle_key(mut s, .Down, rows, 10)
+    NavigationState.handle_key(mut s, .Enter, rows, 10)
+    assert s.inspected_process == .Some(ProcessIdentity { pid: 8, start_time_ticks: 80 })
+    assert !s.inspected_missing
+    assert s.process_filter == "t"
+    assert NavigationState.inspected_item(s, rows) is .Some(_)
+
+    let gone: Vec<ProcessItem> = [
+        ProcessItem.new(7, 70, "one", .Some(100), .Some(1.0), .None),
+        ProcessItem.new(8, 999, "two-reused", .Some(200), .Some(2.0), .None),
+    ]
+    NavigationState.refresh(mut s, gone)
+    assert s.inspected_missing
+    assert s.inspected_process == .Some(ProcessIdentity { pid: 8, start_time_ticks: 80 })
+    assert NavigationState.inspected_item(s, gone).is_none()
+    NavigationState.handle_key(mut s, .Escape, gone, 10)
+    assert s.inspected_process.is_none()
+    assert s.process_filter == "t"
+    assert s.view == .Processes
+}
+
+test "pause, help, sort/reverse and bounded view history" {
+    let rows: Vec<ProcessItem> = [
+        ProcessItem.new(1, 1, "b", .Some(10), .None, .None),
+        ProcessItem.new(2, 2, "a", .Some(20), .None, .None),
+    ]
+    let s = NavigationState.new()
+    NavigationState.handle_key(mut s, .Char(112), rows, 10)
+    assert s.paused
+    NavigationState.handle_key(mut s, .Char(112), rows, 10)
+    assert !s.paused
+    NavigationState.handle_key(mut s, .Char(63), rows, 10)
+    assert s.help_visible
+    NavigationState.handle_key(mut s, .Escape, rows, 10)
+    assert !s.help_visible
+
+    NavigationState.handle_key(mut s, .Char(50), rows, 10)
+    NavigationState.handle_key(mut s, .Char(51), rows, 10)
+    NavigationState.handle_key(mut s, .Char(52), rows, 10)
+    NavigationState.handle_key(mut s, .Escape, rows, 10)
+    assert s.view == .Docker
+    NavigationState.handle_key(mut s, .Escape, rows, 10)
+    assert s.view == .Processes
+    NavigationState.handle_key(mut s, .Escape, rows, 10)
+    assert s.view == .Overview
+
+    let small = NavigationState.new()
+    small.history_limit = 2
+    for c in [50u32, 51, 52, 53] {
+        NavigationState.handle_key(mut small, .Char(c), rows, 10)
+    }
+    assert small.history.len() == 2
+    NavigationState.handle_key(mut small, .Escape, rows, 10)
+    assert small.view == .Network
+    NavigationState.handle_key(mut small, .Escape, rows, 10)
+    assert small.view == .Docker
+}
+
+test "sorting supports cpu rss pid name with missing last and page scroll" {
+    let rows: Vec<ProcessItem> = [
+        ProcessItem.new(5, 50, "zeta", .None, .Some(1.0), .None),
+        ProcessItem.new(2, 20, "alpha", .Some(90), .None, .None),
+        ProcessItem.new(9, 90, "beta", .Some(40), .Some(9.0), .None),
+        ProcessItem.new(1, 10, "gamma", .Some(40), .Some(9.0), .None),
+    ]
+    let s = NavigationState.new()
+    let cpu = NavigationState.visible_processes(s, rows)
+    assert cpu[0].pid == 1 && cpu[1].pid == 9 && cpu[2].pid == 5 && cpu[3].pid == 2
+
+    NavigationState.handle_key(mut s, .Char(115), rows, 10)
+    assert s.sort_key == .Rss
+    let rss = NavigationState.visible_processes(s, rows)
+    assert rss[0].pid == 2 && rss[3].pid == 5
+
+    NavigationState.handle_key(mut s, .Char(115), rows, 10)
+    assert s.sort_key == .Pid
+    let pid = NavigationState.visible_processes(s, rows)
+    assert pid[0].pid == 1 && pid[3].pid == 9
+    NavigationState.handle_key(mut s, .Char(114), rows, 10)
+    let pid_rev = NavigationState.visible_processes(s, rows)
+    assert pid_rev[0].pid == 9
+
+    NavigationState.handle_key(mut s, .Char(115), rows, 10)
+    assert s.sort_key == .Name
+    NavigationState.handle_key(mut s, .Char(114), rows, 10)
+    assert !s.reverse
+    let name = NavigationState.visible_processes(s, rows)
+    assert name[0].name == "alpha" && name[3].name == "zeta"
+
+    let many: Vec<ProcessItem> = []
+    let i = 0u64
+    while i < 20 {
+        many.push(ProcessItem.new(i + 1, i + 1, "p${i}", .Some(i), .None, .None))
+        i += 1
+    }
+    let nav = NavigationState.new()
+    NavigationState.handle_key(mut nav, .Char(50), many, 5)
+    NavigationState.handle_key(mut nav, .Char(115), many, 5)
+    NavigationState.handle_key(mut nav, .Char(115), many, 5)
+    let k = 0u64
+    while k < 7 {
+        NavigationState.handle_key(mut nav, .Char(106), many, 5)
+        k += 1
+    }
+    assert NavigationState.selected_index(nav, many) == .Some(6)
+    assert nav.scroll == 2
+}
+
+test "docker navigation filters selects and inspects by container id" {
+    let id_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let id_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    let containers: Vec<ContainerItem> = [
+        ContainerItem.new(ContainerFields {
+            id: id_a.clone(),
+            name: "prod-alpha-0001",
+            state: "running",
+            status: "Up 2 hours (healthy)",
+        }),
+        ContainerItem.new(ContainerFields {
+            id: id_b.clone(),
+            name: "prod-alpha-0002",
+            state: "running",
+            status: "Up 1 minute (unhealthy)",
+        }),
+    ]
+    let rows: Vec<ProcessItem> = []
+    let s = NavigationState.new()
+    assert NavigationState.handle_key_with_containers(mut s, .Char(51), rows, containers, 10) is .Changed
+    assert s.view == .Docker
+    // Printable shortcut letters are literal during Docker search.
+    NavigationState.handle_key_with_containers(mut s, .Char(47), rows, containers, 10)
+    assert s.search_mode
+    NavigationState.handle_key_with_containers(mut s, .Char(113), rows, containers, 10)
+    NavigationState.handle_key_with_containers(mut s, .Char(112), rows, containers, 10)
+    assert s.search_buffer == "qp"
+    NavigationState.handle_key_with_containers(mut s, .Escape, rows, containers, 10)
+    assert !s.search_mode && s.docker_filter.is_empty()
+    // Consume the second Escape: search mode also gets literal Escape test separately.
+    NavigationState.handle_key_with_containers(mut s, .Char(47), rows, containers, 10)
+    NavigationState.handle_key_with_containers(mut s, .Escape, rows, containers, 10)
+    assert !s.search_mode
+
+    assert NavigationState.handle_key_with_containers(mut s, .Down, rows, containers, 10) is .Changed
+    assert s.selected_container == .Some(id_a.clone()) && s.view == .Docker
+    NavigationState.handle_key_with_containers(mut s, .Char(106), rows, containers, 10)
+    assert s.selected_container == .Some(id_b.clone())
+    NavigationState.handle_key_with_containers(mut s, .Enter, rows, containers, 10)
+    assert s.inspected_container == .Some(id_b.clone())
+    assert !s.inspected_container_missing
+    NavigationState.handle_key_with_containers(mut s, .Escape, rows, containers, 10)
+    assert s.inspected_container.is_none()
+    assert s.selected_container == .Some(id_b.clone())
+
+    // Filter by visible name/ID and preserve filter + selection across inspection.
+    NavigationState.handle_key_with_containers(mut s, .Char(47), rows, containers, 10)
+    for c in [48u32, 48, 48, 50] {
+        NavigationState.handle_key_with_containers(mut s, .Char(c), rows, containers, 10)
+    }
+    NavigationState.handle_key_with_containers(mut s, .Enter, rows, containers, 10)
+    assert s.docker_filter == "0002"
+    let vis = NavigationState.visible_containers(s, containers)
+    assert vis.len() == 1 && ContainerItem.key(vis[0]) == id_b
+    assert s.selected_container == .Some(id_b.clone())
+    NavigationState.handle_key_with_containers(mut s, .Enter, rows, containers, 10)
+    assert s.inspected_container == .Some(id_b.clone())
+    NavigationState.handle_key_with_containers(mut s, .Escape, rows, containers, 10)
+    assert s.inspected_container.is_none()
+    assert s.docker_filter == "0002"
+    assert s.selected_container == .Some(id_b.clone())
+
+    // Same name with a replacement ID clears selection and reports disappearance.
+    NavigationState.handle_key_with_containers(mut s, .Enter, rows, containers, 10)
+    assert s.inspected_container == .Some(id_b.clone())
+    let id_c = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+    let replaced: Vec<ContainerItem> = [
+        ContainerItem.new(ContainerFields {
+            id: id_a.clone(),
+            name: "prod-alpha-0001",
+            state: "running",
+            status: "Up 2 hours (healthy)",
+        }),
+        ContainerItem.new(ContainerFields {
+            id: id_c,
+            name: "prod-alpha-0002",
+            state: "running",
+            status: "Up 5 seconds (healthy)",
+        }),
+    ]
+    NavigationState.refresh_with_containers(mut s, rows, replaced)
+    assert s.selected_container.is_none()
+    assert s.inspected_container == .Some(id_b.clone())
+    assert s.inspected_container_missing
+    assert NavigationState.inspected_container_item(s, replaced).is_none()
+    // The filter still hides the old missing row and remains intact on return.
+    NavigationState.handle_key_with_containers(mut s, .Escape, rows, replaced, 10)
+    assert s.inspected_container.is_none()
+    assert s.docker_filter == "0002"
+
+    // Missing ID uses an explicit name fallback key, never a fabricated ID.
+    let no_id: Vec<ContainerItem> = [
+        ContainerItem.new(ContainerFields {
+            id: "",
+            name: "legacy",
+            state: "running",
+            status: "Up 1 minute",
+        }),
+        ContainerItem.new(ContainerFields {
+            id: "",
+            name: "legacy-2",
+            state: "exited",
+            status: "Exited (0)",
+        }),
+    ]
+    assert ContainerItem.key(no_id[0]) == "name:legacy"
+    assert NavigationState.visible_containers(s, no_id).len() == 0
+}
+
+test "overview enter drills down and escape restores focus and history window cycles" {
+    let rows: Vec<ProcessItem> = []
+    let containers: Vec<ContainerItem> = []
+    let s = NavigationState.new()
+    NavigationState.handle_key_with_containers(mut s, .Enter, rows, containers, 10)
+    assert s.view == .System
+    NavigationState.handle_key_with_containers(mut s, .Escape, rows, containers, 10)
+    assert s.view == .Overview && s.focus == 0
+
+    s.focus = 2
+    NavigationState.handle_key_with_containers(mut s, .Enter, rows, containers, 10)
+    assert s.view == .Storage
+    NavigationState.handle_key_with_containers(mut s, .Escape, rows, containers, 10)
+    assert s.view == .Overview && s.focus == 2
+
+    s.focus = 3
+    NavigationState.handle_key_with_containers(mut s, .Enter, rows, containers, 10)
+    assert s.view == .Network
+    NavigationState.handle_key_with_containers(mut s, .Escape, rows, containers, 10)
+    assert s.view == .Overview && s.focus == 3
+
+    s.focus = 4
+    NavigationState.handle_key_with_containers(mut s, .Enter, rows, containers, 10)
+    assert s.view == .Docker
+    NavigationState.handle_key_with_containers(mut s, .Escape, rows, containers, 10)
+    assert s.view == .Overview && s.focus == 4
+
+    assert s.history_window_ns == 0
+    NavigationState.handle_key_with_containers(mut s, .Char(119), rows, containers, 10)
+    assert s.history_window_ns == HISTORY_1M_NS.to_u64()
+    NavigationState.handle_key_with_containers(mut s, .Char(119), rows, containers, 10)
+    assert s.history_window_ns == HISTORY_5M_NS.to_u64()
+    NavigationState.handle_key_with_containers(mut s, .Char(119), rows, containers, 10)
+    assert s.history_window_ns == HISTORY_15M_NS.to_u64()
+    NavigationState.handle_key_with_containers(mut s, .Char(119), rows, containers, 10)
+    assert s.history_window_ns == HISTORY_1M_NS.to_u64()
+}

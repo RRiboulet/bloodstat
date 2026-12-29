@@ -1,0 +1,904 @@
+/// Real Linux /proc host sampling: CPU (aggregate and per-core), load, RAM, swap,
+/// uptime and host identity. Parsing and delta math are pure; collectors only read.
+///
+/// CPU counters sum user through steal once and deliberately ignore the duplicate
+/// guest/guest_nice fields. Idle and iowait are both nonbusy. Missing, reset or
+/// zero-length intervals produce `None` gaps rather than zero activity.
+namespace main
+
+@derive(Copy)
+pub struct HostCpuTimes {
+    pub total: u64
+    pub idle: u64
+    pub iowait: u64
+}
+
+pub struct HostCpuCore {
+    pub name: str
+    pub times: HostCpuTimes
+}
+
+pub struct HostCpuSample {
+    pub aggregate: Option<HostCpuTimes>
+    pub cores: Vec<HostCpuCore>
+}
+
+@derive(Copy)
+pub struct LoadAverages {
+    pub load1: f64
+    pub load5: f64
+    pub load15: f64
+}
+
+@derive(Copy)
+pub struct HostMeminfo {
+    pub mem_total_kb: Option<u64>
+    pub mem_available_kb: Option<u64>
+    pub swap_total_kb: Option<u64>
+    pub swap_free_kb: Option<u64>
+}
+
+pub struct HostRawSample {
+    pub cpu: HostCpuSample
+    pub load: Option<LoadAverages>
+    pub mem: HostMeminfo
+}
+
+/// Probed once at startup; uptime then advances from the monotonic clock.
+pub struct HostIdentity {
+    pub hostname: Option<str>
+    pub kernel: Option<str>
+    pub architecture: Option<str>
+    pub logical_cores: Option<u64>
+}
+
+@derive(Copy)
+pub struct HostUptimeBase {
+    pub sampled_ns: u64
+    pub uptime_s: f64
+}
+
+pub struct HostCoreMetrics {
+    pub name: str
+    pub usage_percent: Option<f64>
+}
+
+pub struct HostMetrics {
+    pub captured_ns: u64
+    pub hostname: Option<str>
+    pub kernel: Option<str>
+    pub architecture: Option<str>
+    pub logical_cores: Option<u64>
+    pub uptime_s: Option<f64>
+    pub load1: Option<f64>
+    pub load5: Option<f64>
+    pub load15: Option<f64>
+    pub cpu_usage_percent: Option<f64>
+    pub per_core: Vec<HostCoreMetrics>
+    pub memory_total_bytes: Option<u64>
+    pub memory_available_bytes: Option<u64>
+    pub memory_used_bytes: Option<u64>
+    pub swap_total_bytes: Option<u64>
+    pub swap_free_bytes: Option<u64>
+    pub swap_used_bytes: Option<u64>
+}
+
+priv fn host_parse_u64(s: str) -> Option<u64> {
+    try {
+        .Some(std.num.parse_u64(s)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow {} => .None,
+    }
+}
+
+priv fn host_parse_nonneg_f64(s: str) -> Option<f64> {
+    let v = try {
+        std.num.parse_f64(s)?
+    } catch {
+        std.Malformed { .. } => return .None,
+    }
+    if !std.f64.is_finite(v) || v < 0.0 {
+        return .None
+    }
+    .Some(v)
+}
+
+priv fn host_safe_add(a: u64, b: u64) -> Option<u64> {
+    if a > std.u64.MAX - b {
+        return .None
+    }
+    .Some(a + b)
+}
+
+priv fn host_is_core_label(label: str) -> bool {
+    if !label.starts_with("cpu") || label.len() <= 3 {
+        return false
+    }
+    let i = 3
+    while i < label.len() {
+        let b = label.byte(i)
+        if b < 48 || b > 57 {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn host_parse_cpu_fields(fields: Vec<str>) -> Option<HostCpuTimes> {
+    // fields[0] is "cpu"/"cpuN"; indexes 1..8 are user..steal once. guest and
+    // guest_nice (indexes 9,10) duplicate user/nice and are excluded.
+    if fields.len() < 5 {
+        return .None
+    }
+    let count = std.num.min(fields.len() - 1, 8)
+    let total = 0
+    let i = 0
+    while i < count {
+        let v = host_parse_u64(fields[i + 1])?
+        total = host_safe_add(total, v)?
+        i += 1
+    }
+    let idle = host_parse_u64(fields[4])?
+    let iowait = if fields.len() > 5 {
+        host_parse_u64(fields[5])?
+    } else {
+        0
+    }
+    .Some(HostCpuTimes { total: total, idle: idle, iowait: iowait })
+}
+
+pub fn parse_host_cpu_stat(text: str) -> HostCpuSample {
+    let aggregate: Option<HostCpuTimes> = .None
+    let cores: Vec<HostCpuCore> = []
+    for line in text.lines() {
+        let fields = line.split_whitespace()
+        if fields.is_empty() {
+            continue
+        }
+        let label = fields[0]
+        if label == "cpu" {
+            if aggregate.is_none() {
+                aggregate = host_parse_cpu_fields(fields)
+            }
+        } else if host_is_core_label(label) {
+            if host_parse_cpu_fields(fields) is .Some(times) {
+                cores.push(HostCpuCore { name: label.clone(), times: times })
+            }
+        }
+    }
+    HostCpuSample { aggregate: aggregate, cores: cores }
+}
+
+pub fn cpu_usage_delta(before: HostCpuTimes, after: HostCpuTimes, elapsed_ns: u64) -> Option<f64> {
+    if elapsed_ns == 0 {
+        return .None
+    }
+    if after.total <= before.total {
+        return .None
+    }
+    if after.idle < before.idle || after.iowait < before.iowait {
+        return .None
+    }
+    let dt = after.total - before.total
+    let idle_delta = after.idle - before.idle
+    let iowait_delta = after.iowait - before.iowait
+    let nonbusy = host_safe_add(idle_delta, iowait_delta)?
+    if nonbusy > dt {
+        return .None
+    }
+    let busy = dt - nonbusy
+    let pct = (busy.to_f64() * 100.0) / dt.to_f64()
+    .Some(std.num.clamp(pct, 0.0, 100.0))
+}
+
+pub fn parse_host_loadavg(text: str) -> Option<LoadAverages> {
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            continue
+        }
+        let fields = line.split_whitespace()
+        if fields.len() < 3 {
+            return .None
+        }
+        let load1 = host_parse_nonneg_f64(fields[0])?
+        let load5 = host_parse_nonneg_f64(fields[1])?
+        let load15 = host_parse_nonneg_f64(fields[2])?
+        return .Some(LoadAverages { load1: load1, load5: load5, load15: load15 })
+    }
+    .None
+}
+
+pub fn parse_host_meminfo(text: str) -> HostMeminfo {
+    let mem_total: Option<u64> = .None
+    let mem_available: Option<u64> = .None
+    let swap_total: Option<u64> = .None
+    let swap_free: Option<u64> = .None
+    for line in text.lines() {
+        let fields = line.split_whitespace()
+        if fields.len() >= 2 {
+            if fields[0] == "MemTotal:" {
+                mem_total = host_parse_u64(fields[1])
+            } else if fields[0] == "MemAvailable:" {
+                mem_available = host_parse_u64(fields[1])
+            } else if fields[0] == "SwapTotal:" {
+                swap_total = host_parse_u64(fields[1])
+            } else if fields[0] == "SwapFree:" {
+                swap_free = host_parse_u64(fields[1])
+            }
+        }
+    }
+    HostMeminfo {
+        mem_total_kb: mem_total,
+        mem_available_kb: mem_available,
+        swap_total_kb: swap_total,
+        swap_free_kb: swap_free,
+    }
+}
+
+pub fn parse_host_uptime(text: str) -> Option<f64> {
+    let fields = text.split_whitespace()
+    if fields.is_empty() {
+        return .None
+    }
+    host_parse_nonneg_f64(fields[0])
+}
+
+priv fn host_read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+pub fn read_host_raw() -> HostRawSample needs { std.sys.Fs } {
+    let stat_text = host_read_text_opt("/proc/stat") ?? ""
+    let load_text = host_read_text_opt("/proc/loadavg") ?? ""
+    let mem_text = host_read_text_opt("/proc/meminfo") ?? ""
+    HostRawSample {
+        cpu: parse_host_cpu_stat(stat_text),
+        load: parse_host_loadavg(load_text),
+        mem: parse_host_meminfo(mem_text),
+    }
+}
+
+priv fn host_clean_identity_text(raw: str) -> Option<str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return Option.None
+    }
+    Option.Some(trimmed.clone())
+}
+
+pub fn probe_host_identity() -> HostIdentity needs { std.sys.Env, std.sys.Fs } {
+    let hostname_opt: Option<str> = try {
+        .Some(std.sys.Env.hostname()?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let hostname: Option<str> = match hostname_opt {
+        .Some(raw) => host_clean_identity_text(raw),
+        .None => Option.None,
+    }
+    let kernel: Option<str> = match host_read_text_opt("/proc/sys/kernel/osrelease") {
+        .Some(raw) => host_clean_identity_text(raw),
+        .None => Option.None,
+    }
+    let architecture: Option<str> = match std.os.uname_arch() {
+        .Some(.X86_64) => .Some("x86_64"),
+        .Some(.Aarch64) => .Some("aarch64"),
+        .None => .None,
+    }
+    let logical_cores: Option<u64> = match host_read_text_opt("/proc/stat") {
+        .Some(stat_text) => {
+            let count = parse_host_cpu_stat(stat_text).cores.len()
+            if count > 0 { .Some(count) } else { .None }
+        },
+        .None => .None,
+    }
+    HostIdentity {
+        hostname: hostname,
+        kernel: kernel,
+        architecture: architecture,
+        logical_cores: logical_cores,
+    }
+}
+
+pub fn read_host_uptime_base(now_ns: u64) -> Option<HostUptimeBase> needs { std.sys.Fs } {
+    let text = host_read_text_opt("/proc/uptime") ?? ""
+    let uptime_s = parse_host_uptime(text)?
+    .Some(HostUptimeBase { sampled_ns: now_ns, uptime_s: uptime_s })
+}
+
+pub fn advance_host_uptime(base: HostUptimeBase, now_ns: u64) -> Option<f64> {
+    if now_ns < base.sampled_ns {
+        return .None
+    }
+    if !std.f64.is_finite(base.uptime_s) || base.uptime_s < 0.0 {
+        return .None
+    }
+    let elapsed = (now_ns - base.sampled_ns).to_f64() / 1_000_000_000.0
+    .Some(base.uptime_s + elapsed)
+}
+
+priv fn host_core_usage(before: HostRawSample, core: HostCpuCore, elapsed_ns: u64) -> Option<f64> {
+    for old in before.cpu.cores {
+        if old.name == core.name {
+            return cpu_usage_delta(old.times, core.times, elapsed_ns)
+        }
+    }
+    .None
+}
+
+priv fn host_kb_bytes(kb: u64) -> Option<u64> {
+    if kb > std.u64.MAX / 1024 {
+        return .None
+    }
+    .Some(kb * 1024)
+}
+
+pub fn host_delta(
+    prev: Option<HostRawSample>,
+    curr: HostRawSample,
+    elapsed_ns: u64,
+    identity: HostIdentity,
+    uptime_base: Option<HostUptimeBase>,
+    captured_ns: u64
+) -> HostMetrics {
+    let cpu_usage: Option<f64> = match prev {
+        .Some(before) => match (before.cpu.aggregate, curr.cpu.aggregate) {
+            (.Some(a), .Some(b)) => cpu_usage_delta(a, b, elapsed_ns),
+            _ => .None,
+        },
+        .None => .None,
+    }
+    let per_core: Vec<HostCoreMetrics> = []
+    for core in curr.cpu.cores {
+        let usage: Option<f64> = match prev {
+            .Some(before) => host_core_usage(before, core, elapsed_ns),
+            .None => .None,
+        }
+        per_core.push(HostCoreMetrics { name: core.name.clone(), usage_percent: usage })
+    }
+
+    let load1: Option<f64> = match curr.load {
+        .Some(l) => .Some(l.load1),
+        .None => .None,
+    }
+    let load5: Option<f64> = match curr.load {
+        .Some(l) => .Some(l.load5),
+        .None => .None,
+    }
+    let load15: Option<f64> = match curr.load {
+        .Some(l) => .Some(l.load15),
+        .None => .None,
+    }
+
+    let mem_total_kb: Option<u64> = match curr.mem.mem_total_kb {
+        .Some(kb) if kb > 0 => .Some(kb),
+        _ => .None,
+    }
+    let memory_total_bytes: Option<u64> = match mem_total_kb {
+        .Some(kb) => host_kb_bytes(kb),
+        .None => .None,
+    }
+    let memory_available_bytes: Option<u64> = match (mem_total_kb, curr.mem.mem_available_kb) {
+        (.Some(total), .Some(available)) => host_kb_bytes(std.num.min(available, total)),
+        _ => .None,
+    }
+    let memory_used_bytes: Option<u64> = match (memory_total_bytes, memory_available_bytes) {
+        (.Some(total), .Some(available)) => {
+            if available <= total { .Some(total - available) } else { .None }
+        },
+        _ => .None,
+    }
+
+    let swap_total_bytes: Option<u64> = match curr.mem.swap_total_kb {
+        .Some(kb) => host_kb_bytes(kb),
+        .None => .None,
+    }
+    let swap_free_bytes: Option<u64> = match (curr.mem.swap_total_kb, curr.mem.swap_free_kb) {
+        (.Some(total), .Some(free)) => host_kb_bytes(std.num.min(free, total)),
+        _ => .None,
+    }
+    let swap_used_bytes: Option<u64> = match (swap_total_bytes, swap_free_bytes) {
+        (.Some(total), .Some(free)) => {
+            if free <= total { .Some(total - free) } else { .None }
+        },
+        _ => .None,
+    }
+
+    let uptime_s: Option<f64> = match uptime_base {
+        .Some(base) => advance_host_uptime(base, captured_ns),
+        .None => .None,
+    }
+    let logical_cores: Option<u64> = match identity.logical_cores {
+        .Some(n) => .Some(n),
+        .None => if per_core.is_empty() { .None } else { .Some(per_core.len()) },
+    }
+
+    HostMetrics {
+        captured_ns: captured_ns,
+        hostname: identity.hostname.clone(),
+        kernel: identity.kernel.clone(),
+        architecture: identity.architecture.clone(),
+        logical_cores: logical_cores,
+        uptime_s: uptime_s,
+        load1: load1,
+        load5: load5,
+        load15: load15,
+        cpu_usage_percent: cpu_usage,
+        per_core: per_core,
+        memory_total_bytes: memory_total_bytes,
+        memory_available_bytes: memory_available_bytes,
+        memory_used_bytes: memory_used_bytes,
+        swap_total_bytes: swap_total_bytes,
+        swap_free_bytes: swap_free_bytes,
+        swap_used_bytes: swap_used_bytes,
+    }
+}
+
+pub fn host_memory_used_percent(m: HostMetrics) -> Option<f64> {
+    let .Some(total) = m.memory_total_bytes else { return .None }
+    let .Some(used) = m.memory_used_bytes else { return .None }
+    if total == 0 {
+        return .None
+    }
+    .Some(std.num.clamp((used.to_f64() * 100.0) / total.to_f64(), 0.0, 100.0))
+}
+
+pub fn host_memory_available_percent(m: HostMetrics) -> Option<f64> {
+    let .Some(total) = m.memory_total_bytes else { return .None }
+    let .Some(available) = m.memory_available_bytes else { return .None }
+    if total == 0 {
+        return .None
+    }
+    .Some(std.num.clamp((available.to_f64() * 100.0) / total.to_f64(), 0.0, 100.0))
+}
+
+pub fn host_swap_used_percent(m: HostMetrics) -> Option<f64> {
+    let .Some(total) = m.swap_total_bytes else { return .None }
+    let .Some(used) = m.swap_used_bytes else { return .None }
+    if total == 0 {
+        return .None
+    }
+    .Some(std.num.clamp((used.to_f64() * 100.0) / total.to_f64(), 0.0, 100.0))
+}
+
+pub fn collect_host_once(sample_ns: i64) -> HostMetrics needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let identity = probe_host_identity()
+    let boot_now = std.sys.Clock.now()
+    let uptime_base = read_host_uptime_base(boot_now)
+    let first = read_host_raw()
+    let first_at = std.sys.Clock.now()
+    if sample_ns > 0 {
+        std.sys.Clock.sleep(std.time.Duration { ns: sample_ns })
+    }
+    let now = std.sys.Clock.now()
+    let second = read_host_raw()
+    let elapsed = if now > first_at { now - first_at } else { 0 }
+    host_delta(.Some(first), second, elapsed, identity, uptime_base, now)
+}
+
+priv fn host_fmt_bytes(bytes: u64) -> str {
+    let v = bytes.to_f64()
+    if bytes >= 1_073_741_824 {
+        "${std.text.fmt_f64_fixed(v / 1_073_741_824.0, 1)}GiB"
+    } else if bytes >= 1_048_576 {
+        "${std.text.fmt_f64_fixed(v / 1_048_576.0, 1)}MiB"
+    } else if bytes >= 1024 {
+        "${std.text.fmt_f64_fixed(v / 1024.0, 1)}KiB"
+    } else {
+        "${bytes}B"
+    }
+}
+
+pub fn fmt_host_uptime(seconds: f64) -> str {
+    if !std.f64.is_finite(seconds) || seconds < 0.0 || seconds > 9_000_000_000_000.0 {
+        return "n/a"
+    }
+    let total = seconds.to_u64()
+    let days = total / 86_400
+    let hours = (total % 86_400) / 3600
+    let minutes = (total % 3600) / 60
+    let secs = total % 60
+    if days > 0 {
+        "${days}d ${hours}h ${minutes}m"
+    } else if hours > 0 {
+        "${hours}h ${minutes}m ${secs}s"
+    } else if minutes > 0 {
+        "${minutes}m ${secs}s"
+    } else {
+        "${secs}s"
+    }
+}
+
+priv fn host_opt_text(value: Option<str>, fallback: str) -> str {
+    match value {
+        .Some(text) => sanitize(text),
+        .None => fallback.clone(),
+    }
+}
+
+priv fn host_fmt_pct(value: Option<f64>) -> str {
+    let .Some(pct) = value else { return "n/a" }
+    if !std.f64.is_finite(pct) || pct < 0.0 {
+        return "n/a"
+    }
+    "${std.text.fmt_f64_fixed(pct, 1)}%"
+}
+
+priv fn host_fmt_load(value: Option<f64>) -> str {
+    let .Some(load) = value else { return "n/a" }
+    if !std.f64.is_finite(load) || load < 0.0 {
+        return "n/a"
+    }
+    std.text.fmt_f64_fixed(load, 2)
+}
+
+priv fn host_push_line(mut out: str, line: str, width: u64) {
+    let w = if width == 0 { 1 } else { width }
+    out.push(truncate_cells(line, w))
+    out.push("\n")
+}
+
+pub fn render_host_report(m: HostMetrics, width: u64) -> str {
+    let out = ""
+    let hostname = host_opt_text(m.hostname, "unavailable")
+    let kernel = host_opt_text(m.kernel, "unavailable")
+    let arch = host_opt_text(m.architecture, "unavailable")
+    let cores_text = match m.logical_cores {
+        .Some(n) => "${n} cores",
+        .None => "cores n/a",
+    }
+    let uptime_text = match m.uptime_s {
+        .Some(s) => fmt_host_uptime(s),
+        .None => "n/a",
+    }
+    host_push_line(
+        mut out,
+        "System  ${hostname}  ${kernel}  ${arch}  ${cores_text}  up ${uptime_text}",
+        width
+    )
+    host_push_line(
+        mut out,
+        "Load    1m ${host_fmt_load(m.load1)}  5m ${host_fmt_load(m.load5)}  15m ${host_fmt_load(m.load15)}",
+        width
+    )
+    match m.cpu_usage_percent {
+        .Some(_) => host_push_line(mut out, "CPU     ${host_fmt_pct(m.cpu_usage_percent)}", width),
+        .None => host_push_line(mut out, "CPU     unavailable", width),
+    }
+    if m.per_core.is_empty() {
+        host_push_line(mut out, "Cores   unavailable", width)
+    } else {
+        let first = true
+        for core in m.per_core {
+            let prefix = if first { "Cores   " } else { "        " }
+            first = false
+            let name = sanitize(core.name)
+            host_push_line(mut out, "${prefix}${name} ${host_fmt_pct(core.usage_percent)}", width)
+        }
+    }
+    match (m.memory_total_bytes, m.memory_used_bytes, m.memory_available_bytes) {
+        (.Some(total), .Some(used), .Some(available)) => {
+            let pct = host_memory_used_percent(m)
+            host_push_line(
+                mut out,
+                "Memory  ${host_fmt_bytes(used)} used / ${host_fmt_bytes(total)} total, ${host_fmt_bytes(available)} available (${host_fmt_pct(pct)})",
+                width
+            )
+        },
+        (.Some(total), _, _) => {
+            host_push_line(
+                mut out,
+                "Memory  ${host_fmt_bytes(total)} total, usage unavailable",
+                width
+            )
+        },
+        _ => host_push_line(mut out, "Memory  unavailable", width),
+    }
+    match (m.swap_total_bytes, m.swap_free_bytes, m.swap_used_bytes) {
+        (.Some(total), .Some(free), .Some(used)) => {
+            if total == 0 {
+                host_push_line(mut out, "Swap    none (0B)", width)
+            } else {
+                let pct = host_swap_used_percent(m)
+                host_push_line(
+                    mut out,
+                    "Swap    ${host_fmt_bytes(used)} used / ${host_fmt_bytes(total)} total, ${host_fmt_bytes(free)} free (${host_fmt_pct(pct)})",
+                    width
+                )
+            }
+        },
+        (.Some(total), _, _) => {
+            host_push_line(
+                mut out,
+                "Swap    ${host_fmt_bytes(total)} total, usage unavailable",
+                width
+            )
+        },
+        _ => host_push_line(mut out, "Swap    unavailable", width),
+    }
+    out
+}
+
+priv fn empty_host_raw_sample() -> HostRawSample {
+    HostRawSample {
+        cpu: HostCpuSample { aggregate: .None, cores: [] },
+        load: .None,
+        mem: HostMeminfo {
+            mem_total_kb: .None,
+            mem_available_kb: .None,
+            swap_total_kb: .None,
+            swap_free_kb: .None,
+        },
+    }
+}
+
+test "M2 CPU delta counts idle and iowait as nonbusy and guest once" {
+    let before = HostCpuTimes { total: 1000, idle: 600, iowait: 100 }
+    let after = HostCpuTimes { total: 1100, idle: 660, iowait: 110 }
+    assert cpu_usage_delta(before, after, 2_000_000_000) == .Some(30.0)
+
+    let text = "cpu  10 2 3 40 5 6 7 8 99 88\ncpu0 5 1 1 20 2 3 3 4 50 60\ncpu1 5 1 2 20 3 3 4 4 49 28\nintr 1\n"
+    let sample = parse_host_cpu_stat(text)
+    let .Some(agg) = sample.aggregate else { assert false }
+    assert agg.total == 81
+    assert agg.idle == 40
+    assert agg.iowait == 5
+    assert sample.cores.len() == 2
+    assert sample.cores[0].name == "cpu0"
+    assert sample.cores[0].times.total == 39
+    assert sample.cores[1].name == "cpu1"
+}
+
+test "CPU delta rejects resets, zero intervals, missing fields and invalid totals" {
+    let base = HostCpuTimes { total: 100, idle: 60, iowait: 10 }
+    assert cpu_usage_delta(base, HostCpuTimes { total: 100, idle: 60, iowait: 10 }, 2_000_000_000).is_none()
+    assert cpu_usage_delta(base, HostCpuTimes { total: 90, idle: 50, iowait: 10 }, 2_000_000_000).is_none()
+    assert cpu_usage_delta(base, HostCpuTimes { total: 200, idle: 70, iowait: 10 }, 0).is_none()
+    assert cpu_usage_delta(base, HostCpuTimes { total: 200, idle: 50, iowait: 10 }, 2_000_000_000).is_none()
+    assert cpu_usage_delta(base, HostCpuTimes { total: 120, idle: 80, iowait: 50 }, 2_000_000_000).is_none()
+    assert cpu_usage_delta(base, HostCpuTimes { total: 200, idle: 150, iowait: 20 }, 2_000_000_000) == .Some(0.0)
+    assert cpu_usage_delta(base, HostCpuTimes { total: 200, idle: 60, iowait: 10 }, 2_000_000_000) == .Some(100.0)
+
+    assert parse_host_cpu_stat("cpu0 1 2 3 4\n").aggregate.is_none()
+    assert parse_host_cpu_stat("cpu 1 2 3\nmouth\n").aggregate.is_none()
+    assert parse_host_cpu_stat("cpu 1 x 3 4 5\n").aggregate.is_none()
+    let partial = parse_host_cpu_stat("cpu 10 0 5 100\n")
+    let .Some(t) = partial.aggregate else { assert false }
+    assert t.total == 115 && t.idle == 100 && t.iowait == 0
+}
+
+test "per-core hotplug and rollback produce gaps instead of stale or zero values" {
+    let prev = HostRawSample {
+        cpu: HostCpuSample {
+            aggregate: .Some(HostCpuTimes { total: 200, idle: 100, iowait: 20 }),
+            cores: [
+                HostCpuCore { name: "cpu0", times: HostCpuTimes { total: 100, idle: 50, iowait: 10 } },
+                HostCpuCore { name: "cpu1", times: HostCpuTimes { total: 100, idle: 50, iowait: 10 } },
+            ],
+        },
+        load: .None,
+        mem: HostMeminfo {
+            mem_total_kb: .None,
+            mem_available_kb: .None,
+            swap_total_kb: .None,
+            swap_free_kb: .None,
+        },
+    }
+    let curr = HostRawSample {
+        cpu: HostCpuSample {
+            aggregate: .Some(HostCpuTimes { total: 300, idle: 160, iowait: 30 }),
+            cores: [
+                HostCpuCore { name: "cpu0", times: HostCpuTimes { total: 200, idle: 100, iowait: 20 } },
+                HostCpuCore { name: "cpu2", times: HostCpuTimes { total: 50, idle: 20, iowait: 5 } },
+            ],
+        },
+        load: .None,
+        mem: HostMeminfo {
+            mem_total_kb: .None,
+            mem_available_kb: .None,
+            swap_total_kb: .None,
+            swap_free_kb: .None,
+        },
+    }
+    let identity = HostIdentity {
+        hostname: .Some("host"),
+        kernel: .Some("6.0"),
+        architecture: .Some("x86_64"),
+        logical_cores: .Some(2),
+    }
+    let metrics = host_delta(.Some(prev), curr, 2_000_000_000, identity, .None, 10_000_000_000)
+    // Aggregate busy = (100 - 60 - 10) / 100.
+    assert metrics.cpu_usage_percent == .Some(30.0)
+    assert metrics.per_core.len() == 2
+    assert metrics.per_core[0].name == "cpu0"
+    assert metrics.per_core[0].usage_percent == .Some(40.0)
+    assert metrics.per_core[1].name == "cpu2"
+    assert metrics.per_core[1].usage_percent.is_none()
+    assert metrics.load1.is_none() && metrics.memory_total_bytes.is_none()
+
+    let missing = host_delta(.None, empty_host_raw_sample(), 2_000_000_000, identity, .None, 10)
+    assert missing.cpu_usage_percent.is_none()
+    assert missing.per_core.is_empty()
+    assert missing.hostname == .Some("host")
+}
+
+test "loadavg, meminfo, swap and uptime parsers keep missing distinct from zero" {
+    let load = parse_host_loadavg("0.08 0.03 0.01 1/234 5678\n")
+    let .Some(l) = load else { assert false }
+    assert l.load1 == 0.08 && l.load5 == 0.03 && l.load15 == 0.01
+    assert parse_host_loadavg("0.08 nan 0.01").is_none()
+    assert parse_host_loadavg("0.08 0.03").is_none()
+
+    let mem = parse_host_meminfo(
+        "MemTotal:       16000 kB\nMemFree:         1000 kB\nMemAvailable:    4000 kB\nSwapTotal:       2000 kB\nSwapFree:         500 kB\n"
+    )
+    let curr = HostRawSample {
+        cpu: HostCpuSample { aggregate: .None, cores: [] },
+        load: load,
+        mem: mem,
+    }
+    let identity = HostIdentity { hostname: .None, kernel: .None, architecture: .None, logical_cores: .None }
+    let base = HostUptimeBase { sampled_ns: 5_000_000_000, uptime_s: 100.5 }
+    let m = host_delta(.None, curr, 0, identity, .Some(base), 7_500_000_000)
+    assert m.memory_total_bytes == .Some(16_384_000)
+    assert m.memory_available_bytes == .Some(4_096_000)
+    assert m.memory_used_bytes == .Some(12_288_000)
+    assert m.swap_total_bytes == .Some(2_048_000)
+    assert m.swap_free_bytes == .Some(512_000)
+    assert m.swap_used_bytes == .Some(1_536_000)
+    assert host_memory_used_percent(m) == .Some(75.0)
+    assert host_memory_available_percent(m) == .Some(25.0)
+    assert host_swap_used_percent(m) == .Some(75.0)
+    assert m.uptime_s == .Some(103.0)
+    assert advance_host_uptime(base, 4_000_000_000).is_none()
+    assert parse_host_uptime("123.25 456.00\n") == .Some(123.25)
+    assert parse_host_uptime("bogus 1").is_none()
+
+    let no_swap = parse_host_meminfo("MemTotal: 1000 kB\nMemAvailable: 500 kB\nSwapTotal: 0 kB\nSwapFree: 0 kB\n")
+    let ns = HostRawSample {
+        cpu: HostCpuSample { aggregate: .None, cores: [] },
+        load: .None,
+        mem: no_swap,
+    }
+    let ns_metrics = host_delta(.None, ns, 0, identity, .None, 1)
+    assert ns_metrics.swap_total_bytes == .Some(0)
+    assert ns_metrics.swap_free_bytes == .Some(0)
+    assert ns_metrics.swap_used_bytes == .Some(0)
+    assert host_swap_used_percent(ns_metrics).is_none()
+
+    let missing_avail = parse_host_meminfo("MemTotal: 1000 kB\nSwapTotal: 0 kB\nSwapFree: 0 kB\n")
+    let ma = HostRawSample {
+        cpu: HostCpuSample { aggregate: .None, cores: [] },
+        load: .None,
+        mem: missing_avail,
+    }
+    let ma_metrics = host_delta(.None, ma, 0, identity, .None, 1)
+    assert ma_metrics.memory_total_bytes == .Some(1_024_000)
+    assert ma_metrics.memory_available_bytes.is_none()
+    assert ma_metrics.memory_used_bytes.is_none()
+    assert ma_metrics.memory_total_bytes != .Some(0)
+}
+
+test "real /proc paths feed host collectors and identity probes" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proc/sys/kernel")?
+        std.sys.write_text("/proc/stat", "cpu  100 0 0 100 0 0 0 0 0 0\ncpu0 50 0 0 50 0 0 0 0 0 0\ncpu1 50 0 0 50 0 0 0 0 0 0\n")?
+        std.sys.write_text("/proc/loadavg", "1.50 1.00 0.50 1/1 1\n")?
+        std.sys.write_text("/proc/meminfo", "MemTotal: 2000 kB\nMemAvailable: 500 kB\nSwapTotal: 1000 kB\nSwapFree: 750 kB\n")?
+        std.sys.write_text("/proc/uptime", "42.5 100.0\n")?
+        std.sys.write_text("/proc/sys/kernel/osrelease", "6.8.0-test\n")?
+        let raw = read_host_raw()
+        let .Some(aggregate) = raw.cpu.aggregate else { assert false }
+        assert aggregate.total == 200 && raw.cpu.cores.len() == 2
+        let .Some(load) = raw.load else { assert false }
+        assert load.load1 == 1.5
+        assert raw.mem.mem_total_kb == .Some(2000)
+        let base = read_host_uptime_base(1_000_000_000) ?? HostUptimeBase { sampled_ns: 0, uptime_s: -1.0 }
+        assert base.uptime_s == 42.5
+        assert base.sampled_ns == 1_000_000_000
+    }
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set_hostname("test-host")
+        std.sys.Fs.make_dir_all("/proc/sys/kernel")?
+        std.sys.write_text("/proc/stat", "cpu 1 0 0 1 0 0 0 0 0 0\ncpu0 1 0 0 1 0 0 0 0 0 0\ncpu1 0 0 0 0 0 0 0 0 0 0\n")?
+        std.sys.write_text("/proc/sys/kernel/osrelease", "6.8.0-test\n")?
+        let id = probe_host_identity()
+        assert id.hostname == .Some("test-host")
+        assert id.kernel == .Some("6.8.0-test")
+        assert id.logical_cores == .Some(2)
+    }
+}
+
+test "live Linux /proc host sample is present and advances uptime" {
+    provide { std.sys.Host } {
+        let raw = read_host_raw()
+        let .Some(total_kb) = raw.mem.mem_total_kb else { assert false }
+        assert total_kb > 0
+        assert raw.cpu.aggregate.is_some()
+        assert raw.load.is_some()
+        let base = read_host_uptime_base(1_000_000_000)
+        let .Some(uptime) = base else { assert false }
+        assert uptime.uptime_s > 0.0
+        assert advance_host_uptime(uptime, 2_500_000_000) == .Some(uptime.uptime_s + 1.5)
+        let identity = probe_host_identity()
+        assert identity.hostname.is_some()
+        assert identity.kernel.is_some()
+        assert identity.architecture.is_some()
+        assert identity.logical_cores.is_some()
+    }
+}
+
+test "plain host report is safe, bounded and distinguishes gaps from zero" {
+    let e = std.text.from_scalar(27)
+    let m = HostMetrics {
+        captured_ns: 1,
+        hostname: .Some("host${e}[31m"),
+        kernel: .Some("6.8"),
+        architecture: .Some("x86_64"),
+        logical_cores: .Some(2),
+        uptime_s: .Some(90_061.0),
+        load1: .Some(0.5),
+        load5: .Some(0.25),
+        load15: .Some(0.1),
+        cpu_usage_percent: .Some(30.0),
+        per_core: [
+            HostCoreMetrics { name: "cpu0", usage_percent: .Some(30.0) },
+            HostCoreMetrics { name: "cpu1", usage_percent: .None },
+        ],
+        memory_total_bytes: .Some(4_294_967_296),
+        memory_available_bytes: .Some(1_073_741_824),
+        memory_used_bytes: .Some(3_221_225_472),
+        swap_total_bytes: .Some(0),
+        swap_free_bytes: .Some(0),
+        swap_used_bytes: .Some(0),
+    }
+    let text = render_host_report(m, 80)
+    assert !text.contains(e)
+    assert text.contains("host")
+    assert text.contains("6.8  x86_64  2 cores")
+    assert text.contains("1d 1h 1m")
+    assert text.contains("30.0%")
+    assert text.contains("cpu1 n/a")
+    assert text.contains("3.0GiB used / 4.0GiB total")
+    assert text.contains("75.0%")
+    assert text.contains("Swap    none (0B)")
+    for line in text.lines() {
+        assert display_width(line) <= 80
+    }
+
+    let missing = HostMetrics {
+        captured_ns: 2,
+        hostname: .None,
+        kernel: .None,
+        architecture: .None,
+        logical_cores: .None,
+        uptime_s: .None,
+        load1: .None,
+        load5: .None,
+        load15: .None,
+        cpu_usage_percent: .None,
+        per_core: [],
+        memory_total_bytes: .Some(1_000),
+        memory_available_bytes: .None,
+        memory_used_bytes: .None,
+        swap_total_bytes: .None,
+        swap_free_bytes: .None,
+        swap_used_bytes: .None,
+    }
+    let missing_text = render_host_report(missing, 40)
+    assert missing_text.contains("CPU     unavailable")
+    assert missing_text.contains("Cores   unavailable")
+    assert missing_text.contains("Memory  1000B total, usage unavailable")
+    assert missing_text.contains("Swap    unavailable")
+    assert !missing_text.contains("0.0%")
+    for line in missing_text.lines() {
+        assert display_width(line) <= 40
+    }
+}

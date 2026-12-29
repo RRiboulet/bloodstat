@@ -1,0 +1,286 @@
+/// Pure parsers and calculations for raw Linux and Docker source text.
+namespace main
+
+@derive(Copy)
+pub struct CpuTimes {
+    pub total: u64
+    pub idle: u64
+}
+
+@derive(Copy)
+pub struct CpuSnap {
+    pub times: Option<CpuTimes>
+    pub cores: u64
+}
+
+@derive(Copy)
+pub struct MemInfo {
+    pub total_kb: u64
+    pub available_kb: u64
+}
+
+@derive(Copy)
+pub struct DiskInfo {
+    pub total_kb: u64
+    pub used_kb: u64
+    pub available_kb: u64
+}
+
+pub struct ProcInfo {
+    pub pid: u64
+    pub rss_kb: u64
+    pub name: str
+}
+
+pub struct Container {
+    pub name: str
+    pub status: str
+}
+
+@derive(Copy)
+pub struct DockerData {
+    pub available: bool
+    pub containers_present: bool
+}
+
+priv fn parse_u64_opt(s: str) -> Option<u64> {
+    try {
+        .Some(std.num.parse_u64(s)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow {} => .None,
+    }
+}
+
+priv fn parse_cpu_stat(text: str) -> CpuSnap {
+    let times: Option<CpuTimes> = .None
+    let cores: u64 = 0
+    for line in text.lines() {
+        if line.starts_with("cpu") {
+            let fields = line.split_whitespace()
+            if fields.len() > 0 {
+                if fields[0] == "cpu" {
+                    if times.is_none() {
+                        times = parse_cpu_fields(fields)
+                    }
+                } else {
+                    cores += 1
+                }
+            }
+        }
+    }
+    CpuSnap { times: times, cores: cores }
+}
+
+priv fn parse_cpu_fields(fields: Vec<str>) -> Option<CpuTimes> {
+    if fields.len() < 5 {
+        return .None
+    }
+    let count = std.num.min(fields.len(), 9)
+    let total = 0
+    for i in 1..count {
+        let v = parse_u64_opt(fields[i])?
+        total += v
+    }
+    let idle = parse_u64_opt(fields[4])?
+    let iowait = if fields.len() > 5 {
+        parse_u64_opt(fields[5])?
+    } else {
+        0
+    }
+    .Some(CpuTimes { total: total, idle: idle + iowait })
+}
+
+priv fn cpu_usage_pct(before: Option<CpuTimes>, after: Option<CpuTimes>) -> Option<f64> {
+    let .Some(a) = before else { return .None }
+    let .Some(b) = after else { return .None }
+    if b.total <= a.total {
+        return .Some(0.0)
+    }
+    let dt = b.total - a.total
+    let idle_delta = if b.idle > a.idle { b.idle - a.idle } else { 0 }
+    let idle = std.num.min(idle_delta, dt)
+    let busy = dt - idle
+    let pct = (busy.to_f64() * 100.0) / dt.to_f64()
+    .Some(std.num.clamp(pct, 0.0, 100.0))
+}
+
+priv fn parse_meminfo(text: str) -> Option<MemInfo> {
+    let total: Option<u64> = .None
+    let available: Option<u64> = .None
+    for line in text.lines() {
+        let fields = line.split_whitespace()
+        if fields.len() >= 2 {
+            if fields[0] == "MemTotal:" {
+                total = parse_u64_opt(fields[1])
+            } else if fields[0] == "MemAvailable:" {
+                available = parse_u64_opt(fields[1])
+            }
+        }
+    }
+    let .Some(t) = total else { return .None }
+    let .Some(a) = available else { return .None }
+    if t == 0 {
+        return .None
+    }
+    let avail = std.num.min(a, t)
+    .Some(MemInfo { total_kb: t, available_kb: avail })
+}
+
+pub fn mem_used_pct(m: MemInfo) -> f64 {
+    if m.total_kb == 0 {
+        return 0.0
+    }
+    let avail = std.num.min(m.available_kb, m.total_kb)
+    let used = m.total_kb - avail
+    std.num.clamp((used.to_f64() * 100.0) / m.total_kb.to_f64(), 0.0, 100.0)
+}
+
+priv fn parse_df(text: str) -> Option<DiskInfo> {
+    for line in text.lines() {
+        let t = line.trim()
+        if !t.is_empty() && !t.starts_with("Filesystem") {
+            let f = t.split_whitespace()
+            if f.len() >= 4 {
+                let total = parse_u64_opt(f[1]) ?? 0
+                let used = parse_u64_opt(f[2]) ?? 0
+                let avail = parse_u64_opt(f[3]) ?? 0
+                if total > 0 {
+                    return .Some(DiskInfo { total_kb: total, used_kb: used, available_kb: avail })
+                }
+            }
+        }
+    }
+    .None
+}
+
+pub fn disk_used_pct(d: DiskInfo) -> f64 {
+    let denom = d.used_kb + d.available_kb
+    if denom == 0 {
+        return 0.0
+    }
+    std.num.clamp((d.used_kb.to_f64() * 100.0) / denom.to_f64(), 0.0, 100.0)
+}
+
+priv fn parse_vm_rss_kb(status: str) -> Option<u64> {
+    for line in status.lines() {
+        if line.starts_with("VmRSS:") {
+            let fields = line.split_whitespace()
+            if fields.len() >= 2 {
+                return parse_u64_opt(fields[1])
+            }
+        }
+    }
+    .None
+}
+
+priv fn rank_processes(mut procs: Vec<ProcInfo>) {
+    procs.sort_by { a, b =>
+        match b.rss_kb.cmp(a.rss_kb) {
+            .Equal => a.pid.cmp(b.pid),
+            o => o,
+        }
+    }
+}
+
+priv fn parse_docker_ps(text: str) -> Vec<Container> {
+    let out: Vec<Container> = []
+    for line in text.lines() {
+        let l = line.trim()
+        if !l.is_empty() {
+            let parts = l.split("\t")
+            if parts.len() >= 2 {
+                let name = sanitize(parts[0].trim())
+                let status = sanitize(parts[1].trim())
+                if !name.is_empty() {
+                    out.push(Container { name: name, status: status })
+                }
+            }
+        }
+    }
+    out
+}
+
+test "parse proc stat aggregate and core count" {
+    let text = "cpu  10 2 3 40 5 6 7 8 9 10\ncpu0 5 1 1 20 2 3 3 4 4 5\ncpu1 5 1 2 20 3 3 4 4 5 5\nintr 1\n"
+    let s = parse_cpu_stat(text)
+    assert s.cores == 2
+    let .Some(t) = s.times else { assert false }
+    assert t.total == 81
+    assert t.idle == 45
+}
+
+test "parse proc stat rejects missing or short aggregate" {
+    assert parse_cpu_stat("cpu0 1 2 3 4\n").times.is_none()
+    assert parse_cpu_stat("cpu 1 2 3\n").times.is_none()
+    assert parse_cpu_stat("cpu 1 x 3 4 5\n").times.is_none()
+}
+
+test "cpu delta metrics ignore idle and clamp edge cases" {
+    let a: Option<CpuTimes> = .Some(CpuTimes { total: 100, idle: 80 })
+    let b: Option<CpuTimes> = .Some(CpuTimes { total: 200, idle: 130 })
+    let pct = cpu_usage_pct(a, b) ?? -1.0
+    assert pct > 49.9 && pct < 50.1
+
+    let a2: Option<CpuTimes> = .Some(CpuTimes { total: 10, idle: 2 })
+    let b2: Option<CpuTimes> = .Some(CpuTimes { total: 20, idle: 7 })
+    let p2 = cpu_usage_pct(a2, b2) ?? -1.0
+    assert p2 == 50.0
+
+    let a3: Option<CpuTimes> = .Some(CpuTimes { total: 10, idle: 2 })
+    let b3: Option<CpuTimes> = .Some(CpuTimes { total: 20, idle: 15 })
+    let p3 = cpu_usage_pct(a3, b3) ?? -1.0
+    assert p3 == 0.0
+
+    let idle_a: Option<CpuTimes> = .Some(CpuTimes { total: 10, idle: 5 })
+    let idle_b: Option<CpuTimes> = .Some(CpuTimes { total: 30, idle: 25 })
+    assert (cpu_usage_pct(idle_a, idle_b) ?? -1.0) == 0.0
+    assert (cpu_usage_pct(a, a) ?? -1.0) == 0.0
+    assert cpu_usage_pct(.None, b).is_none()
+    assert cpu_usage_pct(a, .None).is_none()
+}
+
+test "memory parse uses MemAvailable and derives percent" {
+    let text = "MemTotal:       16000 kB\nMemFree:         1000 kB\nMemAvailable:    4000 kB\nBuffers:          200 kB\n"
+    let m = parse_meminfo(text) ?? MemInfo { total_kb: 0, available_kb: 0 }
+    assert m.total_kb == 16000
+    assert m.available_kb == 4000
+    assert mem_used_pct(m) == 75.0
+    assert parse_meminfo("MemTotal: 16000 kB\n").is_none()
+    assert parse_meminfo("MemTotal: 0 kB\nMemAvailable: 0 kB\n").is_none()
+    let clamped = MemInfo { total_kb: 100, available_kb: 200 }
+    assert mem_used_pct(clamped) == 0.0
+}
+
+test "df parse returns root used and free blocks" {
+    let text = "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/sda1 1000 750 250 75% /\n"
+    let d = parse_df(text) ?? DiskInfo { total_kb: 0, used_kb: 0, available_kb: 0 }
+    assert d.total_kb == 1000 && d.used_kb == 750 && d.available_kb == 250
+    assert disk_used_pct(d) == 75.0
+    assert parse_df("Filesystem 1024-blocks Used Available Capacity Mounted on\n").is_none()
+}
+
+test "rss parser and rank by rss then pid" {
+    assert (parse_vm_rss_kb("Name:\tpython\nVmRSS:\t   2048 kB\n") ?? 0) == 2048
+    assert parse_vm_rss_kb("Name:\tpython\n").is_none()
+
+    let procs: Vec<ProcInfo> = [
+        ProcInfo { pid: 9, rss_kb: 100, name: "a" },
+        ProcInfo { pid: 2, rss_kb: 500, name: "b" },
+        ProcInfo { pid: 7, rss_kb: 100, name: "c" },
+    ]
+    rank_processes(mut procs)
+    assert procs[0].pid == 2
+    assert procs[1].pid == 7
+    assert procs[2].pid == 9
+}
+
+test "docker parse splits tabs and sanitizes names" {
+    let e = std.text.from_scalar(27)
+    let text = "web\tUp 2 hours\nbad${e}[31mname\tUp 3 days (healthy)\n\n"
+    let cs = parse_docker_ps(text)
+    assert cs.len() == 2
+    assert cs[0].name == "web" && cs[0].status == "Up 2 hours"
+    assert cs[1].name == "badname"
+    assert cs[1].status == "Up 3 days (healthy)"
+}
