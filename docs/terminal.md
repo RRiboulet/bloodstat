@@ -61,9 +61,11 @@ Every failure rolls back what earlier stages changed:
 - Poll setup/registration failure after signal setup: close the poller and
   signal watcher, leave the screen, restore raw mode.
 
-`Terminal` is `linear`, so callers must close it, normally with `defer
-Terminal.close(move term)`. `Terminal.close` continues through teardown even if
-one best-effort step fails; it never traps on cleanup errors.
+`Terminal` is `linear`, so callers must close it. The interactive session
+closes it explicitly after the event loop returns and before joining worker
+tasks, so terminal restoration is never delayed by an in-flight Docker helper.
+`Terminal.close` continues through teardown even if one best-effort step fails;
+it never traps on cleanup errors.
 
 `Terminal.poll` returns `.Resize` when stdout dimensions change, `.Signal` for
 watched signals, `.Hangup` on EOF/hangup/read failure, `.Failure` on poll

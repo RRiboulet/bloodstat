@@ -452,53 +452,116 @@ priv fn docker_classify_stderr(stderr: str) -> str {
     "nonzero_exit"
 }
 
-priv fn docker_run(
-    binary: str,
-    args: Vec<str>,
-    env_entries: Vec<str>,
+priv fn docker_io_reason(kind: std.sys.IoKind) -> str {
+    match kind {
+        .TimedOut => "timeout",
+        .NotFound => "cli_missing",
+        .Denied => "permission_denied",
+        _ => "spawn_error",
+    }
+}
+
+priv fn docker_cancelled(cancel: std.sync.Atomic<bool>) -> bool {
+    cancel.load(std.sync.Ordering.Acquire)
+}
+
+/// Polls stdout/stderr in short cancellation-aware slices, aborting the
+/// process group on cancellation, deadline or output cap so shutdown never
+/// waits out an in-flight helper deadline.
+priv fn docker_run_child(
+    move child: std.sys.IoChild,
     deadline_ns: u64,
-    is_context: bool
-) -> DockerExec needs { std.sys.Process } {
-    let cmd = std.sys.command(binary)
-    for arg in args {
-        std.sys.arg(mut cmd, arg)
-    }
-    std.sys.timeout(mut cmd, deadline_ns)
-    cmd.env = .Some(env_entries.clone())
-    let outcome: Option<std.sys.BytesOutput> = try {
-        .Some(std.sys.run_bytes(cmd, DOCKER_OUTPUT_LIMIT_BYTES)?)
-    } catch {
-        std.sys.IoError { kind } => {
-            let reason = match kind {
-                .TimedOut => "timeout",
-                .NotFound => "cli_missing",
-                .Denied => "permission_denied",
-                _ => "spawn_error",
+    is_context: bool,
+    cancel: std.sync.Atomic<bool>
+) -> DockerExec needs { std.sys.Process, std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    let deadline = if deadline_ns > std.u64.MAX - start { std.u64.MAX } else { start + deadline_ns }
+    let out_bytes = std.bytes.Bytes.new()
+    let err_bytes = std.bytes.Bytes.new()
+    let out_done = false
+    let err_done = false
+    let slice_ns: u64 = 10_000_000
+    while true {
+        if docker_cancelled(cancel) {
+            child.abort()
+            return DockerExec { ok: false, reason: "cancelled", output: "" }
+        }
+        if std.sys.Clock.now() >= deadline {
+            child.abort()
+            return DockerExec { ok: false, reason: "timeout", output: "" }
+        }
+        if !out_done {
+            let got_out: Option<u64> = try {
+                Option.Some(child.read_stdout_within(mut out_bytes, slice_ns)?)
+            } catch {
+                std.sys.IoError { kind, .. } => {
+                    if kind is .TimedOut {
+                        Option.None
+                    } else if kind is .Other { code } && code == std.os.EINTR {
+                        child.abort()
+                        return DockerExec { ok: false, reason: "cancelled", output: "" }
+                    } else {
+                        child.abort()
+                        return DockerExec { ok: false, reason: docker_io_reason(kind), output: "" }
+                    }
+                }
             }
-            return DockerExec { ok: false, reason: reason, output: "" }
+            match got_out {
+                .Some(n) => if n == 0u64 { out_done = true },
+                .None => {},
+            }
+        }
+        if out_bytes.len() > DOCKER_OUTPUT_LIMIT_BYTES {
+            child.abort()
+            return DockerExec { ok: false, reason: "output_limit", output: "" }
+        }
+        if docker_cancelled(cancel) {
+            child.abort()
+            return DockerExec { ok: false, reason: "cancelled", output: "" }
+        }
+        if std.sys.Clock.now() >= deadline {
+            child.abort()
+            return DockerExec { ok: false, reason: "timeout", output: "" }
+        }
+        if !err_done {
+            let got_err: Option<u64> = try {
+                Option.Some(child.read_stderr_within(mut err_bytes, slice_ns)?)
+            } catch {
+                std.sys.IoError { kind, .. } => {
+                    if kind is .TimedOut {
+                        Option.None
+                    } else if kind is .Other { code } && code == std.os.EINTR {
+                        child.abort()
+                        return DockerExec { ok: false, reason: "cancelled", output: "" }
+                    } else {
+                        child.abort()
+                        return DockerExec { ok: false, reason: docker_io_reason(kind), output: "" }
+                    }
+                }
+            }
+            match got_err {
+                .Some(n) => if n == 0u64 { err_done = true },
+                .None => {},
+            }
+        }
+        if err_bytes.len() > DOCKER_OUTPUT_LIMIT_BYTES {
+            child.abort()
+            return DockerExec { ok: false, reason: "output_limit", output: "" }
+        }
+        if out_done && err_done {
+            break
         }
     }
-    let .Some(out) = outcome else {
-        return DockerExec { ok: false, reason: "spawn_error", output: "" }
-    }
-    if out.spawn is .Some(err) {
-        let reason = match err.kind {
-            .TimedOut => "timeout",
-            .NotFound => "cli_missing",
-            .Denied => "permission_denied",
-            _ => "spawn_error",
+    let status = try {
+        child.wait()?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            return DockerExec { ok: false, reason: docker_io_reason(kind), output: "" }
         }
-        return DockerExec { ok: false, reason: reason, output: "" }
     }
-    if out.timed_out {
-        return DockerExec { ok: false, reason: "timeout", output: "" }
-    }
-    if out.truncated {
-        return DockerExec { ok: false, reason: "output_limit", output: "" }
-    }
-    let stdout = std.sys.decode_utf8_lossy(out.stdout)
-    let stderr = std.sys.decode_utf8_lossy(out.stderr)
-    let ok = match out.status {
+    let stdout = std.sys.decode_utf8_lossy(std.bytes.Bytes.into_vec(move out_bytes))
+    let stderr = std.sys.decode_utf8_lossy(std.bytes.Bytes.into_vec(move err_bytes))
+    let ok = match status {
         .Code { code } => code == 0,
         _ => false,
     }
@@ -510,6 +573,37 @@ priv fn docker_run(
         reason = "context_invalid"
     }
     DockerExec { ok: false, reason: reason, output: "" }
+}
+
+priv fn docker_run(
+    binary: str,
+    args: Vec<str>,
+    env_entries: Vec<str>,
+    deadline_ns: u64,
+    is_context: bool,
+    cancel: std.sync.Atomic<bool>
+) -> DockerExec needs { std.sys.Process, std.sys.Clock } {
+    let cmd = std.sys.command(binary)
+    for arg in args {
+        std.sys.arg(mut cmd, arg)
+    }
+    std.sys.timeout(mut cmd, deadline_ns)
+    cmd.env = .Some(env_entries.clone())
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    let child: std.sys.IoChild = try {
+        std.sys.spawn_io(cmd, opts)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            return DockerExec { ok: false, reason: docker_io_reason(kind), output: "" }
+        }
+    }
+    docker_run_child(move child, deadline_ns, is_context, cancel)
 }
 
 priv fn docker_env_blocked(key: str) -> bool {
@@ -540,7 +634,7 @@ priv fn docker_sanitized_env_entries(endpoint: str) -> Vec<str> needs { std.sys.
     out
 }
 
-priv fn docker_resolve(context_deadline_ns: u64) -> DockerResolved needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+priv fn docker_resolve(context_deadline_ns: u64, cancel: std.sync.Atomic<bool>) -> DockerResolved needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let host_value = std.sys.Env.var("DOCKER_HOST") ?? ""
     if !host_value.trim().is_empty() {
         let check = docker_validate_endpoint(host_value)
@@ -563,7 +657,7 @@ priv fn docker_resolve(context_deadline_ns: u64) -> DockerResolved needs { std.s
         "--format",
         "{{.Endpoints.docker.Host}}",
     ]
-    let exec = docker_run(bin, args, docker_raw_env_entries(), context_deadline_ns, true)
+    let exec = docker_run(bin, args, docker_raw_env_entries(), context_deadline_ns, true, cancel)
     if !exec.ok {
         let reason = if exec.reason == "timeout" { "context_timeout" } else { exec.reason }
         return DockerResolved { ok: false, endpoint: "", binary: "", reason: reason }
@@ -610,7 +704,7 @@ priv fn docker_update_clean(mut c: DockerCollector, now_ns: u64) {
     }
 }
 
-priv fn docker_collect_inventory(mut c: DockerCollector, now_ns: u64) needs { std.sys.Env, std.sys.Process } {
+priv fn docker_collect_inventory(mut c: DockerCollector, now_ns: u64, cancel: std.sync.Atomic<bool>) needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
     let args: Vec<str> = [
         "ps",
         "--all",
@@ -623,7 +717,8 @@ priv fn docker_collect_inventory(mut c: DockerCollector, now_ns: u64) needs { st
         args,
         docker_sanitized_env_entries(c.endpoint),
         c.inventory_deadline_ns,
-        false
+        false,
+        cancel
     )
     if !exec.ok {
         c.inventory_fail = exec.reason
@@ -669,7 +764,7 @@ priv fn docker_collect_inventory(mut c: DockerCollector, now_ns: u64) needs { st
     docker_update_clean(mut c, now_ns)
 }
 
-priv fn docker_collect_stats(mut c: DockerCollector, now_ns: u64) needs { std.sys.Env, std.sys.Process } {
+priv fn docker_collect_stats(mut c: DockerCollector, now_ns: u64, cancel: std.sync.Atomic<bool>) needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
     let args: Vec<str> = [
         "stats",
         "--no-stream",
@@ -682,7 +777,8 @@ priv fn docker_collect_stats(mut c: DockerCollector, now_ns: u64) needs { std.sy
         args,
         docker_sanitized_env_entries(c.endpoint),
         c.stats_deadline_ns,
-        false
+        false,
+        cancel
     )
     if !exec.ok {
         c.stats_fail = exec.reason
@@ -719,7 +815,7 @@ priv fn docker_collect_stats(mut c: DockerCollector, now_ns: u64) needs { std.sy
     docker_update_clean(mut c, now_ns)
 }
 
-priv fn docker_collect_inspect(mut c: DockerCollector, now_ns: u64) needs { std.sys.Env, std.sys.Process } {
+priv fn docker_collect_inspect(mut c: DockerCollector, now_ns: u64, cancel: std.sync.Atomic<bool>) needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
     let args: Vec<str> = [
         "inspect",
         "--type",
@@ -738,7 +834,8 @@ priv fn docker_collect_inspect(mut c: DockerCollector, now_ns: u64) needs { std.
         args,
         docker_sanitized_env_entries(c.endpoint),
         c.inspect_deadline_ns,
-        false
+        false,
+        cancel
     )
     if !exec.ok {
         c.inspect_fail = exec.reason
@@ -840,13 +937,33 @@ pub fn DockerCollector.metrics(c: DockerCollector, now_ns: u64) -> DockerMetrics
     }
 }
 
-pub fn DockerCollector.collect(mut c: DockerCollector, now_ns: u64) -> DockerMetrics needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+pub fn DockerCollector.collect(mut c: DockerCollector, now_ns: u64) -> DockerMetrics needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let cancel = std.sync.Atomic.new<bool>(false)
+    c.collect_cancellable(now_ns, cancel)
+}
+
+/// Collect one scheduled sample while watching `cancel` between short helper I/O
+/// slices. On cancellation the in-flight child process group is aborted and
+/// reaped before returning, so shutdown joins are prompt.
+pub fn DockerCollector.collect_cancellable(
+    mut c: DockerCollector,
+    now_ns: u64,
+    cancel: std.sync.Atomic<bool>
+) -> DockerMetrics needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     if !c.enabled {
         return c.metrics(now_ns)
     }
+    if docker_cancelled(cancel) {
+        return DockerMetrics {
+            source: DockerSource { status: .Unavailable, captured_ns: .None, containers: [] },
+            containers: [],
+            reason: .Some("cancelled"),
+            age_ns: .None,
+        }
+    }
     if !c.resolution_attempted {
         c.resolution_attempted = true
-        let resolved = docker_resolve(c.context_deadline_ns)
+        let resolved = docker_resolve(c.context_deadline_ns, cancel)
         if resolved.ok {
             c.endpoint = resolved.endpoint
             c.binary = resolved.binary
@@ -859,11 +976,11 @@ pub fn DockerCollector.collect(mut c: DockerCollector, now_ns: u64) -> DockerMet
     }
     if now_ns >= c.next_inventory_ns {
         c.next_inventory_ns = docker_sat_add(now_ns, c.inventory_cadence_ns)
-        docker_collect_inventory(mut c, now_ns)
+        docker_collect_inventory(mut c, now_ns, cancel)
     } else if now_ns >= c.next_stats_ns {
         c.next_stats_ns = docker_sat_add(now_ns, c.stats_cadence_ns)
         if c.rows.len() > 0 && docker_has_running(c.rows) {
-            docker_collect_stats(mut c, now_ns)
+            docker_collect_stats(mut c, now_ns, cancel)
         } else {
             if !c.stats_fail.is_empty() {
                 c.stats_fail = ""
@@ -873,7 +990,7 @@ pub fn DockerCollector.collect(mut c: DockerCollector, now_ns: u64) -> DockerMet
     } else if now_ns >= c.next_inspect_ns {
         c.next_inspect_ns = docker_sat_add(now_ns, c.inspect_cadence_ns)
         if c.rows.len() > 0 {
-            docker_collect_inspect(mut c, now_ns)
+            docker_collect_inspect(mut c, now_ns, cancel)
         } else {
             if !c.inspect_fail.is_empty() {
                 c.inspect_fail = ""

@@ -520,11 +520,15 @@ priv fn run_watch(
             let job_sink = jobs.sink()
             let results = std.sync.Channel.new<DockerResult>(1u64)
             let result_sink = results.sink()
+            let cancel = std.sync.Atomic.new<bool>(false)
             let task = fork {
                 let docker_collector = DockerCollector.new()
-                docker_worker_loop(mut docker_collector, jobs, result_sink)
+                docker_worker_loop(mut docker_collector, jobs, result_sink, cancel)
             }
             let rc = run_watch_loop(cfg, kind, cli, job_sink, results)
+            // Stop any in-flight Docker helper before joining so broken-pipe or
+            // signal exits do not wait out its deadline.
+            cancel.store(true, std.sync.Ordering.Release)
             std.sync.Sink.close(job_sink)
             std.sync.Sink.release(move job_sink)
             let _ = std.tasks.Task.join_ok(move task)
@@ -859,16 +863,16 @@ priv fn run_interactive_session(
     std.sys.Poll,
     std.tasks.Tasks
 } {
-    defer Terminal.close(move term)
     if cfg.docker is .Auto {
         scope {
             let jobs = std.sync.Channel.new<DockerJob>(1u64)
             let job_sink = jobs.sink()
             let results = std.sync.Channel.new<DockerResult>(1u64)
             let result_sink = results.sink()
+            let cancel = std.sync.Atomic.new<bool>(false)
             let task = fork {
                 let docker_collector = DockerCollector.new()
-                docker_worker_loop(mut docker_collector, jobs, result_sink)
+                docker_worker_loop(mut docker_collector, jobs, result_sink, cancel)
             }
             let state = NavigationState.new()
             let collector = LiveCollector.new(cfg)
@@ -881,6 +885,10 @@ priv fn run_interactive_session(
                 job_sink,
                 results
             )
+            // Restore the terminal before joining and cancel any hung Docker
+            // helper so quit, signal and hangup paths exit promptly.
+            cancel.store(true, std.sync.Ordering.Release)
+            Terminal.close(move term)
             std.sync.Sink.close(job_sink)
             std.sync.Sink.release(move job_sink)
             let _ = std.tasks.Task.join_ok(move task)
@@ -904,6 +912,7 @@ priv fn run_interactive_session(
             job_sink,
             results
         )
+        Terminal.close(move term)
         std.sync.Sink.release(move job_sink)
         std.sync.Channel.release<DockerJob>(move jobs)
         std.sync.Channel.release<DockerResult>(move results)

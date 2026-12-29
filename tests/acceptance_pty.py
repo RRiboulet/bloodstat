@@ -739,6 +739,105 @@ def check_failure_drill(ctx: PtyContext) -> tuple[str, dict[str, Any]]:
         }
 
 
+def wait_for_docker_command(fx: ac.Fixture, command: str, session: ac.PtySession, timeout: float = 10.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        session.pump(0.05)
+        for call in fx.docker_calls():
+            argv = call.get("argv") or []
+            if argv and argv[0] == command:
+                return
+        if session.returncode is not None:
+            break
+    raise AssertionError(
+        f"timed out waiting for Docker {command!r} helper to start; calls={fx.docker_calls()!r}"
+    )
+
+
+def wait_stub_pids_dead(fx: ac.Fixture, timeout: float = 1.0) -> list[int]:
+    pids = fx.stub_pids()
+    if not pids:
+        return []
+    deadline = time.monotonic() + timeout
+    alive = sorted(pid for pid in pids if Path(f"/proc/{pid}").exists())
+    while alive and time.monotonic() < deadline:
+        time.sleep(0.02)
+        alive = sorted(pid for pid in pids if Path(f"/proc/{pid}").exists())
+    return alive
+
+
+def check_hung_docker_shutdown(ctx: PtyContext) -> tuple[str, dict[str, Any]]:
+    timings: dict[str, Any] = {}
+
+    # Quit while `docker stats` is hung (4s deployment deadline). Before the fix,
+    # run_interactive_session joined the worker before Terminal.close and waited
+    # out the deadline.
+    with ctx.fixture() as fx:
+        fx.set_docker_mode("hang-stats")
+        session = start_session(ctx, fx, cols=80, rows=24)
+        try:
+            wait_useful(session)
+            wait_for_docker_command(fx, "stats", session, timeout=10.0)
+            started = time.monotonic()
+            session.write(b"q")
+            code = session.wait_exit(timeout=1.5)
+            elapsed = time.monotonic() - started
+            ac.check(code == 0, f"hung-stats quit exit {code}")
+            assert_restored_and_reaped(session)
+            alive = wait_stub_pids_dead(fx, timeout=0.5)
+            ac.check(not alive, f"hung stats helper survived quit: {alive}")
+            timings["quit"] = round(elapsed, 3)
+        finally:
+            session.close()
+
+    # External termination while `docker ps` is hung (1.5s deadline).
+    with ctx.fixture() as fx:
+        fx.set_docker_mode("hang-ps")
+        session = start_session(
+            ctx, fx, cols=80, rows=24,
+            env_extra={"DOCKER_HOST": "unix:///var/run/docker.sock"},
+        )
+        try:
+            wait_useful(session)
+            wait_for_docker_command(fx, "ps", session, timeout=5.0)
+            started = time.monotonic()
+            os.kill(session.proc.pid, signal.SIGTERM)
+            code = session.wait_exit(timeout=0.9)
+            elapsed = time.monotonic() - started
+            ac.check(code is not None, "SIGTERM during hung Docker did not exit")
+            assert_restored_and_reaped(session)
+            alive = wait_stub_pids_dead(fx, timeout=0.5)
+            ac.check(not alive, f"hung ps helper survived SIGTERM: {alive}")
+            timings["sigterm"] = round(elapsed, 3)
+        finally:
+            session.close()
+
+    # PTY disconnect (SSH hangup/broken output) while `docker ps` is hung.
+    with ctx.fixture() as fx:
+        fx.set_docker_mode("hang-ps")
+        session = start_session(
+            ctx, fx, cols=80, rows=24,
+            env_extra={"DOCKER_HOST": "unix:///var/run/docker.sock"},
+        )
+        try:
+            wait_useful(session)
+            wait_for_docker_command(fx, "ps", session, timeout=5.0)
+            started = time.monotonic()
+            os.close(session.master)
+            session.master_open = False
+            code = session.wait_exit(timeout=0.9)
+            elapsed = time.monotonic() - started
+            ac.check(code is not None, "PTY disconnect during hung Docker did not exit")
+            session.assert_no_survivors()
+            alive = wait_stub_pids_dead(fx, timeout=0.5)
+            ac.check(not alive, f"hung ps helper survived PTY disconnect: {alive}")
+            timings["disconnect"] = round(elapsed, 3)
+        finally:
+            session.close()
+
+    return "hung Docker helpers are cancelled promptly on quit, SIGTERM and PTY disconnect", timings
+
+
 # ---------------------------------------------------------------------------
 # Self-check
 # ---------------------------------------------------------------------------
@@ -820,6 +919,7 @@ CHECKS = [
     ("U4.input-identity", "search/sort/pause/inspect preserve identity and report disappearance", check_pause_search_inspect),
     ("U5.lifecycle", "quit/Ctrl+C/signals/disconnect restore terminal and reap children", check_lifecycle),
     ("M3.failure-drill", "Docker stall + bounded CPU + resize keeps host fresh and exits cleanly", check_failure_drill),
+    ("M3.hung-docker-shutdown", "hung Docker helper cancelled promptly on quit/signal/disconnect", check_hung_docker_shutdown),
 ]
 
 

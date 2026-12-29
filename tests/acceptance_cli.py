@@ -262,6 +262,56 @@ def check_watch_plain_and_broken_pipe(ctx: CliContext) -> tuple[str, dict[str, A
         }
 
 
+def check_hung_docker_broken_pipe(ctx: CliContext) -> tuple[str, dict[str, Any]]:
+    with ctx.fixture() as fx:
+        fx.set_docker_mode("hang-ps")
+        proc = start_candidate(
+            ctx, fx,
+            ["--watch", "--refresh", "100ms"],
+            env_extra={"DOCKER_HOST": "unix:///var/run/docker.sock"},
+        )
+        try:
+            initial = read_bytes_until(proc, lambda b: len(b) > 0, timeout=2.0)
+            ac.check(len(initial) > 0, "watch produced no output before hung-Docker pipe test")
+            deadline = time.monotonic() + 3.0
+            ps_started = False
+            while time.monotonic() < deadline:
+                if any((call.get("argv") or [""])[0] == "ps" for call in fx.docker_calls()):
+                    ps_started = True
+                    break
+                if proc.poll() is not None:
+                    break
+                time.sleep(0.02)
+            ac.check(ps_started, f"hung Docker ps helper never started: {fx.docker_calls()!r}")
+            assert proc.stdout is not None
+            started = time.monotonic()
+            proc.stdout.close()
+            try:
+                proc.wait(timeout=0.9)
+                broken_code: Optional[int] = proc.returncode
+            except subprocess.TimeoutExpired:
+                broken_code = None
+            elapsed = time.monotonic() - started
+            ac.check(broken_code is not None, "watch kept sampling/waiting for hung Docker after stdout pipe closed")
+            stub_pids = fx.stub_pids()
+            deadline = time.monotonic() + 0.5
+            alive = sorted(pid for pid in stub_pids if Path(f"/proc/{pid}").exists())
+            while alive and time.monotonic() < deadline:
+                time.sleep(0.02)
+                alive = sorted(pid for pid in stub_pids if Path(f"/proc/{pid}").exists())
+            ac.check(not alive, f"hung Docker helper survived broken-pipe shutdown: {alive}")
+            stderr = proc.stderr.read() if proc.stderr is not None else b""
+            ac.check(b"Traceback" not in stderr, f"broken pipe during hung Docker produced a crash: {stderr!r}")
+            return "broken pipe during hung Docker stops watch and cancels the helper promptly", {
+                "broken_pipe_code": broken_code,
+                "elapsed": round(elapsed, 3),
+                "stub_pids": stub_pids,
+            }
+        finally:
+            if proc.poll() is None:
+                stop_group(proc, signal.SIGKILL, timeout=1.0)
+
+
 def check_errors(ctx: CliContext) -> tuple[str, dict[str, Any]]:
     cases = [
         ["--once", "--watch"],
@@ -814,6 +864,7 @@ CHECKS = [
     ("C1.help", "help lists modes, commands and sources without collection", check_help),
     ("C1.plain", "non-TTY bare and --once produce one plain snapshot", check_plain_modes),
     ("C1.watch", "plain watch repeats and stops on SIGINT/broken pipe", check_watch_plain_and_broken_pipe),
+    ("M3.watch-hung-docker", "broken pipe during hung Docker stops watch and cancels the helper", check_hung_docker_broken_pipe),
     ("C2.errors", "invalid invocations fail nonzero with empty stdout and useful stderr", check_errors),
     ("C2.missing-docker", "missing Docker does not fail a valid report", check_missing_docker),
     ("C3.config-absent", "absent config is normal and generates no file", check_config_absent),
