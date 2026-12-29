@@ -1,0 +1,119 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [dev, main]
+  push:
+    branches: [dev, main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  native:
+    name: Native Linux ${{ matrix.arch }} (Ubuntu 24.04)
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            uname: aarch64
+            blood_archive: blood-0.0.26-linux-arm64.tar.gz
+            blood_sha256: 5dfb7513c951b806aa32caf6c2bfedefd07e509571634624f5f27062ad219870
+            cpu_baseline: armv8.2-a with dot product and LSE atomics (AWS Graviton2 / Raspberry Pi 5 or newer)
+          - arch: x86-64
+            runner: ubuntu-24.04
+            uname: x86_64
+            blood_archive: blood-0.0.26-linux-x86_64.tar.gz
+            blood_sha256: 48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6
+            cpu_baseline: x86-64-v3 / AVX2 (Intel Haswell / AMD Zen or newer)
+    env:
+      BLOOD_TOOLCHAIN_AUTO: "0"
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Ensure Clang 16+
+        run: |
+          set -euo pipefail
+          clang_version="$(clang --version 2>/dev/null | head -n 1 || true)"
+          if [[ ! "$clang_version" =~ clang\ version\ (1[6-9]|[2-9][0-9])\. ]]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends clang
+          fi
+          clang --version | awk 'NR==1'
+
+      - name: Install pinned Blood 0.0.26 with verified archive
+        env:
+          BLOOD_ARCHIVE: ${{ matrix.blood_archive }}
+          BLOOD_SHA256: ${{ matrix.blood_sha256 }}
+          EXPECTED_UNAME: ${{ matrix.uname }}
+        run: |
+          set -euo pipefail
+          actual_uname="$(uname -m)"
+          if [ "$actual_uname" != "$EXPECTED_UNAME" ]; then
+            echo "Expected native $EXPECTED_UNAME runner, got $actual_uname" >&2
+            exit 1
+          fi
+          archive="$RUNNER_TEMP/$BLOOD_ARCHIVE"
+          url="https://github.com/anomalyco/blood/releases/download/v0.0.26/$BLOOD_ARCHIVE"
+          curl --fail --silent --show-error --location --retry 3 --retry-delay 2 --output "$archive" "$url"
+          printf '%s  %s\n' "$BLOOD_SHA256" "$archive" | sha256sum --check --strict
+          install_dir="$RUNNER_TEMP/blood-0.0.26"
+          mkdir -p "$install_dir"
+          tar -xzf "$archive" -C "$install_dir"
+          test -x "$install_dir/blood"
+          echo "$install_dir" >> "$GITHUB_PATH"
+
+      - name: Log compiler, CPU baseline and libc
+        env:
+          ARCH: ${{ matrix.arch }}
+          CPU_BASELINE: ${{ matrix.cpu_baseline }}
+        run: |
+          set -euo pipefail
+          version_output="$(blood --version)"
+          case "$version_output" in
+            "blood 0.0.26 "*|"blood 0.0.26") ;;
+            *)
+              echo "Unexpected Blood version: $version_output" >&2
+              exit 1
+              ;;
+          esac
+          echo "Architecture: $(uname -m)"
+          echo "OS: $(grep -E '^PRETTY_NAME=' /etc/os-release | cut -d= -f2- | tr -d '"')"
+          echo "Kernel: $(uname -r)"
+          echo "CPU model: $(lscpu | awk -F': +' '/^Model name:/{print $2; exit}')"
+          echo "CPU baseline ($ARCH): $CPU_BASELINE"
+          echo "C library: $(ldd --version | awk 'NR==1')"
+          echo "C compiler: $(clang --version | awk 'NR==1')"
+          echo "Blood compiler: $version_output"
+
+      - name: Check .blood formatting
+        run: ./scripts/check-blood-format.sh
+
+      - name: Type-check
+        run: blood check
+
+      - name: Lint
+        run: blood lint
+
+      - name: Test
+        run: blood test
+
+      - name: Build release binary
+        run: blood build --release -o bloodstat
+
+      - name: Run built binary
+        run: |
+          set -euo pipefail
+          ./bloodstat --help
+          ./bloodstat
