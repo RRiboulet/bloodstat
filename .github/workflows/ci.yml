@@ -97,15 +97,8 @@ jobs:
           echo "C compiler: $(clang --version | awk 'NR==1')"
           echo "Blood compiler: $version_output"
 
-      - name: Check formatting
-        run: |
-          set -euo pipefail
-          help_output="$(blood --help-all 2>&1)"
-          if grep -Eq '^  blood (fmt|format)( |$)' <<<"$help_output"; then
-            blood fmt --check
-          else
-            echo "Not configured: Blood 0.0.26 has no formatter command (blood fmt / blood format are unavailable)."
-          fi
+      - name: Check .blood formatting
+        run: ./scripts/check-blood-format.sh
 
       - name: Type-check
         run: blood check

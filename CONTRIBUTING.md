@@ -55,6 +55,7 @@ version.
 Run these from the repository root with Blood 0.0.26:
 
 ```sh
+./scripts/check-blood-format.sh
 blood check
 blood lint
 blood test
@@ -65,12 +66,24 @@ blood build --release -o bloodstat
 
 The build output `./bloodstat` is ignored and must not be committed.
 
-**Formatting:** Blood 0.0.26 has no formatter command. `blood fmt` reports
+**Formatting:** Blood 0.0.26 has no official formatter. `blood fmt` reports
 `formatting is not implemented yet` and `blood format` is an unknown command
-(both exit 2). CI therefore reports formatting as not configured rather than
-failing on a missing command or claiming a format pass. Keep new code
-consistent with existing style and rely on `blood lint` and `blood check`; add
-a formatter gate when a pinned Blood release provides one.
+(both exit 2). CI therefore enforces a limited, deterministic repo-local check
+instead: `scripts/check-blood-format.sh`. By default it checks only tracked
+`.blood` files from `git ls-files`, so untracked and generated files are
+ignored. It fails on:
+
+- CR bytes or non-LF line endings
+- a missing final newline
+- trailing whitespace
+- tab indentation (use spaces)
+
+Pass explicit paths to the script to check other files or fixtures. This is a
+conservative line-hygiene policy, not a Blood parser or formatter: it does not
+verify expression layout, wrapping, or canonical spacing. Keep new code
+consistent with existing style, rely on `blood lint` and `blood check` for code
+checks, and add a full formatter gate when a pinned Blood release provides
+one.
 
 ## Continuous integration
 
@@ -84,11 +97,14 @@ with `actions/checkout` pinned to a full commit SHA and
 
 Both jobs verify the runner architecture, install and hash-check the pinned
 Blood 0.0.26 archive, log the Blood compiler, C compiler, CPU model/baseline
-and libc, and run the formatting check, `blood check`, `blood lint`,
-`blood test`, `blood build --release -o bloodstat`, `./bloodstat --help` and a
-one-shot `./bloodstat` execution. Every command is its own step so an error
-fails the job visibly. CI verifies builds only; it does not publish archives
-or claim release readiness.
+and libc, and run the repo-local `.blood` formatting check
+(`scripts/check-blood-format.sh`), `blood check`, `blood lint`, `blood test`,
+`blood build --release -o bloodstat`, `./bloodstat --help` and a one-shot
+`./bloodstat` execution. Every command is its own step so an error fails the
+job visibly; the formatting check is a hard failure, not a skipped step. The
+format step enforces the limited line-hygiene policy above, not full Blood
+formatting, because Blood 0.0.26 has no official formatter. CI verifies builds
+only; it does not publish archives or claim release readiness.
 
 ## Branch and pull request rules
 
