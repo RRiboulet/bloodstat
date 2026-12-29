@@ -50,7 +50,7 @@ jobs:
             sudo apt-get update
             sudo apt-get install -y --no-install-recommends clang
           fi
-          clang --version | head -n 1
+          clang --version | awk 'NR==1'
 
       - name: Install pinned Blood 0.0.26 with verified archive
         env:
@@ -93,8 +93,8 @@ jobs:
           echo "Kernel: $(uname -r)"
           echo "CPU model: $(lscpu | awk -F': +' '/^Model name:/{print $2; exit}')"
           echo "CPU baseline ($ARCH): $CPU_BASELINE"
-          echo "C library: $(ldd --version | head -n 1)"
-          echo "C compiler: $(clang --version | head -n 1)"
+          echo "C library: $(ldd --version | awk 'NR==1')"
+          echo "C compiler: $(clang --version | awk 'NR==1')"
           echo "Blood compiler: $version_output"
 
       - name: Check formatting
