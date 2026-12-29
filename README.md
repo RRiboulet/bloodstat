@@ -6,6 +6,8 @@ It shows aggregate CPU utilization, memory, root filesystem usage, the top
 processes by RSS (names only), and running Docker containers. One-shot output is
 a clean aligned report; `--watch` refreshes about every 2 seconds until Ctrl-C.
 
+This README describes the current prototype. See the [v0.1.0 release specification](docs/specs/v0.1.0.md) for the target behavior and the [roadmap](docs/roadmap.md) for planned work.
+
 ## Build and install
 
 Requires the Blood 0.0.26 toolchain (Clang 16+) and standard Linux `/proc` plus
