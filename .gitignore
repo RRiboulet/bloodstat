@@ -1,0 +1,11 @@
+# Build output
+/bloodstat
+*.o
+*.a
+*.so
+build/
+target/
+
+# Cache
+.blood/
+.cache/

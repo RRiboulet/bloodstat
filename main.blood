@@ -1,0 +1,941 @@
+/// bloodstat: a small, read-only Linux terminal dashboard.
+namespace main
+
+pub const BAR_WIDTH: u64 = 20
+pub const TOP_PROCS: u64 = 5
+pub const MAX_CONTAINERS: u64 = 12
+pub const CPU_SAMPLE_NS: i64 = 250_000_000
+pub const REFRESH_NS: i64 = 2_000_000_000
+pub const COMMAND_TIMEOUT_NS: u64 = 1_500_000_000
+
+@derive(Copy)
+pub struct CpuTimes {
+    total: u64
+    idle: u64
+}
+
+@derive(Copy)
+pub struct CpuSnap {
+    times: Option<CpuTimes>
+    cores: u64
+}
+
+@derive(Copy)
+pub struct MemInfo {
+    total_kb: u64
+    available_kb: u64
+}
+
+@derive(Copy)
+pub struct DiskInfo {
+    total_kb: u64
+    used_kb: u64
+    available_kb: u64
+}
+
+pub struct ProcInfo {
+    pid: u64
+    rss_kb: u64
+    name: str
+}
+
+pub struct Container {
+    name: str
+    status: str
+}
+
+pub struct DockerData {
+    available: bool
+    containers: Vec<Container>
+}
+
+pub struct Snapshot {
+    cpu_pct: Option<f64>
+    cores: u64
+    mem: Option<MemInfo>
+    disk: Option<DiskInfo>
+    procs: Vec<ProcInfo>
+    docker_available: bool
+    containers: Vec<Container>
+}
+
+@derive(Copy)
+pub struct RenderOpts {
+    rich: bool
+    watch: bool
+    frame: u64
+}
+
+@derive(Copy)
+pub enum Mode {
+    Report
+    Watch
+    Help
+    Error
+}
+
+pub struct Cli {
+    mode: Mode
+    detail: str
+}
+
+pub fn parse_args(args: Vec<str>) -> Cli {
+    let watch = false
+    for a in args {
+        if a == "--watch" || a == "-w" {
+            watch = true
+        } else if a == "--help" || a == "-h" {
+            return Cli { mode: .Help, detail: "" }
+        } else {
+            return Cli { mode: .Error, detail: a.clone() }
+        }
+    }
+    Cli { mode: if watch { .Watch } else { .Report }, detail: "" }
+}
+
+pub fn help_text() -> str {
+    let out = ""
+    out.push("Usage: bloodstat [--watch] [--help]\n")
+    out.push("\n")
+    out.push("Native Linux terminal dashboard for CPU, memory, root disk,\n")
+    out.push("top processes by RSS, and Docker containers.\n")
+    out.push("\n")
+    out.push("Options:\n")
+    out.push("  --watch, -w   Refresh about every 2 seconds (Ctrl-C to quit)\n")
+    out.push("  --help, -h    Show this help and exit\n")
+    out.push("\n")
+    out.push("Read-only: reads /proc, runs df and docker ps with fixed arguments.\n")
+    out.push("Docker is optional and reported as unavailable when it fails or times out.\n")
+    out
+}
+
+priv fn parse_u64_opt(s: str) -> Option<u64> {
+    try {
+        .Some(std.num.parse_u64(s)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow {} => .None,
+    }
+}
+
+pub fn parse_cpu_stat(text: str) -> CpuSnap {
+    let times: Option<CpuTimes> = .None
+    let cores: u64 = 0
+    for line in text.lines() {
+        if line.starts_with("cpu") {
+            let fields = line.split_whitespace()
+            if fields.len() > 0 {
+                if fields[0] == "cpu" {
+                    if times.is_none() {
+                        times = parse_cpu_fields(fields)
+                    }
+                } else {
+                    cores += 1
+                }
+            }
+        }
+    }
+    CpuSnap { times: times, cores: cores }
+}
+
+priv fn parse_cpu_fields(fields: Vec<str>) -> Option<CpuTimes> {
+    if fields.len() < 5 {
+        return .None
+    }
+    let count = std.num.min(fields.len(), 9)
+    let total = 0
+    for i in 1..count {
+        let v = parse_u64_opt(fields[i])?
+        total += v
+    }
+    let idle = parse_u64_opt(fields[4])?
+    let iowait = if fields.len() > 5 {
+        parse_u64_opt(fields[5])?
+    } else {
+        0
+    }
+    .Some(CpuTimes { total: total, idle: idle + iowait })
+}
+
+pub fn cpu_usage_pct(before: Option<CpuTimes>, after: Option<CpuTimes>) -> Option<f64> {
+    let .Some(a) = before else { return .None }
+    let .Some(b) = after else { return .None }
+    if b.total <= a.total {
+        return .Some(0.0)
+    }
+    let dt = b.total - a.total
+    let idle_delta = if b.idle > a.idle { b.idle - a.idle } else { 0 }
+    let idle = std.num.min(idle_delta, dt)
+    let busy = dt - idle
+    let pct = (busy.to_f64() * 100.0) / dt.to_f64()
+    .Some(std.num.clamp(pct, 0.0, 100.0))
+}
+
+pub fn parse_meminfo(text: str) -> Option<MemInfo> {
+    let total: Option<u64> = .None
+    let available: Option<u64> = .None
+    for line in text.lines() {
+        let fields = line.split_whitespace()
+        if fields.len() >= 2 {
+            if fields[0] == "MemTotal:" {
+                total = parse_u64_opt(fields[1])
+            } else if fields[0] == "MemAvailable:" {
+                available = parse_u64_opt(fields[1])
+            }
+        }
+    }
+    let .Some(t) = total else { return .None }
+    let .Some(a) = available else { return .None }
+    if t == 0 {
+        return .None
+    }
+    let avail = std.num.min(a, t)
+    .Some(MemInfo { total_kb: t, available_kb: avail })
+}
+
+pub fn mem_used_pct(m: MemInfo) -> f64 {
+    if m.total_kb == 0 {
+        return 0.0
+    }
+    let avail = std.num.min(m.available_kb, m.total_kb)
+    let used = m.total_kb - avail
+    std.num.clamp((used.to_f64() * 100.0) / m.total_kb.to_f64(), 0.0, 100.0)
+}
+
+pub fn parse_df(text: str) -> Option<DiskInfo> {
+    for line in text.lines() {
+        let t = line.trim()
+        if !t.is_empty() && !t.starts_with("Filesystem") {
+            let f = t.split_whitespace()
+            if f.len() >= 4 {
+                let total = parse_u64_opt(f[1]) ?? 0
+                let used = parse_u64_opt(f[2]) ?? 0
+                let avail = parse_u64_opt(f[3]) ?? 0
+                if total > 0 {
+                    return .Some(DiskInfo { total_kb: total, used_kb: used, available_kb: avail })
+                }
+            }
+        }
+    }
+    .None
+}
+
+pub fn disk_used_pct(d: DiskInfo) -> f64 {
+    let denom = d.used_kb + d.available_kb
+    if denom == 0 {
+        return 0.0
+    }
+    std.num.clamp((d.used_kb.to_f64() * 100.0) / denom.to_f64(), 0.0, 100.0)
+}
+
+pub fn parse_vm_rss_kb(status: str) -> Option<u64> {
+    for line in status.lines() {
+        if line.starts_with("VmRSS:") {
+            let fields = line.split_whitespace()
+            if fields.len() >= 2 {
+                return parse_u64_opt(fields[1])
+            }
+        }
+    }
+    .None
+}
+
+pub fn rank_processes(mut procs: Vec<ProcInfo>) {
+    procs.sort_by { a, b =>
+        match b.rss_kb.cmp(a.rss_kb) {
+            .Equal => a.pid.cmp(b.pid),
+            o => o,
+        }
+    }
+}
+
+pub fn parse_docker_ps(text: str) -> Vec<Container> {
+    let out: Vec<Container> = []
+    for line in text.lines() {
+        let l = line.trim()
+        if !l.is_empty() {
+            let parts = l.split("\t")
+            if parts.len() >= 2 {
+                let name = sanitize(parts[0].trim())
+                let status = sanitize(parts[1].trim())
+                if !name.is_empty() {
+                    out.push(Container { name: name, status: status })
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn char_len(s: str) -> u64 {
+    let i = 0
+    let n = 0
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        i += d.len
+        n += 1
+    }
+    n
+}
+
+pub fn sanitize(s: str) -> str {
+    let out = ""
+    let i = 0
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        let c = d.c
+        if c < 0x20 || c == 0x7f || (c >= 0x80 && c <= 0x9f) {
+            out.push("?")
+        } else {
+            std.text.push_scalar(mut out, c)
+        }
+        i += d.len
+    }
+    out
+}
+
+priv fn take_chars(s: str, max_chars: u64) -> str {
+    let out = ""
+    let i = 0
+    let n = 0
+    while i < s.len() && n < max_chars {
+        let d = std.text.decode_char(s, i)
+        std.text.push_scalar(mut out, d.c)
+        i += d.len
+        n += 1
+    }
+    out
+}
+
+pub fn truncate(s: str, max_chars: u64) -> str {
+    if char_len(s) <= max_chars {
+        return s.clone()
+    }
+    let keep = if max_chars > 3 { max_chars - 3 } else { max_chars }
+    let out = take_chars(s, keep)
+    if max_chars > 3 {
+        out.push("...")
+    }
+    out
+}
+
+pub fn fmt_size(kb: u64) -> str {
+    if kb >= 1_048_576 {
+        let tenths = (kb * 10 + 524_288) / 1_048_576
+        "${tenths / 10}.${tenths % 10}G"
+    } else if kb >= 1024 {
+        let tenths = (kb * 10 + 512) / 1024
+        "${tenths / 10}.${tenths % 10}M"
+    } else {
+        "${kb}K"
+    }
+}
+
+pub fn bar_filled(pct: f64, width: u64) -> u64 {
+    let c = std.num.clamp(pct, 0.0, 100.0)
+    let raw = (c * width.to_f64() / 100.0 + 0.5).to_u64()
+    std.num.min(raw, width)
+}
+
+priv fn pad_right(mut out: str, s: str, width: u64) {
+    out.push(s)
+    let n = char_len(s)
+    while n < width {
+        out.push(" ")
+        n += 1
+    }
+}
+
+priv fn pad_left(mut out: str, s: str, width: u64) {
+    let n = char_len(s)
+    while n < width {
+        out.push(" ")
+        n += 1
+    }
+    out.push(s)
+}
+
+priv fn append_bar(mut out: str, pct: f64, rich: bool, e: str) {
+    let filled = bar_filled(pct, BAR_WIDTH)
+    let fill_char = if rich { "█" } else { "#" }
+    let empty_char = if rich { "░" } else { "-" }
+    let color = if !rich {
+        ""
+    } else if pct >= 85.0 {
+        "$e[31m"
+    } else if pct >= 60.0 {
+        "$e[33m"
+    } else {
+        "$e[32m"
+    }
+    let reset = if rich { "$e[0m" } else { "" }
+    out.push("[")
+    out.push(color)
+    out.push(std.text.repeat(fill_char, filled))
+    out.push(std.text.repeat(empty_char, BAR_WIDTH - filled))
+    out.push(reset)
+    out.push("]")
+}
+
+priv fn append_metric(mut out: str, label: str, pct: f64, detail: str, rich: bool, e: str) {
+    pad_right(mut out, label, 8)
+    append_bar(mut out, pct, rich, e)
+    out.push(" ")
+    pad_left(mut out, "${std.text.fmt_f64_fixed(pct, 1)}%", 6)
+    if !detail.is_empty() {
+        out.push("  ")
+        out.push(detail)
+    }
+    out.push("\n")
+}
+
+priv fn append_unavailable(mut out: str, label: str, rich: bool, e: str) {
+    pad_right(mut out, label, 8)
+    if rich {
+        out.push("$e[2munavailable$e[0m")
+    } else {
+        out.push("unavailable")
+    }
+    out.push("\n")
+}
+
+priv fn append_section(mut out: str, title: str, rich: bool, e: str) {
+    if rich {
+        out.push("$e[1m")
+    }
+    out.push(title)
+    if rich {
+        out.push("$e[0m")
+    }
+    out.push("\n")
+}
+
+priv fn docker_name_width(containers: Vec<Container>) -> u64 {
+    let w = 4
+    for c in containers {
+        let n = std.num.min(char_len(sanitize(c.name)), 24)
+        if n > w {
+            w = n
+        }
+    }
+    w
+}
+
+pub fn render_report(s: Snapshot, opts: RenderOpts) -> str {
+    let out = ""
+    let e = std.text.from_scalar(27)
+    let bold = if opts.rich { "$e[1;36m" } else { "" }
+    let dim = if opts.rich { "$e[2m" } else { "" }
+    let reset = if opts.rich { "$e[0m" } else { "" }
+
+    out.push(bold)
+    out.push("bloodstat")
+    out.push(reset)
+    out.push("  ")
+    out.push(dim)
+    if opts.watch {
+        out.push("live every 2s")
+    } else {
+        out.push("system snapshot")
+    }
+    if opts.watch {
+        out.push("  frame ${opts.frame + 1}")
+        if opts.rich {
+            out.push("  Ctrl-C to quit")
+        }
+    }
+    out.push(reset)
+    out.push("\n")
+    out.push(dim)
+    out.push(std.text.repeat(if opts.rich { "─" } else { "-" }, 78))
+    out.push(reset)
+    out.push("\n")
+
+    if s.cpu_pct is .Some(pct) {
+        let detail = if s.cores > 0 {
+            if s.cores == 1 { "1 core" } else { "${s.cores} cores" }
+        } else {
+            ""
+        }
+        append_metric(mut out, "CPU", pct, detail, opts.rich, e)
+    } else {
+        append_unavailable(mut out, "CPU", opts.rich, e)
+    }
+
+    if s.mem is .Some(m) {
+        let avail = std.num.min(m.available_kb, m.total_kb)
+        let used = m.total_kb - avail
+        let detail = "${fmt_size(used)} / ${fmt_size(m.total_kb)}"
+        append_metric(mut out, "Memory", mem_used_pct(m), detail, opts.rich, e)
+    } else {
+        append_unavailable(mut out, "Memory", opts.rich, e)
+    }
+
+    if s.disk is .Some(d) {
+        let detail = "${fmt_size(d.used_kb)} / ${fmt_size(d.total_kb)}, ${fmt_size(d.available_kb)} free"
+        append_metric(mut out, "Disk /", disk_used_pct(d), detail, opts.rich, e)
+    } else {
+        append_unavailable(mut out, "Disk /", opts.rich, e)
+    }
+
+    out.push("\n")
+    append_section(mut out, "Top processes by RSS", opts.rich, e)
+    if s.procs.is_empty() {
+        out.push("  (no readable processes)\n")
+    } else {
+        let head = ""
+        head.push("  ")
+        pad_left(mut head, "PID", 7)
+        head.push("  ")
+        pad_left(mut head, "RSS", 8)
+        head.push("  NAME\n")
+        out.push(head)
+        let limit = std.num.min(s.procs.len(), TOP_PROCS)
+        for i in 0..limit {
+            let p = s.procs[i]
+            let line = ""
+            line.push("  ")
+            pad_left(mut line, "${p.pid}", 7)
+            line.push("  ")
+            pad_left(mut line, fmt_size(p.rss_kb), 8)
+            line.push("  ")
+            line.push(truncate(sanitize(p.name), 24))
+            line.push("\n")
+            out.push(line)
+        }
+    }
+
+    out.push("\n")
+    if !s.docker_available {
+        if opts.rich {
+            out.push("$e[1mDocker$e[0m  $e[2munavailable$e[0m\n")
+        } else {
+            out.push("Docker  unavailable\n")
+        }
+    } else {
+        if opts.rich {
+            out.push("$e[1mDocker$e[0m  ${s.containers.len()} running\n")
+        } else {
+            out.push("Docker  ${s.containers.len()} running\n")
+        }
+        if s.containers.is_empty() {
+            out.push("  (none)\n")
+        } else {
+            let name_w = docker_name_width(s.containers)
+            let shown = std.num.min(s.containers.len(), MAX_CONTAINERS)
+            for i in 0..shown {
+                let c = s.containers[i]
+                let line = ""
+                line.push("  ")
+                pad_right(mut line, truncate(sanitize(c.name), 24), name_w)
+                line.push("  ")
+                let used_cols = 2 + name_w + 2
+                let remaining = if used_cols < 80 { 80 - used_cols } else { 10 }
+                line.push(truncate(sanitize(c.status), remaining))
+                line.push("\n")
+                out.push(line)
+            }
+            if s.containers.len() > shown {
+                out.push("  ... and ${s.containers.len() - shown} more\n")
+            }
+        }
+    }
+    out
+}
+
+priv fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn read_cpu_snap() -> CpuSnap needs { std.sys.Fs } {
+    let text = read_text_opt("/proc/stat") ?? ""
+    parse_cpu_stat(text)
+}
+
+priv fn read_meminfo() -> Option<MemInfo> needs { std.sys.Fs } {
+    let text = read_text_opt("/proc/meminfo") ?? ""
+    parse_meminfo(text)
+}
+
+priv fn exit_ok(e: std.sys.Exit) -> bool {
+    match e {
+        .Code { code } => code == 0,
+        _ => false,
+    }
+}
+
+priv fn read_disk() -> Option<DiskInfo> needs { std.sys.Process } {
+    let cmd = std.sys.command("df")
+    std.sys.arg(mut cmd, "-P")
+    std.sys.arg(mut cmd, "-k")
+    std.sys.arg(mut cmd, "/")
+    std.sys.timeout(mut cmd, COMMAND_TIMEOUT_NS)
+    let out: Option<std.sys.Output> = try {
+        .Some(std.sys.Process.run_status(cmd)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(o) = out else { return .None }
+    if !exit_ok(o.status) {
+        return .None
+    }
+    parse_df(o.stdout)
+}
+
+priv fn is_pid(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    let i = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 48 || b > 57 {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn read_processes() -> Vec<ProcInfo> needs { std.sys.Fs } {
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list("/proc")?
+    } catch {
+        std.sys.IoError { .. } => [],
+    }
+    let procs: Vec<ProcInfo> = []
+    for e in entries {
+        if is_pid(e.name) {
+            let pid = parse_u64_opt(e.name) ?? 0
+            let comm = read_text_opt("/proc/$pid/comm") ?? ""
+            let cleaned = sanitize(comm.trim())
+            if !cleaned.is_empty() {
+                let status = read_text_opt("/proc/$pid/status") ?? ""
+                let rss = parse_vm_rss_kb(status) ?? 0
+                if rss > 0 {
+                    procs.push(ProcInfo { pid: pid, rss_kb: rss, name: cleaned })
+                }
+            }
+        }
+    }
+    rank_processes(mut procs)
+    procs
+}
+
+priv fn read_docker() -> DockerData needs { std.sys.Process } {
+    let cmd = std.sys.command("docker")
+    std.sys.arg(mut cmd, "ps")
+    std.sys.arg(mut cmd, "--format")
+    std.sys.arg(mut cmd, "{{.Names}}\t{{.Status}}")
+    std.sys.timeout(mut cmd, COMMAND_TIMEOUT_NS)
+    let out: Option<std.sys.Output> = try {
+        .Some(std.sys.Process.run_status(cmd)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(o) = out else {
+        return DockerData { available: false, containers: [] }
+    }
+    if !exit_ok(o.status) {
+        return DockerData { available: false, containers: [] }
+    }
+    DockerData { available: true, containers: parse_docker_ps(o.stdout) }
+}
+
+priv fn collect_snapshot(cpu_pct: Option<f64>, cores: u64) -> Snapshot needs { std.sys.Fs, std.sys.Process } {
+    let docker = read_docker()
+    Snapshot {
+        cpu_pct: cpu_pct,
+        cores: cores,
+        mem: read_meminfo(),
+        disk: read_disk(),
+        procs: read_processes(),
+        docker_available: docker.available,
+        containers: docker.containers,
+    }
+}
+
+priv fn use_rich() -> bool needs { std.sys.Env, std.sys.Stdio } {
+    if !std.sys.Stdio.is_tty(1) {
+        return false
+    }
+    if std.sys.Env.var("NO_COLOR").is_some() {
+        return false
+    }
+    let term = std.sys.Env.var("TERM") ?? ""
+    if term == "dumb" {
+        return false
+    }
+    true
+}
+
+priv fn write_stdout(text: str) -> u8 needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(text)?
+        0
+    } catch {
+        std.sys.IoError { .. } => 1,
+    }
+}
+
+priv fn run_report() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    let rich = use_rich()
+    let first = read_cpu_snap()
+    std.sys.Clock.sleep(std.time.Duration { ns: CPU_SAMPLE_NS })
+    let second = read_cpu_snap()
+    let pct = cpu_usage_pct(first.times, second.times)
+    let snap = collect_snapshot(pct, second.cores)
+    write_stdout(render_report(snap, RenderOpts { rich: rich, watch: false, frame: 0 }))
+}
+
+priv fn run_watch() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    let rich = use_rich()
+    let prev = read_cpu_snap().times
+    let frame = 0
+    while true {
+        let delay = if frame == 0 { CPU_SAMPLE_NS } else { REFRESH_NS }
+        std.sys.Clock.sleep(std.time.Duration { ns: delay })
+        let cur = read_cpu_snap()
+        let pct = cpu_usage_pct(prev, cur.times)
+        prev = cur.times
+        let snap = collect_snapshot(pct, cur.cores)
+        let text = render_report(snap, RenderOpts { rich: rich, watch: true, frame: frame })
+        let out = ""
+        if rich {
+            let e = std.text.from_scalar(27)
+            out.push("$e[H$e[2J")
+        } else if frame > 0 {
+            out.push("\n")
+        }
+        out.push(text)
+        let rc = write_stdout(out)
+        if rc != 0 {
+            return rc
+        }
+        frame += 1
+    }
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    let cli = parse_args(std.os.args())
+    match cli.mode {
+        .Help => write_stdout(help_text()),
+        .Error => {
+            std.sys.Stdio.eprintln("bloodstat: unknown option: ${sanitize(cli.detail)}")
+            std.sys.Stdio.eprintln("Try 'bloodstat --help'.")
+            2
+        },
+        .Report => run_report(),
+        .Watch => run_watch(),
+    }
+}
+
+test "parse args handles report, watch, help and errors" {
+    let d = parse_args([])
+    assert d.mode is .Report
+    let w = parse_args(["--watch"])
+    assert w.mode is .Watch
+    let s = parse_args(["-w"])
+    assert s.mode is .Watch
+    let h = parse_args(["--help"])
+    assert h.mode is .Help
+    let e = parse_args(["--bogus"])
+    assert e.mode is .Error && e.detail == "--bogus"
+}
+
+test "parse proc stat aggregate and core count" {
+    let text = "cpu  10 2 3 40 5 6 7 8 9 10\ncpu0 5 1 1 20 2 3 3 4 4 5\ncpu1 5 1 2 20 3 3 4 4 5 5\nintr 1\n"
+    let s = parse_cpu_stat(text)
+    assert s.cores == 2
+    let .Some(t) = s.times else { assert false }
+    assert t.total == 81
+    assert t.idle == 45
+}
+
+test "parse proc stat rejects missing or short aggregate" {
+    assert parse_cpu_stat("cpu0 1 2 3 4\n").times.is_none()
+    assert parse_cpu_stat("cpu 1 2 3\n").times.is_none()
+    assert parse_cpu_stat("cpu 1 x 3 4 5\n").times.is_none()
+}
+
+test "cpu delta metrics ignore idle and clamp edge cases" {
+    let a: Option<CpuTimes> = .Some(CpuTimes { total: 100, idle: 80 })
+    let b: Option<CpuTimes> = .Some(CpuTimes { total: 200, idle: 130 })
+    let pct = cpu_usage_pct(a, b) ?? -1.0
+    assert pct > 49.9 && pct < 50.1
+
+    let a2: Option<CpuTimes> = .Some(CpuTimes { total: 10, idle: 2 })
+    let b2: Option<CpuTimes> = .Some(CpuTimes { total: 20, idle: 7 })
+    let p2 = cpu_usage_pct(a2, b2) ?? -1.0
+    assert p2 == 50.0
+
+    let a3: Option<CpuTimes> = .Some(CpuTimes { total: 10, idle: 2 })
+    let b3: Option<CpuTimes> = .Some(CpuTimes { total: 20, idle: 15 })
+    let p3 = cpu_usage_pct(a3, b3) ?? -1.0
+    assert p3 == 0.0
+
+    let idle_a: Option<CpuTimes> = .Some(CpuTimes { total: 10, idle: 5 })
+    let idle_b: Option<CpuTimes> = .Some(CpuTimes { total: 30, idle: 25 })
+    assert (cpu_usage_pct(idle_a, idle_b) ?? -1.0) == 0.0
+    assert (cpu_usage_pct(a, a) ?? -1.0) == 0.0
+    assert cpu_usage_pct(.None, b).is_none()
+    assert cpu_usage_pct(a, .None).is_none()
+}
+
+test "memory parse uses MemAvailable and derives percent" {
+    let text = "MemTotal:       16000 kB\nMemFree:         1000 kB\nMemAvailable:    4000 kB\nBuffers:          200 kB\n"
+    let m = parse_meminfo(text) ?? MemInfo { total_kb: 0, available_kb: 0 }
+    assert m.total_kb == 16000
+    assert m.available_kb == 4000
+    assert mem_used_pct(m) == 75.0
+    assert parse_meminfo("MemTotal: 16000 kB\n").is_none()
+    assert parse_meminfo("MemTotal: 0 kB\nMemAvailable: 0 kB\n").is_none()
+    let clamped = MemInfo { total_kb: 100, available_kb: 200 }
+    assert mem_used_pct(clamped) == 0.0
+}
+
+test "df parse returns root used and free blocks" {
+    let text = "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/sda1 1000 750 250 75% /\n"
+    let d = parse_df(text) ?? DiskInfo { total_kb: 0, used_kb: 0, available_kb: 0 }
+    assert d.total_kb == 1000 && d.used_kb == 750 && d.available_kb == 250
+    assert disk_used_pct(d) == 75.0
+    assert parse_df("Filesystem 1024-blocks Used Available Capacity Mounted on\n").is_none()
+}
+
+test "rss parser and rank by rss then pid" {
+    assert (parse_vm_rss_kb("Name:\tpython\nVmRSS:\t   2048 kB\n") ?? 0) == 2048
+    assert parse_vm_rss_kb("Name:\tpython\n").is_none()
+
+    let procs: Vec<ProcInfo> = [
+        ProcInfo { pid: 9, rss_kb: 100, name: "a" },
+        ProcInfo { pid: 2, rss_kb: 500, name: "b" },
+        ProcInfo { pid: 7, rss_kb: 100, name: "c" },
+    ]
+    rank_processes(mut procs)
+    assert procs[0].pid == 2
+    assert procs[1].pid == 7
+    assert procs[2].pid == 9
+}
+
+test "docker parse splits tabs and sanitizes names" {
+    let e = std.text.from_scalar(27)
+    let text = "web\tUp 2 hours\nbad${e}[31mname\tUp 3 days (healthy)\n\n"
+    let cs = parse_docker_ps(text)
+    assert cs.len() == 2
+    assert cs[0].name == "web" && cs[0].status == "Up 2 hours"
+    assert cs[1].name == "bad?[31mname"
+    assert cs[1].status == "Up 3 days (healthy)"
+}
+
+test "sanitize strips terminal controls and truncate keeps utf8" {
+    let e = std.text.from_scalar(27)
+    let c1 = std.text.from_scalar(0x85)
+    let raw = "a\tb\nc${e}[2Jd${c1}e\x7ff"
+    let clean = sanitize(raw)
+    assert clean == "a?b?c?[2Jd?e?f"
+    assert !sanitize(clean).contains(std.text.from_scalar(27))
+
+    let long = "abcdefghij"
+    assert truncate(long, 10) == "abcdefghij"
+    assert truncate(long, 6) == "abc..."
+    assert truncate(long, 3) == "abc"
+    assert truncate("héllo", 4) == "h..."
+}
+
+test "bar, size and percent formatting" {
+    assert bar_filled(0.0, 20) == 0
+    assert bar_filled(50.0, 20) == 10
+    assert bar_filled(100.0, 20) == 20
+    assert bar_filled(150.0, 20) == 20
+    assert bar_filled(-5.0, 20) == 0
+
+    assert fmt_size(0) == "0K"
+    assert fmt_size(500) == "500K"
+    assert fmt_size(1024) == "1.0M"
+    assert fmt_size(1_048_576) == "1.0G"
+    assert fmt_size(12_211_396) == "11.6G"
+}
+
+priv fn sample_snapshot() -> Snapshot {
+    let procs: Vec<ProcInfo> = [
+        ProcInfo { pid: 42, rss_kb: 1_048_576, name: "python3" },
+        ProcInfo { pid: 7, rss_kb: 2048, name: "bad${std.text.from_scalar(27)}[31m" },
+    ]
+    let containers: Vec<Container> = [
+        Container { name: "web", status: "Up 2 hours" },
+        Container { name: "a-very-long-container-name-here", status: "Up 3 days (healthy) with an extremely long status that should be truncated to fit in eighty columns nicely" },
+    ]
+    Snapshot {
+        cpu_pct: .Some(34.2),
+        cores: 4,
+        mem: .Some(MemInfo { total_kb: 12_211_396, available_kb: 4_000_000 }),
+        disk: .Some(DiskInfo { total_kb: 48_000_000, used_kb: 40_000_000, available_kb: 8_000_000 }),
+        procs: procs,
+        docker_available: true,
+        containers: containers,
+    }
+}
+
+test "plain report is aligned within 80 cols and has no ansi" {
+    let text = render_report(sample_snapshot(), RenderOpts { rich: false, watch: false, frame: 0 })
+    let esc = std.text.from_scalar(27)
+    assert !text.contains(esc)
+    assert text.contains("CPU")
+    assert text.contains("34.2%")
+    assert text.contains("Memory")
+    assert text.contains("Disk /")
+    assert text.contains("Top processes by RSS")
+    assert text.contains("python3")
+    assert text.contains("Docker  2 running")
+    for line in text.lines() {
+        assert char_len(line) <= 80
+    }
+}
+
+test "rich report uses ansi color and still fits visible width" {
+    let text = render_report(sample_snapshot(), RenderOpts { rich: true, watch: true, frame: 2 })
+    let esc = std.text.from_scalar(27)
+    assert text.contains(esc)
+    assert text.contains("frame 3")
+    assert text.contains("Ctrl-C to quit")
+    assert text.contains("█")
+    for line in text.lines() {
+        assert char_len(line) <= 100
+    }
+}
+
+test "report gracefully shows unavailable sources and empty lists" {
+    let snap = Snapshot {
+        cpu_pct: .None,
+        cores: 0,
+        mem: .None,
+        disk: .None,
+        procs: [],
+        docker_available: false,
+        containers: [],
+    }
+    let text = render_report(snap, RenderOpts { rich: false, watch: false, frame: 0 })
+    assert text.contains("CPU     unavailable")
+    assert text.contains("Memory  unavailable")
+    assert text.contains("Disk /  unavailable")
+    assert text.contains("(no readable processes)")
+    assert text.contains("Docker  unavailable")
+    let esc = std.text.from_scalar(27)
+    assert !text.contains(esc)
+}
+
+test "help text documents flags and stays within 80 cols" {
+    let h = help_text()
+    assert h.contains("--watch")
+    assert h.contains("--help")
+    assert h.contains("Ctrl-C")
+    for line in h.lines() {
+        assert char_len(line) <= 80
+    }
+}
