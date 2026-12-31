@@ -10,6 +10,29 @@ priv fn dash_has_str(items: Vec<str>, needle: str) -> bool {
     false
 }
 
+priv fn dash_storage_disk_pair(used: Option<u64>, total: Option<u64>, available: Option<u64>) -> str {
+    match (used, total) {
+        (.Some(u), .Some(t)) => dash_desktop_disk_pair(u, t),
+        (.Some(u), .None) => dash_desktop_binary_trim(u),
+        _ => match available {
+            .Some(a) => dash_desktop_binary_trim(a),
+            .None => "n/a",
+        },
+    }
+}
+
+priv fn dash_storage_sev_role(sev: Severity, stale: bool) -> DashRole {
+    if stale {
+        .Stale
+    } else {
+        match sev {
+            .Ok => .Plain,
+            .Warning => .Warning,
+            .Critical => .Critical,
+        }
+    }
+}
+
 priv fn dash_render_storage(
     live: LiveSnapshot,
     history: LiveHistory,
@@ -18,96 +41,367 @@ priv fn dash_render_storage(
     view_ns: u64,
     width: u64,
     content_cap: u64
-) -> Vec<str> {
-    let out: Vec<str> = []
+) -> Vec<DashLine> {
+    let out: Vec<DashLine> = []
     if content_cap == 0 {
         return out
     }
+    let measure = std.num.min(width, 120)
+    let body_end = dash_desktop_body_end(measure, content_cap)
+    let palette = opts.palette
+    let sep = dash_phone_sep(palette)
+    dash_desktop_frame_open(mut out, measure, palette, content_cap)
     let s = live.storage
     let now = live.snapshot.captured_ns
-    let mounts_status = dash_freshness(s.mounts_status, s.mounts_captured_ns, now)
-    let devices_status = dash_freshness(s.devices_status, s.devices_captured_ns, now)
-    out.push(truncate_cells(
-        "${dash_focus_mark(state, 0)}Storage mounts: ${mounts_status}  devices: ${devices_status}",
-        width
-    ))
+    let window = dash_window_label(view_ns)
+    let mounts_phase = dash_desktop_state_phrase(s.mounts_status, s.mounts_captured_ns, now)
+    let devices_phase = dash_desktop_state_phrase(s.devices_status, s.devices_captured_ns, now)
+    let status_parts: Vec<str> = []
+    if !mounts_phase.is_empty() { status_parts.push("mounts ${mounts_phase}") }
+    if !devices_phase.is_empty() { status_parts.push("devices ${devices_phase}") }
+    let abnormal = !status_parts.is_empty()
+    let has_stale = s.mounts_status == .Stale || s.devices_status == .Stale
+    let summary_role: DashRole = if has_stale {
+        .Stale
+    } else if abnormal {
+        .Muted
+    } else if state.focus == 0 {
+        .Focus
+    } else {
+        .Heading
+    }
+    let summary = "${dash_focus_mark(state, 0)}Storage"
+    if !status_parts.is_empty() {
+        let first = status_parts[0]
+        let status_text = first.clone()
+        let k = 1u64
+        while k < status_parts.len() {
+            status_text.push(sep)
+            status_text.push(status_parts[k])
+            k += 1
+        }
+        summary.push("  ")
+        summary.push(status_text)
+    }
+    dash_push_line(mut out, summary, measure, body_end, summary_role)
     if s.mounts_reason is .Some(reason) {
-        out.push(truncate_cells("  mounts reason: ${sanitize(reason)}", width))
+        dash_push_line(mut out, "  mounts reason: ${sanitize(reason)}", measure, body_end, .Muted)
     }
     if s.devices_reason is .Some(reason) {
-        out.push(truncate_cells("  devices reason: ${sanitize(reason)}", width))
+        dash_push_line(mut out, "  devices reason: ${sanitize(reason)}", measure, body_end, .Muted)
     }
-    let root_trend = dash_trend_fixed(
-        history.disk_percent.window("disk:/", now, view_ns),
-        if width >= 80 { 12 } else { 8 },
-        opts.palette
-    )
-    if out.len() < content_cap {
-        out.push(truncate_cells(
-            "  root pressure trend (${dash_window_label(view_ns)}): ${root_trend}",
-            width
-        ))
-    }
-    if out.len() >= content_cap {
-        return out
-    }
-    out.push(truncate_cells("${dash_focus_mark(state, 0)}Mounts (${s.mounts.len()})", width))
-    if out.len() >= content_cap {
-        return out
-    }
-    if s.mounts_status != .Ok && s.mounts_status != .Stale {
-        out.push(truncate_cells("  ${dash_status(s.mounts_status)}", width))
-    } else if s.mounts.is_empty() {
-        out.push(truncate_cells("  (no mounted filesystems observed)", width))
+
+    let show_bar = measure >= 40
+    let bar_w = if measure >= 100 {
+        16u64
+    } else if measure >= 80 {
+        14u64
+    } else if measure >= 60 {
+        10u64
+    } else if measure >= 40 {
+        4u64
     } else {
-        let rows: Vec<str> = []
-        for mount in s.mounts {
-            let point = sanitize(mount.mount_point)
+        0u64
+    }
+    let mounts_usable = s.mounts_status == .Ok || s.mounts_status == .Stale
+    let root_idx: Option<u64> = .None
+    let ri = 0u64
+    while ri < s.mounts.len() {
+        if s.mounts[ri].mount_point == "/" {
+            root_idx = .Some(ri)
+            break
+        }
+        ri += 1
+    }
+    match root_idx {
+        .Some(idx) => {
+            let rm = s.mounts[idx]
+            let root_state = if !mounts_usable { s.mounts_status } else { rm.status }
+            let root_label_w = if measure >= 40 { 8u64 } else { 6u64 }
+            if root_state != .Ok && root_state != .Stale {
+                let phase = dash_desktop_state_phrase(root_state, s.mounts_captured_ns, now)
+                dash_push_line(
+                    mut out,
+                    "${dash_cell("Root", root_label_w)} ${phase}",
+                    measure,
+                    body_end,
+                    dash_desktop_state_role(root_state)
+                )
+            } else {
+                let stale_root = root_state == .Stale || s.mounts_status == .Stale
+                let pct = storage_pressure_percent(rm)
+                let pair = dash_storage_disk_pair(rm.used_bytes, rm.total_bytes, rm.available_bytes)
+                if stale_root {
+                    let phase = dash_desktop_state_phrase(.Stale, s.mounts_captured_ns, now)
+                    let pct_part = match pct {
+                        .Some(v) => "${sep}last ${dash_fmt_pct(.Some(v))}",
+                        .None => "",
+                    }
+                    let line = "${dash_cell("Root", root_label_w)} ${phase}${pct_part}  ${pair}"
+                    let compact = "${dash_cell("Root", root_label_w)} ${phase}${pct_part} ${pair}"
+                    let chosen = if display_width(line) <= measure { line } else { compact }
+                    dash_push_line(mut out, chosen, measure, body_end, .Stale)
+                } else {
+                    match pct {
+                        .Some(v) => {
+                            let sev = dash_sev_high(v, opts.thresholds.disk_warning, opts.thresholds.disk_critical)
+                            let sev_part = if sev == .Ok { "" } else { " ${dash_sev_name(sev)}" }
+                            let bar_part = if show_bar {
+                                "  ${dash_desktop_bar(v, bar_w, palette)}"
+                            } else {
+                                ""
+                            }
+                            let base = "${dash_cell("Root", root_label_w)} ${dash_fmt_pct(.Some(v))}${sev_part}"
+                            let line = "${base}${bar_part}  ${pair}"
+                            let plain = "${base}  ${pair}"
+                            let compact = "${base} ${pair}"
+                            let chosen = if show_bar && display_width(line) <= measure {
+                                line
+                            } else if display_width(plain) <= measure {
+                                plain
+                            } else {
+                                compact
+                            }
+                            dash_push_line(
+                                mut out,
+                                chosen,
+                                measure,
+                                body_end,
+                                dash_storage_sev_role(sev, false)
+                            )
+                        },
+                        .None => {
+                            dash_push_line(
+                                mut out,
+                                "${dash_cell("Root", root_label_w)} n/a capacity",
+                                measure,
+                                body_end,
+                                .Muted
+                            )
+                        },
+                    }
+                }
+                if measure >= 40 && out.len() < body_end {
+                    let root_trend = dash_trend_fixed(
+                        history.disk_percent.window("disk:/", now, view_ns),
+                        if measure >= 80 { 12 } else { 8 },
+                        palette
+                    )
+                    let trend_role: DashRole = if stale_root { .Stale } else { .Muted }
+                    dash_push_line(
+                        mut out,
+                        "  root pressure trend ${window}: ${root_trend}",
+                        measure,
+                        body_end,
+                        trend_role
+                    )
+                }
+            }
+        },
+        .None => {
+            let phase = if mounts_usable {
+                "unavailable"
+            } else {
+                dash_desktop_state_phrase(s.mounts_status, s.mounts_captured_ns, now)
+            }
+            let root_role: DashRole = if mounts_usable {
+                .Muted
+            } else {
+                dash_desktop_state_role(s.mounts_status)
+            }
+            dash_push_line(
+                mut out,
+                "${dash_cell("Root", if measure >= 40 { 8 } else { 6 })} ${phase}",
+                measure,
+                body_end,
+                root_role
+            )
+        },
+    }
+
+    dash_push_line(mut out, "Mounts (${s.mounts.len()})", measure, body_end, .Heading)
+    let mount_label_w = if measure >= 40 { 7u64 } else { 1u64 }
+    let mi = 0u64
+    while mi < s.mounts.len() {
+        let pw = display_width(sanitize(s.mounts[mi].mount_point))
+        if pw > mount_label_w && pw <= 14 {
+            mount_label_w = pw
+        }
+        mi += 1
+    }
+    if !mounts_usable {
+        dash_push_line(
+            mut out,
+            "  ${mounts_phase}: no current mount sample",
+            measure,
+            body_end,
+            dash_desktop_state_role(s.mounts_status)
+        )
+    } else if s.mounts.is_empty() {
+        dash_push_line(mut out, "  (no mounted filesystems observed)", measure, body_end, .Muted)
+    } else {
+        let remaining = if body_end > out.len() { body_end - out.len() } else { 0u64 }
+        let reserve_devices = if remaining >= 4 { 2u64 } else { 0u64 }
+        let mount_cap = if remaining > reserve_devices { remaining - reserve_devices } else { remaining }
+        let overflow_mounts = s.mounts.len() > mount_cap
+        let show = if overflow_mounts && mount_cap >= 2 { mount_cap - 1 } else { mount_cap }
+        let i = 0u64
+        while i < s.mounts.len() && i < show {
+            let mount = s.mounts[i]
+            let point = short_name(sanitize(mount.mount_point), mount_label_w)
+            let usable_mount = mount.status == .Ok || mount.status == .Stale
+            let stale_mount = s.mounts_status == .Stale || mount.status == .Stale
+            let pair = dash_storage_disk_pair(mount.used_bytes, mount.total_bytes, mount.available_bytes)
             let fs = sanitize(mount.fs_type)
             let source = sanitize(mount.source)
-            if mount.status != .Ok {
-                rows.push("  ${point} ${dash_status(mount.status)} [${fs}] ${source}")
+            if !usable_mount {
+                let phase = dash_desktop_state_phrase(mount.status, s.mounts_captured_ns, now)
+                dash_push_line(
+                    mut out,
+                    "  ${dash_cell(point, mount_label_w)}  ${phase}",
+                    measure,
+                    body_end,
+                    dash_desktop_state_role(mount.status)
+                )
+            } else if stale_mount {
+                let phase = dash_desktop_state_phrase(.Stale, s.mounts_captured_ns, now)
+                let pct = storage_pressure_percent(mount)
+                let pct_part = match pct {
+                    .Some(v) => "${sep}last ${dash_fmt_pct(.Some(v))}",
+                    .None => "",
+                }
+                let line = "  ${dash_cell(point, mount_label_w)}  ${phase}${pct_part}  ${pair}"
+                dash_push_line(mut out, line, measure, body_end, .Stale)
             } else {
                 let pct = storage_pressure_percent(mount)
-                let sev: Severity = match pct {
-                    .Some(v) => dash_sev_high(v, opts.thresholds.disk_warning, opts.thresholds.disk_critical),
-                    .None => .Ok,
-                }
-                if width >= 80 {
-                    rows.push("  ${point} ${dash_fmt_pct(pct)} ${dash_sev_name(sev)} used ${dash_fmt_opt_bytes(mount.used_bytes)} free ${dash_fmt_opt_bytes(mount.available_bytes)} of ${dash_fmt_opt_bytes(mount.total_bytes)} [${fs}] ${source}")
-                } else {
-                    rows.push("  ${point} ${dash_fmt_pct(pct)} ${dash_sev_name(sev)} free ${dash_fmt_opt_bytes(mount.available_bytes)}/${dash_fmt_opt_bytes(mount.total_bytes)}")
+                match pct {
+                    .Some(v) => {
+                        let sev = dash_sev_high(
+                            v,
+                            opts.thresholds.disk_warning,
+                            opts.thresholds.disk_critical
+                        )
+                        let sev_part = if sev == .Ok { "" } else { " ${dash_sev_name(sev)}" }
+                        let base = "  ${dash_cell(point, mount_label_w)} ${dash_fmt_pct(.Some(v))}${sev_part}"
+                        let bar = dash_desktop_bar(v, bar_w, palette)
+                        let plain_line = "${base}  ${pair}"
+                        let compact_line = "${base} ${pair}"
+                        let bar_line = "${base}  ${bar}  ${pair}"
+                        let full_line = if measure >= 80 && !fs.is_empty() {
+                            "${bar_line}  ${fs} ${source}"
+                        } else {
+                            bar_line.clone()
+                        }
+                        let chosen = if show_bar && display_width(full_line) <= measure {
+                            full_line
+                        } else if show_bar && display_width(bar_line) <= measure {
+                            bar_line
+                        } else if display_width(plain_line) <= measure {
+                            plain_line
+                        } else if display_width(compact_line) <= measure {
+                            compact_line
+                        } else {
+                            plain_line
+                        }
+                        dash_push_line(
+                            mut out,
+                            chosen,
+                            measure,
+                            body_end,
+                            dash_storage_sev_role(sev, false)
+                        )
+                    },
+                    .None => {
+                        dash_push_line(
+                            mut out,
+                            "  ${dash_cell(point, mount_label_w)}  n/a capacity  ${pair}",
+                            measure,
+                            body_end,
+                            .Muted
+                        )
+                    },
                 }
             }
+            i += 1
         }
-        let remaining = content_cap - out.len()
-        let reserve_devices = if content_cap >= 8 { 2u64 } else { 0u64 }
-        let mount_cap = if remaining > reserve_devices { remaining - reserve_devices } else { remaining }
-        dash_append_limited(mut out, rows, mount_cap, width)
-    }
-    if out.len() >= content_cap {
-        return out
-    }
-    out.push(truncate_cells("${dash_focus_mark(state, 1)}Devices (${s.devices.len()})", width))
-    if out.len() >= content_cap {
-        return out
-    }
-    if s.devices_status != .Ok && s.devices_status != .Stale {
-        out.push(truncate_cells("  ${dash_status(s.devices_status)}", width))
-    } else if s.devices.is_empty() {
-        out.push(truncate_cells("  (no block devices observed)", width))
-    } else {
-        let rows: Vec<str> = []
-        for device in s.devices {
-            if width >= 40 {
-                rows.push("  ${sanitize(device.name)} read ${dash_fmt_rate(device.read_bytes_per_second)} write ${dash_fmt_rate(device.write_bytes_per_second)}")
+        if overflow_mounts && out.len() < body_end {
+            let omitted = s.mounts.len() - show
+            if show == 0 {
+                dash_push_line(mut out, "  ... ${omitted} mounts omitted", measure, body_end, .Muted)
             } else {
-                rows.push("  ${sanitize(device.name)} r ${dash_fmt_rate_short(device.read_bytes_per_second)} w ${dash_fmt_rate_short(device.write_bytes_per_second)}")
+                dash_push_line(mut out, "  ... ${omitted} more mounts", measure, body_end, .Muted)
             }
         }
-        let remaining = content_cap - out.len()
-        dash_append_limited(mut out, rows, remaining, width)
     }
+
+    let devices_usable = s.devices_status == .Ok || s.devices_status == .Stale
+    let devices_marker = dash_focus_mark(state, 1)
+    let devices_role: DashRole = if s.devices_status == .Stale {
+        .Stale
+    } else if !devices_usable {
+        .Muted
+    } else if state.focus == 1 {
+        .Focus
+    } else {
+        .Heading
+    }
+    dash_push_line(
+        mut out,
+        "${devices_marker}Devices (${s.devices.len()})",
+        measure,
+        body_end,
+        devices_role
+    )
+    if !devices_usable {
+        dash_push_line(
+            mut out,
+            "  ${devices_phase}: no current device sample",
+            measure,
+            body_end,
+            dash_desktop_state_role(s.devices_status)
+        )
+    } else if s.devices.is_empty() {
+        dash_push_line(mut out, "  (no block devices observed)", measure, body_end, .Muted)
+    } else {
+        let stale_devices = s.devices_status == .Stale
+        let available = if body_end > out.len() { body_end - out.len() } else { 0u64 }
+        let overflow_devices = s.devices.len() > available
+        let show = if overflow_devices && available >= 2 { available - 1 } else { available }
+        let name_w = if measure >= 60 { 10u64 } else { 6u64 }
+        let i = 0u64
+        while i < s.devices.len() && i < show {
+            let device = s.devices[i]
+            let name = short_name(sanitize(device.name), name_w)
+            let read_text = dash_desktop_rate(device.read_bytes_per_second)
+            let write_text = dash_desktop_rate(device.write_bytes_per_second)
+            let rate_missing = device.read_bytes_per_second is .None || device.write_bytes_per_second is .None
+            let line = if stale_devices {
+                "  ${dash_cell(name, name_w)}  last read ${read_text}${sep}last write ${write_text}"
+            } else if measure >= 60 {
+                "  ${dash_cell(name, name_w)}  read ${read_text}${sep}write ${write_text}"
+            } else {
+                "  ${name} r ${read_text}${sep}w ${write_text}"
+            }
+            let role: DashRole = if stale_devices {
+                .Stale
+            } else if rate_missing {
+                .Muted
+            } else {
+                .Plain
+            }
+            dash_push_line(mut out, line, measure, body_end, role)
+            i += 1
+        }
+        if overflow_devices && out.len() < body_end {
+            let omitted = s.devices.len() - show
+            if show == 0 {
+                dash_push_line(mut out, "  ... ${omitted} devices omitted", measure, body_end, .Muted)
+            } else {
+                dash_push_line(mut out, "  ... ${omitted} more devices", measure, body_end, .Muted)
+            }
+        }
+    }
+    dash_desktop_frame_close(mut out, measure, palette, content_cap)
     out
 }
 

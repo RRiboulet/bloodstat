@@ -289,7 +289,7 @@ priv fn dash_test_strip_sgr(line: str) -> str {
 
 priv fn dash_test_normalize_palette_line(line: str) -> str {
     let out = dash_test_strip_sgr(line)
-    for ch in ["█", "░", "·", "▁", "▂", "▃", "▄", "▅", "▆", "▇", "#", "-", "_", ".", "=", "+", "*", "@", "?"] {
+    for ch in ["█", "░", "·", "▁", "▂", "▃", "▄", "▅", "▆", "▇", "•", "|", "—", "─", "↓", "↑", "v", "^", "#", "-", "_", ".", "=", "+", "*", "@", "?"] {
         out = out.replace(ch, "x")
     }
     out
@@ -319,4 +319,14 @@ priv fn dash_test_assert_ascii_bytes(lines: Vec<str>) {
             i += 1
         }
     }
+}
+
+priv fn dash_test_frame_has_no_esc(lines: Vec<str>) -> bool {
+    let e = std.text.from_scalar(27)
+    for line in lines {
+        if line.contains(e) {
+            return false
+        }
+    }
+    true
 }

@@ -119,8 +119,9 @@ priv fn dashboard_container_items_from_metrics(metrics: DockerMetrics) -> Vec<Co
 }
 
 /// Number of list entries actually visible per page in the current view.
-/// Desktop keeps the historical height-2 page; phone Processes/Docker use the
-/// compact multi-line list capacity so PageUp/PageDown never skips entries.
+/// Desktop list views use the same capacity calculation as their renderers,
+/// accounting for frame, summary/header and range rows; phone Processes/Docker
+/// keep the compact multi-line list capacity so paging never skips entries.
 pub fn dashboard_page_capacity(
     state: NavigationState,
     live: LiveSnapshot,
@@ -132,7 +133,19 @@ pub fn dashboard_page_capacity(
     }
     let desktop = if height > 2 { height - 2 } else { 1 }
     if !dash_phone_shell_active(width, height) {
-        return desktop
+        let content_cap = if height > 2 { height - 2 } else { 0u64 }
+        let rows = match state.view {
+            .Processes => dash_process_desktop_rows_capacity(
+                std.num.min(width, 160),
+                content_cap
+            ),
+            .Docker => dash_docker_desktop_rows_capacity(
+                std.num.min(width, 120),
+                content_cap
+            ),
+            _ => desktop,
+        }
+        return if rows == 0 { 1 } else { rows }
     }
     let content_cap = if height > 2 { height - 2 } else { 1 }
     let rows = match state.view {
@@ -179,7 +192,7 @@ pub fn render_dashboard_with_containers(
     let header_plain = if phone_shell {
         dash_phone_header(live, state, opts.palette, width)
     } else {
-        dash_header(state, width)
+        dash_header(live, state, opts.palette, width)
     }
     let footer_plain = if phone_shell {
         dash_phone_footer(state, window, width)
@@ -209,22 +222,22 @@ pub fn render_dashboard_with_containers(
             .Docker => if phone_shell {
                 dash_render_docker_phone(live, state, containers, opts, width, content_cap)
             } else {
-                dash_render_docker(live, state, containers, width, content_cap)
+                dash_render_docker(live, state, containers, opts.palette, width, content_cap)
             },
             .Network => if phone_shell {
                 dash_render_network_phone(live, history, state, opts, view_ns, width, content_cap)
             } else {
-                dash_plain_lines(dash_render_network(live, history, state, opts, view_ns, width, content_cap))
+                dash_render_network(live, history, state, opts, view_ns, width, content_cap)
             },
             .Storage => if phone_shell {
                 dash_render_storage_phone(live, history, state, opts, view_ns, width, content_cap)
             } else {
-                dash_plain_lines(dash_render_storage(live, history, state, opts, view_ns, width, content_cap))
+                dash_render_storage(live, history, state, opts, view_ns, width, content_cap)
             },
             .System => if phone_shell {
                 dash_render_system_phone(live, history, state, opts, view_ns, width, content_cap)
             } else {
-                dash_plain_lines(dash_render_system(live, history, state, opts, view_ns, width, content_cap))
+                dash_render_system(live, history, state, opts, view_ns, width, content_cap)
             },
         }
     }

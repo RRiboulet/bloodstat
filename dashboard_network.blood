@@ -1,6 +1,18 @@
 /// Ownership: desktop and phone Network views.
 namespace main
 
+priv fn dash_network_interface_name_width(live: LiveSnapshot, width: u64) -> u64 {
+    let name_w = 12u64
+    let limit = if width >= 80 { 16u64 } else { 12u64 }
+    for iface in live.network.interfaces {
+        let nw = display_width(sanitize(iface.name))
+        if nw > name_w && nw <= limit {
+            name_w = nw
+        }
+    }
+    name_w
+}
+
 priv fn dash_render_network(
     live: LiveSnapshot,
     history: LiveHistory,
@@ -9,96 +21,264 @@ priv fn dash_render_network(
     view_ns: u64,
     width: u64,
     content_cap: u64
-) -> Vec<str> {
-    let out: Vec<str> = []
+) -> Vec<DashLine> {
+    let out: Vec<DashLine> = []
     if content_cap == 0 {
         return out
     }
-    let n = live.network
+    let measure = std.num.min(width, 120)
+    let body_end = dash_desktop_body_end(measure, content_cap)
     let palette = opts.palette
+    dash_desktop_frame_open(mut out, measure, palette, content_cap)
+    let n = live.network
     let now = live.snapshot.captured_ns
     let window = dash_window_label(view_ns)
-    let net_status = if n.interfaces.is_empty()
-        && n.aggregate_rx_bytes_per_second.is_none()
-        && n.aggregate_tx_bytes_per_second.is_none()
-    {
-        "no current interface sample"
+    let down = dash_phone_down(palette)
+    let up = dash_phone_up(palette)
+    let sep = dash_phone_sep(palette)
+    let agg_rx = n.aggregate_rx_bytes_per_second
+    let agg_tx = n.aggregate_tx_bytes_per_second
+    let agg_missing = agg_rx is .None && agg_tx is .None
+    let no_data = agg_missing && n.interfaces.is_empty()
+    let marker0 = dash_focus_mark(state, 0)
+    let head_role: DashRole = if no_data || agg_missing {
+        .Muted
+    } else if state.focus == 0 {
+        .Focus
     } else {
-        dash_freshness(.Ok, .Some(n.captured_ns), now)
+        .Heading
     }
-    out.push(truncate_cells(
-        "${dash_focus_mark(state, 0)}Network aggregate (excludes loopback)  ${net_status}",
-        width
-    ))
-    out.push(truncate_cells(
-        "  rx ${dash_fmt_rate(n.aggregate_rx_bytes_per_second)}  tx ${dash_fmt_rate(n.aggregate_tx_bytes_per_second)}",
-        width
-    ))
-    let agg_rx = dash_trend_auto(
-        history.network_rx_bps.window("network:rx", now, view_ns),
-        if width >= 80 { 12 } else { 8 },
-        palette
-    )
-    let agg_tx = dash_trend_auto(
-        history.network_tx_bps.window("network:tx", now, view_ns),
-        if width >= 80 { 12 } else { 8 },
-        palette
-    )
-    if out.len() < content_cap {
-        if width >= 80 {
-            out.push(truncate_cells("  trend ${window}: rx ${agg_rx}  tx ${agg_tx}", width))
-        } else {
-            out.push(truncate_cells("  rx trend ${window}: ${agg_rx}", width))
-            if out.len() < content_cap {
-                out.push(truncate_cells("  tx trend ${window}: ${agg_tx}", width))
+    let head_suffix = if no_data {
+        "  unavailable"
+    } else if agg_missing {
+        "  aggregate unavailable"
+    } else {
+        ""
+    }
+    if measure < 38 {
+        dash_push_line(
+            mut out,
+            "${marker0}Network aggregate${head_suffix}",
+            measure,
+            body_end,
+            head_role
+        )
+        dash_push_line(mut out, "  excludes loopback", measure, body_end, .Muted)
+    } else {
+        dash_push_line(
+            mut out,
+            "${marker0}Network aggregate (excludes loopback)${head_suffix}",
+            measure,
+            body_end,
+            head_role
+        )
+    }
+    if no_data {
+        dash_push_line(mut out, "  no current interface sample", measure, body_end, .Muted)
+    } else {
+        let rx_text = dash_desktop_rate(agg_rx)
+        let tx_text = dash_desktop_rate(agg_tx)
+        dash_push_line(
+            mut out,
+            "  ${down} ${rx_text}   ${up} ${tx_text}",
+            measure,
+            body_end,
+            if agg_missing { .Muted } else { .Plain }
+        )
+        if measure >= 40 && out.len() < body_end {
+            let spark_w = if measure >= 80 { 12u64 } else { 8u64 }
+            let agg_rx_trend = dash_trend_auto(
+                history.network_rx_bps.window("network:rx", now, view_ns),
+                spark_w,
+                palette
+            )
+            let agg_tx_trend = dash_trend_auto(
+                history.network_tx_bps.window("network:tx", now, view_ns),
+                spark_w,
+                palette
+            )
+            if measure >= 60 {
+                dash_push_line(
+                    mut out,
+                    "  trend ${window}  ${down} ${agg_rx_trend}  ${up} ${agg_tx_trend}",
+                    measure,
+                    body_end,
+                    .Muted
+                )
+            } else {
+                dash_push_line(mut out, "  ${down} trend ${window}: ${agg_rx_trend}", measure, body_end, .Muted)
+                dash_push_line(mut out, "  ${up} trend ${window}: ${agg_tx_trend}", measure, body_end, .Muted)
             }
         }
     }
-    if out.len() >= content_cap {
-        return out
-    }
-    out.push(truncate_cells("${dash_focus_mark(state, 1)}Interfaces (${n.interfaces.len()})", width))
-    if out.len() >= content_cap {
-        return out
-    }
-    if n.interfaces.is_empty() {
-        out.push(truncate_cells("  (no interfaces observed)", width))
-    }
-    let rows: Vec<str> = []
-    for iface in n.interfaces {
-        let name = sanitize(iface.name)
-        let scope = if iface.is_loopback { " (loopback)" } else { "" }
-        let rx_trend = dash_trend_auto(
-            history.interface_rx_bps.window(iface.name, now, view_ns),
-            8,
-            palette
-        )
-        let tx_trend = dash_trend_auto(
-            history.interface_tx_bps.window(iface.name, now, view_ns),
-            8,
-            palette
-        )
-        if width >= 80 {
-            rows.push("  ${dash_cell(name, 12)}${scope} rx ${dash_fmt_rate(iface.rx_bytes_per_second)} tx ${dash_fmt_rate(iface.tx_bytes_per_second)} trend rx ${rx_trend} tx ${tx_trend}")
-        } else if width >= 40 {
-            rows.push("  ${name}${scope} rx ${dash_fmt_rate(iface.rx_bytes_per_second)} tx ${dash_fmt_rate(iface.tx_bytes_per_second)}")
-            rows.push("    trend rx ${rx_trend} tx ${tx_trend}")
+    let iface_marker = dash_focus_mark(state, 1)
+    let iface_role: DashRole = if state.focus == 1 { .Focus } else { .Heading }
+    let n_if = n.interfaces.len()
+    let base = out.len()
+    let two_line = measure >= 60
+    let add_blank = false
+    let use_two = false
+    let show_count = n_if
+    let overflow = false
+    if n_if > 0 {
+        let avail_with_blank = if body_end > base + 2 { body_end - (base + 2) } else { 0u64 }
+        let avail_no_blank = if body_end > base + 1 { body_end - (base + 1) } else { 0u64 }
+        if two_line && n_if * 2 <= avail_with_blank {
+            add_blank = true
+            use_two = true
+        } else if two_line && n_if * 2 <= avail_no_blank {
+            use_two = true
+        } else if n_if <= avail_with_blank {
+            add_blank = true
+        } else if n_if <= avail_no_blank {
+            // Compact one-line entries fit after collapsing the blank row.
         } else {
-            rows.push("  ${name} r ${dash_fmt_rate_short(iface.rx_bytes_per_second)} t ${dash_fmt_rate_short(iface.tx_bytes_per_second)}")
+            overflow = true
+            // Reserve one line for the omitted count; never emit a partial entry.
+            show_count = if avail_no_blank > 1 { avail_no_blank - 1 } else { 0u64 }
+            if show_count > n_if { show_count = n_if }
+        }
+    } else if measure >= 40 && body_end > base + 3 {
+        add_blank = true
+    }
+    if add_blank && out.len() < body_end {
+        out.push(dash_blank())
+    }
+    dash_push_line(
+        mut out,
+        "${iface_marker}Interfaces (${n_if})",
+        measure,
+        body_end,
+        iface_role
+    )
+    if n_if == 0 {
+        dash_push_line(mut out, "  (no interfaces observed)", measure, body_end, .Muted)
+    } else {
+        let name_w = dash_network_interface_name_width(live, measure)
+        let i = 0u64
+        while i < show_count {
+            let iface = n.interfaces[i]
+            let loop_note = if iface.is_loopback { " (loopback)" } else { "" }
+            let rx = dash_desktop_rate(iface.rx_bytes_per_second)
+            let tx = dash_desktop_rate(iface.tx_bytes_per_second)
+            let rate_missing = iface.rx_bytes_per_second is .None || iface.tx_bytes_per_second is .None
+            let row_role: DashRole = if rate_missing { .Muted } else { .Plain }
+            if use_two {
+                let name = short_name(sanitize(iface.name), name_w)
+                let row = "  ${dash_cell(name, name_w)}${loop_note}  ${down} ${rx}  ${up} ${tx}"
+                dash_push_line(mut out, row, measure, body_end, row_role)
+                let if_rx = dash_trend_auto(
+                    history.interface_rx_bps.window(iface.name, now, view_ns),
+                    if measure >= 80 { 8 } else { 6 },
+                    palette
+                )
+                let if_tx = dash_trend_auto(
+                    history.interface_tx_bps.window(iface.name, now, view_ns),
+                    if measure >= 80 { 8 } else { 6 },
+                    palette
+                )
+                dash_push_line(
+                    mut out,
+                    "    trend ${window}  ${down} ${if_rx}  ${up} ${if_tx}",
+                    measure,
+                    body_end,
+                    .Muted
+                )
+            } else if measure >= 60 {
+                let spark_w = if measure >= 80 { 8u64 } else { 4u64 }
+                let if_rx_spark = dash_sparkline(
+                    history.interface_rx_bps.window(iface.name, now, view_ns),
+                    spark_w,
+                    palette,
+                    .None
+                )
+                let if_tx_spark = dash_sparkline(
+                    history.interface_tx_bps.window(iface.name, now, view_ns),
+                    spark_w,
+                    palette,
+                    .None
+                )
+                let rates_tail = "  ${down} ${rx}  ${up} ${tx}"
+                let trend_tail = "  trend ${window}  ${down} ${if_rx_spark}  ${up} ${if_tx_spark}"
+                let fixed_full = 2 + display_width(loop_note) + display_width(rates_tail) + display_width(trend_tail)
+                let line = ""
+                if fixed_full < measure {
+                    let budget = measure - fixed_full
+                    let nw = std.num.min(name_w, budget)
+                    line.push("  ")
+                    line.push(dash_cell(short_name(sanitize(iface.name), nw), nw))
+                    line.push(loop_note)
+                    line.push(rates_tail)
+                    line.push(trend_tail)
+                } else {
+                    let fixed_small = 2 + display_width(rates_tail) + display_width(trend_tail)
+                    let budget = if measure > fixed_small { measure - fixed_small } else { 1u64 }
+                    let nw = std.num.min(name_w, budget)
+                    line.push("  ")
+                    line.push(dash_cell(short_name(sanitize(iface.name), nw), nw))
+                    line.push(rates_tail)
+                    line.push(trend_tail)
+                }
+                dash_push_line(mut out, line, measure, body_end, row_role)
+            } else if measure >= 40 {
+                let rates_tail = "  ${down} ${rx}  ${up} ${tx}"
+                let rates_w = display_width(rates_tail)
+                let room = if measure > 2 + rates_w { measure - 2 - rates_w } else { 0u64 }
+                let clean_name = sanitize(iface.name)
+                let name_limit = std.num.min(name_w, display_width(clean_name))
+                let note_w = display_width(loop_note)
+                let show_note = iface.is_loopback && room >= name_limit + note_w
+                let name_budget = if show_note { room - note_w } else { room }
+                let name = if name_budget > 0 {
+                    short_name(clean_name, std.num.min(name_w, name_budget))
+                } else {
+                    ""
+                }
+                let row = if show_note {
+                    "  ${name}${loop_note}${rates_tail}"
+                } else {
+                    "  ${name}${rates_tail}"
+                }
+                dash_push_line(mut out, row, measure, body_end, row_role)
+            } else {
+                let tail = " ${down} ${rx}  ${up} ${tx}"
+                let tail_w = display_width(tail)
+                let compact_name_w = if measure > tail_w + 2 { measure - tail_w - 2 } else { 1u64 }
+                let compact = "  ${short_name(sanitize(iface.name), compact_name_w)}${tail}"
+                dash_push_line(mut out, compact, measure, body_end, row_role)
+            }
+            i += 1
+        }
+        if overflow {
+            let omitted = n_if - show_count
+            if show_count == 0 {
+                dash_push_line(mut out, "  ... ${omitted} interfaces omitted", measure, body_end, .Muted)
+            } else {
+                dash_push_line(mut out, "  ... ${omitted} more interfaces", measure, body_end, .Muted)
+            }
+        } else {
+            let current_names: Vec<str> = []
+            for iface in n.interfaces {
+                current_names.push(iface.name.clone())
+            }
+            for key in history.interface_rx_bps.keys() {
+                let present = dash_has_str(current_names, key)
+                if !present && out.len() < body_end {
+                    let prefix = "  absent now: "
+                    let pw = display_width(prefix)
+                    let nm_w = if measure > pw { measure - pw } else { 1u64 }
+                    dash_push_line(
+                        mut out,
+                        "${prefix}${short_name(sanitize(key), nm_w)}${sep}history retained",
+                        measure,
+                        body_end,
+                        .Muted
+                    )
+                }
+            }
         }
     }
-    let current_names: Vec<str> = []
-    for iface in n.interfaces {
-        current_names.push(iface.name.clone())
-    }
-    for key in history.interface_rx_bps.keys() {
-        let present = dash_has_str(current_names, key)
-        if !present {
-            rows.push("  (absent now) ${sanitize(key)} — history retained by interface name")
-        }
-    }
-    let remaining = content_cap - out.len()
-    dash_append_limited(mut out, rows, remaining, width)
+    dash_desktop_frame_close(mut out, measure, palette, content_cap)
     out
 }
 

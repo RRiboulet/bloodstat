@@ -148,33 +148,45 @@ priv fn dash_overview_docker_block(
     out
 }
 
+priv fn dash_docker_desktop_rows_capacity(measure: u64, content_cap: u64) -> u64 {
+    dash_desktop_list_rows_capacity(
+        measure,
+        content_cap,
+        dash_desktop_frame_rows(measure, content_cap) + 3
+    )
+}
+
 priv fn dash_docker_name_width(width: u64) -> u64 {
     if width >= 120 {
-        std.num.clamp(width - 62, 12, 48)
+        std.num.clamp(width - 83, 12, 43)
     } else if width >= 80 {
-        std.num.clamp(width - 50, 10, 24)
+        std.num.clamp(width - 58, 10, 43)
     } else if width >= 40 {
-        std.num.clamp(width - 24, 6, 16)
+        if width > 30 { width - 30 } else { 6 }
     } else {
         std.num.max(std.num.min(width, 10), 4)
     }
 }
 
-priv fn dash_docker_heading(width: u64) -> str {
+priv fn dash_docker_heading(width: u64, stale: bool) -> str {
     let name_w = dash_docker_name_width(width)
+    let last_head = if stale { " ${dash_cell("LAST", 4)}" } else { "" }
     if width >= 120 {
-        return "  ${dash_cell("NAME", name_w)} ${dash_cell("ID", 12)} ${dash_cell("STATE", 10)} ${dash_cell("HEALTH", 9)} ${dash_cell("RST", 5)} ${dash_cell("CPU", 6)} ${dash_cell("MEM", 12)} STATUS"
+        return "  ${dash_cell("NAME", name_w)}${last_head} ${dash_cell("ID", 12)} ${dash_cell("STATE", 10)} ${dash_cell("HEALTH", 9)} ${dash_cell("RESTARTS", 8)} ${dash_pad_left("CPU", 7)} ${dash_pad_left("MEM", 12)} STATUS"
     }
     if width >= 80 {
-        return "  ${dash_cell("NAME", name_w)} ${dash_cell("ID", 8)} ${dash_cell("STATE", 9)} ${dash_cell("HEALTH", 8)} ${dash_cell("RST", 3)} ${dash_cell("CPU", 6)} ${dash_cell("MEM", 8)}"
+        return "  ${dash_cell("NAME", name_w)}${last_head} ${dash_cell("ID", 8)} ${dash_cell("STATE", 9)} ${dash_cell("HEALTH", 9)} ${dash_cell("RST", 4)} ${dash_pad_left("CPU", 7)} ${dash_pad_left("MEM", 8)}"
     }
     if width >= 40 {
-        return "  ${dash_cell("NAME", name_w)} ${dash_cell("STATE", 8)} ${dash_cell("HEALTH", 7)} RST"
+        return "  ${dash_cell("NAME", name_w)}${last_head} ${dash_cell("STATE", 8)} ${dash_cell("HEALTH", 9)} RST"
     }
-    " NAME STATE"
+    if stale {
+        return "  NAME LAST STATE"
+    }
+    "  NAME STATE"
 }
 
-priv fn dash_docker_row(item: ContainerItem, label: str, selected: bool, width: u64) -> str {
+priv fn dash_docker_row(item: ContainerItem, label: str, selected: bool, width: u64, stale: bool) -> str {
     let marker = if selected { ">" } else { " " }
     let st = dash_item_state(item)
     let he = dash_item_health(item)
@@ -183,38 +195,51 @@ priv fn dash_docker_row(item: ContainerItem, label: str, selected: bool, width: 
     let cpu = dash_fmt_pct(item.cpu_percent)
     let mem = dash_fmt_mem_pair(item.memory_usage_bytes, item.memory_limit_bytes)
     let status = sanitize(item.status)
-    if width >= 80 {
-        let wide = width >= 120
+    let last_cell = if stale { " ${dash_cell("last", 4)}" } else { "" }
+    if width >= 120 {
         let name_w = dash_docker_name_width(width)
-        let id_w = if wide { 12u64 } else { 8u64 }
-        let st_w = if wide { 10u64 } else { 9u64 }
-        let he_w = if wide { 9u64 } else { 8u64 }
-        let rst_w = if wide { 5u64 } else { 3u64 }
-        let mem_w = if wide { 12u64 } else { 8u64 }
-        let line = "${marker} ${dash_cell(label, name_w)} ${dash_cell(id, id_w)} ${dash_cell(st, st_w)} ${dash_cell(he, he_w)} ${dash_cell(rst, rst_w)} ${dash_cell(cpu, 6)} ${dash_cell(mem, mem_w)}"
-        if wide && !status.is_empty() {
+        let line = "${marker} ${dash_cell(label, name_w)}${last_cell} ${dash_cell(id, 12)} ${dash_cell(st, 10)} ${dash_cell(he, 9)} ${dash_cell(rst, 8)} ${dash_pad_left(cpu, 7)} ${dash_pad_left(mem, 12)}"
+        if !status.is_empty() {
             let used = display_width(line)
             if width > used + 1 {
                 line.push(" ")
-                line.push(truncate_cells(status, width - used - 1))
+                line.push(truncate_cells(status, std.num.min(width - used - 1, 24)))
             }
         }
         return truncate_cells(line, width)
     }
-    if width >= 40 {
+    if width >= 80 {
         let name_w = dash_docker_name_width(width)
         return truncate_cells(
-            "${marker} ${dash_cell(label, name_w)} ${dash_cell(st, 8)} ${dash_cell(he, 7)} ${truncate_cells(rst, 3)}",
+            "${marker} ${dash_cell(label, name_w)}${last_cell} ${dash_cell(id, 8)} ${dash_cell(st, 9)} ${dash_cell(he, 9)} ${dash_cell(rst, 4)} ${dash_pad_left(cpu, 7)} ${dash_pad_left(mem, 8)}",
             width
         )
     }
-    truncate_cells("${marker} ${label} ${st}", width)
+    if width >= 40 {
+        let name_w = dash_docker_name_width(width)
+        return truncate_cells(
+            "${marker} ${dash_cell(label, name_w)}${last_cell} ${dash_cell(st, 8)} ${dash_cell(he, 9)} ${truncate_cells(rst, 3)}",
+            width
+        )
+    }
+    let name_w = if stale {
+        if width > 19 { width - 19 } else { 4u64 }
+    } else if width > 14 {
+        width - 14
+    } else {
+        4u64
+    }
+    if stale {
+        return truncate_cells("${marker} ${dash_cell(label, name_w)} last ${st}", width)
+    }
+    truncate_cells("${marker} ${dash_cell(label, name_w)} ${st}", width)
 }
 
 priv fn dash_container_detail(
     live: LiveSnapshot,
     state: NavigationState,
     containers: Vec<ContainerItem>,
+    palette: Palette,
     width: u64,
     content_cap: u64
 ) -> Vec<DashLine> {
@@ -222,8 +247,12 @@ priv fn dash_container_detail(
     if content_cap == 0 {
         return out
     }
+    let measure = std.num.min(width, 120)
+    let body_end = dash_desktop_body_end(measure, content_cap)
+    dash_desktop_frame_open(mut out, measure, palette, content_cap)
     let .Some(key) = state.inspected_container else {
-        dash_push_line(mut out, "No container inspected.", width, content_cap, .Muted)
+        dash_push_line(mut out, "No container inspected.", measure, body_end, .Muted)
+        dash_desktop_frame_close(mut out, measure, palette, content_cap)
         return out
     }
     let d = live.snapshot.docker
@@ -231,14 +260,18 @@ priv fn dash_container_detail(
     let source_role = dash_source_state_role(d.status)
     let item_opt = NavigationState.inspected_container_item(state, containers)
     if state.inspected_container_missing || item_opt is .None {
-        dash_push_wrapped(mut out, "Container ", sanitize(key), width, content_cap, .Heading)
-        dash_push_line(mut out, "  Container is no longer present.", width, content_cap, .Warning)
-        dash_push_line(mut out, "  Inspected identity disappeared; selection and filter are preserved.", width, content_cap, .Muted)
-        dash_push_wrapped(mut out, "  Identity: ", sanitize(key), width, content_cap, .Muted)
-        dash_push_line(mut out, "  Source: ${dash_freshness(d.status, d.captured_ns, now)}", width, content_cap, source_role)
+        dash_push_wrapped(mut out, "Container ", sanitize(key), measure, body_end, .Heading)
+        dash_push_line(mut out, "  Container is no longer present.", measure, body_end, .Warning)
+        dash_push_line(mut out, "  Inspected identity disappeared; selection and filter are preserved.", measure, body_end, .Muted)
+        dash_push_wrapped(mut out, "  Identity: ", sanitize(key), measure, body_end, .Muted)
+        dash_push_line(mut out, "  Source: ${dash_freshness(d.status, d.captured_ns, now)}", measure, body_end, source_role)
+        dash_desktop_frame_close(mut out, measure, palette, content_cap)
         return out
     }
-    let .Some(item) = item_opt else { return out }
+    let .Some(item) = item_opt else {
+        dash_desktop_frame_close(mut out, measure, palette, content_cap)
+        return out
+    }
     let id_text = if sanitize(item.id).trim().is_empty() {
         "n/a (not reported)"
     } else {
@@ -252,16 +285,17 @@ priv fn dash_container_detail(
     let inv_age = dash_fmt_age_evidence(item.captured_ns, now)
     let stats_age = dash_fmt_age_evidence(item.stats_captured_ns, now)
     let inspect_age = dash_fmt_age_evidence(item.inspect_captured_ns, now)
-    dash_push_wrapped(mut out, "Container ", sanitize(item.name), width, content_cap, .Heading)
-    dash_push_wrapped(mut out, "  Name: ", sanitize(item.name), width, content_cap, .Plain)
-    dash_push_wrapped(mut out, "  ID: ", id_text, width, content_cap, .Plain)
-    dash_push_line(mut out, "  State: ${dash_item_state(item)}  Health: ${dash_item_health(item)}", width, content_cap, .Plain)
-    dash_push_wrapped(mut out, "  Status: ", status_text, width, content_cap, .Plain)
-    dash_push_line(mut out, "  Source: ${dash_freshness(d.status, d.captured_ns, now)}", width, content_cap, source_role)
-    dash_push_line(mut out, "  Inventory: ${inv_age}  Stats: ${stats_age}  Inspect: ${inspect_age}", width, content_cap, .Plain)
-    dash_push_line(mut out, "  Restarts: ${dash_fmt_restart(item.restart_count)}  (inspect ${inspect_age})", width, content_cap, .Plain)
-    dash_push_line(mut out, "  CPU: ${dash_fmt_pct(item.cpu_percent)}  (stats ${stats_age})", width, content_cap, .Plain)
-    dash_push_line(mut out, "  Memory usage: ${dash_fmt_opt_bytes(item.memory_usage_bytes)}  limit: ${dash_fmt_opt_bytes(item.memory_limit_bytes)}", width, content_cap, .Plain)
+    dash_push_wrapped(mut out, "Container ", sanitize(item.name), measure, body_end, .Heading)
+    dash_push_wrapped(mut out, "  Name: ", sanitize(item.name), measure, body_end, .Plain)
+    dash_push_wrapped(mut out, "  ID: ", id_text, measure, body_end, .Plain)
+    dash_push_line(mut out, "  State: ${dash_item_state(item)}  Health: ${dash_item_health(item)}", measure, body_end, .Plain)
+    dash_push_wrapped(mut out, "  Status: ", status_text, measure, body_end, .Plain)
+    dash_push_line(mut out, "  Source: ${dash_freshness(d.status, d.captured_ns, now)}", measure, body_end, source_role)
+    dash_push_line(mut out, "  Inventory: ${inv_age}  Stats: ${stats_age}  Inspect: ${inspect_age}", measure, body_end, .Plain)
+    dash_push_line(mut out, "  Restarts: ${dash_fmt_restart(item.restart_count)}  (inspect ${inspect_age})", measure, body_end, .Plain)
+    dash_push_line(mut out, "  CPU: ${dash_fmt_pct(item.cpu_percent)}  (stats ${stats_age})", measure, body_end, .Plain)
+    dash_push_line(mut out, "  Memory usage: ${dash_fmt_opt_bytes(item.memory_usage_bytes)}  limit: ${dash_fmt_opt_bytes(item.memory_limit_bytes)}", measure, body_end, .Plain)
+    dash_desktop_frame_close(mut out, measure, palette, content_cap)
     out
 }
 
@@ -269,6 +303,7 @@ priv fn dash_render_docker(
     live: LiveSnapshot,
     state: NavigationState,
     containers: Vec<ContainerItem>,
+    palette: Palette,
     width: u64,
     content_cap: u64
 ) -> Vec<DashLine> {
@@ -277,11 +312,14 @@ priv fn dash_render_docker(
         return out
     }
     if state.inspected_container is .Some(_) {
-        return dash_container_detail(live, state, containers, width, content_cap)
+        return dash_container_detail(live, state, containers, palette, width, content_cap)
     }
+    let measure = std.num.min(width, 160)
+    let body_end = dash_desktop_body_end(measure, content_cap)
+    dash_desktop_frame_open(mut out, measure, palette, content_cap)
     let d = live.snapshot.docker
     let now = live.snapshot.captured_ns
-    let status = dash_freshness(d.status, d.captured_ns, now)
+    let sep = dash_phone_sep(palette)
     let summary_role: DashRole = if d.status == .Stale {
         .Stale
     } else if d.status != .Ok {
@@ -291,84 +329,102 @@ priv fn dash_render_docker(
     } else {
         .Heading
     }
-    dash_push_line(mut out, "${dash_focus_mark(state, 0)}Docker: ${status}", width, content_cap, summary_role)
     if d.status == .Disabled {
-        dash_push_line(mut out, "  disabled (docker=off); no inventory displayed", width, content_cap, .Muted)
+        dash_push_line(mut out, "${dash_focus_mark(state, 0)}Docker  disabled (docker=off)", measure, body_end, summary_role)
+        dash_push_line(mut out, "  disabled (docker=off); no inventory displayed", measure, body_end, .Muted)
+        dash_desktop_frame_close(mut out, measure, palette, content_cap)
         return out
     }
     if d.status == .Collecting {
-        dash_push_line(mut out, "  collecting; waiting for the first successful sample", width, content_cap, .Muted)
+        dash_push_line(mut out, "${dash_focus_mark(state, 0)}Docker  collecting", measure, body_end, summary_role)
+        dash_push_line(mut out, "  collecting; waiting for the first successful sample", measure, body_end, .Muted)
+        dash_desktop_frame_close(mut out, measure, palette, content_cap)
         return out
     }
     if d.status == .Unavailable {
-        dash_push_line(mut out, "  unavailable: missing access or no successful sample (not zero containers)", width, content_cap, .Muted)
+        dash_push_line(mut out, "${dash_focus_mark(state, 0)}Docker  unavailable", measure, body_end, summary_role)
+        dash_push_line(mut out, "  unavailable: missing access or no successful sample (not zero containers)", measure, body_end, .Muted)
+        dash_desktop_frame_close(mut out, measure, palette, content_cap)
         return out
     }
-    if d.status == .Stale {
-        if containers.is_empty() {
-            dash_push_line(mut out, "  stale without retained container data", width, content_cap, .Stale)
-        } else {
-            dash_push_line(mut out, "  stale age shown above; displaying last successful sample", width, content_cap, .Stale)
-        }
+    let (running, stopped, other) = dash_phone_docker_counts(containers)
+    let other_part = if other > 0 { "${sep}${other} other" } else { "" }
+    let last_word = if d.status == .Stale { "last " } else { "" }
+    let counts = "${last_word}${running} running${sep}${stopped} stopped${other_part}"
+    let phase = dash_desktop_state_phrase(d.status, d.captured_ns, now)
+    let summary = if phase.is_empty() {
+        "${dash_focus_mark(state, 0)}Docker  ${counts}"
+    } else {
+        "${dash_focus_mark(state, 0)}Docker  ${phase}${sep}${counts}"
     }
-    if containers.is_empty() {
-        dash_push_line(mut out, "  0 containers (successfully observed empty)", width, content_cap, .Plain)
-        return out
-    }
-    let (running, exited, restarting, healthy, unhealthy) = dash_docker_counts(containers)
-    dash_push_line(mut out,
-        "  ${containers.len()} total  running ${running}  exited ${exited}  restarting ${restarting}  healthy ${healthy}  unhealthy ${unhealthy}",
-        width,
-        content_cap,
-        .Plain
-    )
+    dash_push_line(mut out, summary, measure, body_end, summary_role)
     let filter = if state.docker_filter.is_empty() {
         ""
     } else {
-        " filter=\"${sanitize(state.docker_filter)}\""
+        "${sep}filter=\"${sanitize(state.docker_filter)}\""
     }
     let vis = NavigationState.visible_containers(state, containers)
-    if out.len() >= content_cap {
+    let section_role: DashRole = if d.status == .Stale {
+        .Stale
+    } else if state.focus == 1 {
+        .Focus
+    } else {
+        .Heading
+    }
+    let section = if containers.is_empty() {
+        "Containers (0/0)${filter}"
+    } else {
+        "Containers (${vis.len()}/${containers.len()})${filter}"
+    }
+    dash_push_line(mut out, "${dash_focus_mark(state, 1)}${section}", measure, body_end, section_role)
+    if containers.is_empty() {
+        let empty_text = if d.status == .Stale {
+            "  stale without retained container data"
+        } else {
+            "  0 containers (successfully observed empty)"
+        }
+        dash_push_line(
+            mut out,
+            empty_text,
+            measure,
+            body_end,
+            if d.status == .Stale { .Stale } else { .Plain }
+        )
+        dash_desktop_frame_close(mut out, measure, palette, content_cap)
         return out
     }
-    let section_role: DashRole = if state.focus == 1 { .Focus } else { .Heading }
-    dash_push_line(mut out, "${dash_focus_mark(state, 1)}Containers (${vis.len()}/${containers.len()})${filter}", width, content_cap, section_role)
     if vis.is_empty() {
-        dash_push_line(mut out, "  (no containers match filter: ${sanitize(state.docker_filter)})", width, content_cap, .Muted)
+        dash_push_line(mut out, "  no containers match filter: ${sanitize(state.docker_filter)}", measure, body_end, .Muted)
+        dash_desktop_frame_close(mut out, measure, palette, content_cap)
         return out
     }
-    if out.len() >= content_cap {
+    dash_push_line(mut out, dash_docker_heading(measure, d.status == .Stale), measure, body_end, .Heading)
+    if out.len() >= body_end {
+        dash_desktop_frame_close(mut out, measure, palette, content_cap)
         return out
     }
-    if content_cap - out.len() >= 2 {
-        dash_push_line(mut out, dash_docker_heading(width), width, content_cap, .Heading)
-    }
-    if out.len() >= content_cap {
+    let table_cap = dash_docker_desktop_rows_capacity(measure, content_cap)
+    if table_cap == 0 {
+        dash_desktop_frame_close(mut out, measure, palette, content_cap)
         return out
     }
-    let remaining = content_cap - out.len()
-    let overflow = vis.len() > remaining
-    let show = if overflow && remaining >= 2 { remaining - 1 } else { remaining }
-    if show == 0 {
-        return out
-    }
-    let name_w = dash_docker_name_width(width)
+    let name_w = dash_docker_name_width(measure)
     let labels = dash_container_labels(vis, name_w)
     let selected_idx = NavigationState.selected_container_index(state, containers)
     let mut_start = state.docker_scroll
     if selected_idx is .Some(idx) {
         if idx < mut_start {
             mut_start = idx
-        } else if idx >= mut_start + show {
-            mut_start = idx + 1 - show
+        } else if idx >= mut_start + table_cap {
+            mut_start = idx + 1 - table_cap
         }
     }
-    let max_start = if vis.len() > show { vis.len() - show } else { 0 }
+    let max_start = if vis.len() > table_cap { vis.len() - table_cap } else { 0 }
     if mut_start > max_start {
         mut_start = max_start
     }
     let start = mut_start
-    let end = std.num.min(vis.len(), start + show)
+    let end = std.num.min(vis.len(), start + table_cap)
     let i = start
     while i < end {
         let c = vis[i]
@@ -376,21 +432,18 @@ priv fn dash_render_docker(
         let health = dash_item_health(c)
         let role: DashRole = if selected {
             .Selected
+        } else if d.status == .Stale {
+            .Stale
         } else if health == "unhealthy" {
             .Warning
         } else {
             .Plain
         }
-        dash_push_line(mut out, dash_docker_row(c, labels[i], selected, width), width, content_cap, role)
+        dash_push_line(mut out, dash_docker_row(c, labels[i], selected, measure, d.status == .Stale), measure, body_end, role)
         i += 1
     }
-    if overflow && remaining >= 2 {
-        if start > 0 {
-            dash_push_line(mut out, "  ... rows ${start + 1}-${end} of ${vis.len()}", width, content_cap, .Muted)
-        } else {
-            dash_push_line(mut out, "  ... ${vis.len() - end} more container(s)", width, content_cap, .Muted)
-        }
-    }
+    dash_push_line(mut out, "  rows ${start + 1}-${end} of ${vis.len()}", measure, body_end, .Muted)
+    dash_desktop_frame_close(mut out, measure, palette, content_cap)
     out
 }
 

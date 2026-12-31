@@ -156,7 +156,7 @@ test "dashboard phone 48x26 long list paging shares capacity without skipping" {
     assert capacity == 6
     let desktop = NavigationState.new()
     desktop.view = .Processes
-    assert dashboard_page_capacity(desktop, live, 80, 24) == 22
+    assert dashboard_page_capacity(desktop, live, 80, 24) == 16
 
     let no_containers: Vec<ContainerItem> = []
     let nav = NavigationState.new()

@@ -106,23 +106,57 @@ def provider_ok(footer: str) -> bool:
     return any(token in footer for token in ("1-6", "Tab", "views"))
 
 
+MINIMAL_FOOTER = "1-6 views  ? help  q quit"
+VIEW_NUMBERS = {
+    "Overview": 1,
+    "Processes": 2,
+    "Docker": 3,
+    "Network": 4,
+    "Storage": 5,
+    "System": 6,
+}
+
+
 def header_state(screen: ac.VirtualScreen) -> Optional[str]:
-    match = re.search(r"\b(LIVE|PAUSED)\b", header_line(screen))
+    match = re.search(r"\b(PAUSED)\b", header_line(screen))
     return match.group(1) if match else None
 
 
-def assert_header(screen: ac.VirtualScreen, title: str, *, host: Optional[str] = None) -> None:
+def overview_header(screen: ac.VirtualScreen, host: Optional[str] = None) -> bool:
+    host = host or socket.gethostname()
     head = header_line(screen)
-    ac.check(title in head, f"header missing view title {title!r}: {head!r}")
-    ac.check(header_state(screen) in ("LIVE", "PAUSED"), f"header missing LIVE/PAUSED state: {head!r}")
+    return (host in head or host.split(".")[0] in head) and "[1 Overview]" not in head
+
+
+def view_in_header(screen: ac.VirtualScreen, title: str) -> bool:
+    if title == "Overview":
+        return overview_header(screen)
+    return header_has(screen, title)
+
+
+def assert_header(screen: ac.VirtualScreen, title: str, *, host: Optional[str] = None, paused: bool = False) -> None:
+    head = header_line(screen)
+    ac.check("LIVE" not in head, f"header still carries removed normal LIVE state: {head!r}")
     ac.check("frame" not in head.lower(), f"header still carries frame counter: {head!r}")
-    if host is not None:
-        ac.check(host not in head and host.split(".")[0] not in head,
-                 f"header duplicates hostname {host!r}: {head!r}")
+    if paused:
+        ac.check("PAUSED" in head, f"paused header missing explicit PAUSED: {head!r}")
+    else:
+        ac.check("PAUSED" not in head, f"unexpected PAUSED in active header: {head!r}")
+    if title == "Overview":
+        ac.check("[1 Overview]" not in head, f"default Overview should have implicit view identity: {head!r}")
+        if host is not None:
+            ac.check(host in head or host.split(".")[0] in head,
+                     f"Overview header missing host identity {host!r}: {head!r}")
+    else:
+        marker = f"[{VIEW_NUMBERS.get(title, '?')} {title}]"
+        ac.check(marker in head, f"header missing view identity {marker!r}: {head!r}")
+        if host is not None:
+            ac.check(host not in head and host.split(".")[0] not in head,
+                     f"non-Overview header duplicates hostname {host!r}: {head!r}")
 
 
 def wait_view(session: ac.PtySession, title: str, timeout: float = 3.0) -> None:
-    session.wait_until(lambda s: header_has(s, title), timeout=timeout, desc=f"view header {title}")
+    session.wait_until(lambda s: view_in_header(s, title), timeout=timeout, desc=f"view header {title}")
 
 
 def send_and_wait(
@@ -243,12 +277,18 @@ def check_tty_fallback(ctx: PtyContext) -> tuple[str, dict[str, Any]]:
 
 def check_pressure_parity(ctx: PtyContext) -> tuple[str, dict[str, Any]]:
     with ctx.fixture(df_used_kb=90000, df_avail_kb=10000) as fx:
+        # Keep Docker empty (valid zero) so the single Overview warning slot
+        # carries the fresh disk pressure finding instead of a competing finding.
+        fx.set_docker_mode("empty")
         with start_session(ctx, fx, cols=80, rows=24) as session:
             wait_useful(session)
             session.wait_until(
-                lambda s: ("DISK_USAGE_HIGH" in s.text()) or ("disk:/" in s.text() and ("WARN" in s.text() or "CRIT" in s.text())),
-                timeout=5.0,
-                desc="disk pressure finding",
+                lambda s: "Disk" in s.text() and "90%" in s.text()
+                and ("Warning:" in s.text() or "Critical:" in s.text())
+                and "collecting" not in s.text() and "Network  unavailable" not in s.text()
+                and "0 running" in s.text(),
+                timeout=7.0,
+                desc="disk pressure warning with settled fresh-zero sources",
             )
             overview = session.screen.text()
             host = socket.gethostname()
@@ -257,13 +297,20 @@ def check_pressure_parity(ctx: PtyContext) -> tuple[str, dict[str, Any]]:
             ac.check(overview.count(host) == 1, f"80x24 overview should show host once: {overview!r}")
             for token in ("CPU", "Disk", "Docker"):
                 ac.check(token in overview, f"80x24 overview missing {token}")
-            ac.check(any(token in overview for token in ("Mem", "Memory", "RAM")), "80x24 overview missing memory")
-            ac.check(any(token in overview for token in ("Attention", "WARN", "CRIT", "DISK_USAGE_HIGH")),
-                     "80x24 overview missing pressure/attention marker")
+            ac.check("Memory" in overview, "80x24 overview missing memory")
+            warning_lines = [line for line in overview.splitlines()
+                             if "Warning:" in line or "Critical:" in line]
+            ac.check(len(warning_lines) == 1,
+                     f"80x24 overview must show exactly one plain-language warning: {warning_lines!r}")
+            warning = warning_lines[0]
+            ac.check("Disk" in warning and "90%" in warning and "Storage" in warning,
+                     f"80x24 pressure warning missing resource/value/evidence path: {warning!r}")
+            ac.check("Docker" in overview and "0 running" in overview and "0 stopped" in overview,
+                     f"80x24 valid-zero Docker state missing: {overview!r}")
             footer = footer_line(session.screen)
-            ac.check("q" in footer and "?" in footer and "Enter open" in footer,
-                     f"80x24 Overview footer missing required hints: {footer!r}")
-            ac.check("Enter inspect" not in footer and "s sort" not in footer,
+            ac.check(footer == MINIMAL_FOOTER,
+                     f"80x24 Overview footer should be minimal: {footer!r}")
+            ac.check("Enter open" not in footer and "Enter inspect" not in footer and "s sort" not in footer,
                      f"80x24 Overview footer advertises inapplicable keys: {footer!r}")
 
             send_and_wait(session, b"5", lambda s: header_has(s, "Storage"), desc="Storage view")
@@ -272,11 +319,13 @@ def check_pressure_parity(ctx: PtyContext) -> tuple[str, dict[str, Any]]:
             ac.check(any(token in storage_text for token in ("WARN", "CRIT", "DISK_USAGE_HIGH", "90.0%", "90%")),
                      f"Storage view did not show the root pressure contributor: {storage_text!r}")
 
-            send_and_wait(session, b"1", lambda s: header_has(s, "Overview"), desc="return Overview")
+            send_and_wait(session, b"1", lambda s: overview_header(s), desc="return Overview")
             returned = session.screen.text()
             assert_header(session.screen, "Overview", host=host)
             ac.check(host in returned or host.split(".")[0] in returned, "returning to Overview lost host context")
-            ac.check("DISK_USAGE_HIGH" in returned or "disk:/" in returned, "returning to Overview lost the pressure finding")
+            ac.check(("Warning:" in returned or "Critical:" in returned)
+                     and "Disk" in returned and "Storage" in returned,
+                     "returning to Overview lost the pressure finding")
 
             session.write(b"q")
             code = session.wait_exit(timeout=3.0)
@@ -355,87 +404,107 @@ def check_hostile_no_color(ctx: PtyContext) -> tuple[str, dict[str, Any]]:
 
 def check_resize(ctx: PtyContext) -> tuple[str, dict[str, Any]]:
     with ctx.fixture(df_used_kb=90000, df_avail_kb=10000) as fx:
+        fx.set_docker_mode("empty")
         with start_session(ctx, fx, cols=120, rows=40) as session:
             wait_useful(session)
+            host = socket.gethostname()
             sizes = [(120, 40), (80, 24), (40, 16), (32, 12), (80, 24)]
             seen: dict[str, str] = {}
             for index, (cols, rows) in enumerate(sizes):
                 if index > 0:
                     session.resize(cols, rows)
                 session.wait_until(
-                    lambda s, c=cols: header_has(s, "Overview") and "CPU" in s.text() and len(s.text()) > 20,
+                    lambda s, c=cols: overview_header(s, host) and "CPU" in s.text() and "Disk" in s.text(),
                     timeout=4.0,
                     desc=f"redraw at {cols}x{rows}",
                 )
                 text = session.screen.text()
                 seen[f"{cols}x{rows}"] = text
-                host = socket.gethostname()
                 assert_header(session.screen, "Overview", host=host)
-                ac.check(text.count(host) == 1, f"{cols}x{rows}: host identity must appear once in content: {text!r}")
+                ac.check(text.count(host) == 1, f"{cols}x{rows}: host identity must appear once in screen: {text!r}")
                 ac.check(" rst " not in text and " hl " not in text and " unhl " not in text,
                          f"{cols}x{rows}: Overview uses cryptic Docker abbreviations: {text!r}")
+                header = header_line(session.screen)
                 if cols >= 80:
-                    host_line = next((line for line in text.splitlines() if line.startswith("Host ")), "")
-                    ac.check(host in host_line and " up " in host_line,
-                             f"{cols}x{rows}: compact host/uptime line missing: {host_line!r}")
-                if cols >= 120:
-                    ac.check(any("CPU" in line and "Mem" in line and "|" in line for line in text.splitlines()),
-                             f"{cols}x{rows}: Overview resources lack CPU|Mem two-column row: {text!r}")
-                    ac.check(any("Disk /" in line and "Net" in line and "|" in line for line in text.splitlines()),
-                             f"{cols}x{rows}: Overview resources lack Disk/|Net two-column row: {text!r}")
-                    ac.check(any("Disk I/O" in line and "Docker" in line and "|" in line for line in text.splitlines()),
-                             f"{cols}x{rows}: Overview resources lack Disk I/O|Docker two-column row: {text!r}")
-                footer = footer_line(session.screen)
-                ac.check("q" in footer and "?" in footer, f"{cols}x{rows}: footer missing quit/help: {footer!r}")
-                ac.check(any(token in footer for token in ("1-6", "views")),
-                         f"{cols}x{rows}: footer missing navigation: {footer!r}")
-                ac.check("Enter inspect" not in footer and "s sort" not in footer,
-                         f"{cols}x{rows}: Overview footer advertises inapplicable keys: {footer!r}")
-                if cols >= 80:
-                    for token in ("CPU", "Disk", "Docker"):
+                    ac.check(host in header and "uptime" in header,
+                             f"{cols}x{rows}: header missing host/uptime identity: {header!r}")
+                    ac.check("[1 Overview]" not in header, f"{cols}x{rows}: Overview header should be implicit: {header!r}")
+                    for token in ("CPU", "Memory", "Disk", "Network", "Docker", "Top processes"):
                         ac.check(token in text, f"{cols}x{rows}: missing {token}")
-                    ac.check(any(token in text for token in ("Mem", "Memory", "RAM")), f"{cols}x{rows}: missing memory")
-                    if rows == 24:
-                        ac.check(any(token in text for token in ("DISK_USAGE_HIGH", "disk:/", "WARN", "CRIT")),
-                                 f"{cols}x{rows}: pressure warning missing")
+                    warning_lines = [line for line in text.splitlines()
+                                     if "Warning:" in line or "Critical:" in line]
+                    ac.check(len(warning_lines) == 1 and "Disk" in warning_lines[0] and "90%" in warning_lines[0]
+                             and "Storage" in warning_lines[0],
+                             f"{cols}x{rows}: pressure warning missing or duplicated: {warning_lines!r}")
+                    if cols >= 120:
+                        # Wide layouts keep the same 80-column content measure;
+                        # no wide-only panels, charts, columns or rows.
+                        for line in session.screen.lines():
+                            ac.check(len(line) <= 80, f"{cols}x{rows}: Overview line exceeds 80-column measure: {line!r}")
+                        ac.check("|" not in text, f"{cols}x{rows}: Overview grew a wide two-column panel: {text!r}")
+                        ac.check("Disk I/O" not in text and "Containers" not in text,
+                                 f"{cols}x{rows}: Overview contains wide-only content: {text!r}")
                 elif cols >= 40:
-                    for token in ("CPU", "Disk"):
+                    for token in ("CPU", "Memory", "Disk", "Network", "Docker"):
                         ac.check(token in text, f"{cols}x{rows}: missing compact {token}")
-                    ac.check(any(token in text for token in ("Mem", "Memory", "RAM")), f"{cols}x{rows}: missing compact memory")
-                    ac.check(any(token in text for token in ("Attention", "WARN", "CRIT", "warning")),
-                             f"{cols}x{rows}: missing warning count/attention")
-                    ac.check(any(token in text for token in ("q quit", "q", "1-6", "views")), f"{cols}x{rows}: missing access keys")
+                    ac.check(("Warning:" in text or "Critical:" in text) and "Disk" in text and "90%" in text,
+                             f"{cols}x{rows}: missing compact pressure warning: {text!r}")
+                    ac.check(any(bar in text for bar in ("█", "░")),
+                             f"{cols}x{rows}: compact layout should keep shortened bars: {text!r}")
                 else:
                     ac.check(len(text.strip()) > 0, f"{cols}x{rows}: blank fallback")
-                    ac.check(any(token in text for token in ("CPU", "Mem", "Disk", "Host")), f"{cols}x{rows}: unusable fallback")
-                    ac.check(any(token in text for token in ("Attention", "WARN", "CRIT", "warning")),
-                             f"{cols}x{rows}: missing warning state/count")
-                    ac.check(re.search(r"\d+[CW]|\d+ finding", text) is not None,
-                             f"{cols}x{rows}: warning/finding count missing: {text!r}")
-                    ac.check("q" in text or "1-6" in text or "views" in text, f"{cols}x{rows}: no quit/navigation hint")
+                    for token in ("CPU", "Memory", "Disk", "Network", "Docker"):
+                        ac.check(token in text, f"{cols}x{rows}: compact fallback missing {token}: {text!r}")
+                    ac.check(("Warning:" in text or "Critical:" in text) and "Disk" in text and "90%" in text,
+                             f"{cols}x{rows}: compact fallback missing warning: {text!r}")
+                    ac.check("█" not in text and "░" not in text,
+                             f"{cols}x{rows}: below 40 columns still renders bars: {text!r}")
+                    ac.check("q" in text and "?" in text and "1-6" in text,
+                             f"{cols}x{rows}: fallback missing recovery/navigation controls")
+                footer = footer_line(session.screen)
+                ac.check(footer == MINIMAL_FOOTER,
+                         f"{cols}x{rows}: Overview footer should be minimal: {footer!r}")
+                ac.check("Enter open" not in footer and "Enter inspect" not in footer
+                         and "s sort" not in footer and "p:" not in footer and "w " not in footer,
+                         f"{cols}x{rows}: Overview footer advertises removed/inapplicable hints: {footer!r}")
 
-            # Height-only change and return should also redraw in place.
-            session.resize(80, 24)
-            session.wait_until(lambda s: header_has(s, "Overview") and "CPU" in s.text(), timeout=3.0, desc="80x24 return")
-            assert_header(session.screen, "Overview", host=socket.gethostname())
+            # Height-only change and return should redraw in place.
             session.resize(80, 12)
-            session.wait_until(lambda s: header_has(s, "Overview") and "CPU" in s.text(), timeout=3.0, desc="80x12 height-only")
-            assert_header(session.screen, "Overview", host=socket.gethostname())
+            session.wait_until(lambda s: overview_header(s, host) and "CPU" in s.text() and "Docker" in s.text(),
+                               timeout=3.0, desc="80x12 height-only")
+            assert_header(session.screen, "Overview", host=host)
+            short_text = session.screen.text()
+            for token in ("CPU", "Memory", "Disk", "Network", "Docker"):
+                ac.check(token in short_text, f"80x12: missing {token}: {short_text!r}")
+            ac.check(("Warning:" in short_text or "Critical:" in short_text) and "Disk" in short_text,
+                     f"80x12: missing pressure warning: {short_text!r}")
             session.resize(80, 24)
-            session.wait_until(lambda s: header_has(s, "Overview") and "CPU" in s.text(), timeout=3.0, desc="80x24 restored")
-            assert_header(session.screen, "Overview", host=socket.gethostname())
+            session.wait_until(lambda s: overview_header(s, host) and "CPU" in s.text() and "Docker" in s.text(),
+                               timeout=3.0, desc="80x24 restored")
+            assert_header(session.screen, "Overview", host=host)
+            restored_text = session.screen.text()
+            ac.check("Top processes" in restored_text and "Network" in restored_text,
+                     f"80x24: layout did not restore: {restored_text!r}")
 
             # Help toggles with only relevant hints and closing restores the view.
             send_and_wait(session, b"?", lambda s: "Help - Overview" in s.text(), desc="help open")
-            assert_header(session.screen, "Overview", host=socket.gethostname())
+            assert_header(session.screen, "Overview", host=host)
             help_footer = footer_line(session.screen)
-            ac.check("Esc" in help_footer and "q" in help_footer, f"help footer missing recovery keys: {help_footer!r}")
-            ac.check("current 5m" in session.screen.text(), "help does not surface selected history window")
-            send_and_wait(session, b"\x1b", lambda s: header_has(s, "Overview") and "CPU" in s.text() and "Help - Overview" not in s.text(),
-                          desc="help close")
+            ac.check(help_footer == "Esc close  ? help  q quit",
+                     f"help footer missing minimal recovery keys: {help_footer!r}")
+            help_text = session.screen.text()
+            ac.check("current 5m" in help_text, "help does not surface selected history window")
+            for token in ("1-6", "Tab/Shift+Tab", "Enter", "  w  1m/5m/15m", "  p          Pause", "q / Ctrl-C"):
+                ac.check(token in help_text, f"help missing documented key {token!r}: {help_text!r}")
+            send_and_wait(session, b"\x1b", lambda s: overview_header(s, host) and "CPU" in s.text()
+                          and "Help - Overview" not in s.text(), desc="help close")
             send_and_wait(session, b"p", lambda s: header_state(s) == "PAUSED", desc="pause after resize")
-            ac.check("p:on" in footer_line(session.screen), "paused footer does not show p:on state")
-            send_and_wait(session, b"p", lambda s: header_state(s) == "LIVE", desc="resume after resize")
+            assert_header(session.screen, "Overview", host=host, paused=True)
+            ac.check(footer_line(session.screen) == MINIMAL_FOOTER,
+                     f"paused footer is not minimal: {footer_line(session.screen)!r}")
+            send_and_wait(session, b"p", lambda s: header_state(s) is None and "PAUSED" not in header_line(s),
+                          desc="resume after resize")
+            assert_header(session.screen, "Overview", host=host)
             session.write(b"q")
             code = session.wait_exit(timeout=3.0)
             ac.check(code == 0, f"resize session quit exit {code}")
@@ -460,31 +529,34 @@ def check_six_views(ctx: PtyContext) -> tuple[str, dict[str, Any]]:
                 ("1", "Overview", lambda t: (host in t or host.split(".")[0] in t) and "CPU" in t and "Docker" in t),
                 ("2", "Processes", lambda t: "Processes" in t and "PID" in t and "CPU" in t),
                 ("3", "Docker", lambda t: "Docker" in t and "prod-alpha-0001" in t and "running" in t),
-                ("4", "Network", lambda t: "Network" in t and "aggregate" in t.lower() and ("rx" in t.lower() or "tx" in t.lower())),
+                ("4", "Network", lambda t: "Network" in t and "aggregate" in t.lower()
+                 and "excludes loopback" in t.lower()
+                 and ("↓" in t or "↑" in t or "rx" in t.lower() or "tx" in t.lower())),
                 ("5", "Storage", lambda t: "Storage" in t and "/" in t and ("Mounts" in t or "root pressure" in t or "mount" in t.lower())),
-                ("6", "System", lambda t: "System" in t and (host in t or host.split(".")[0] in t) and "Load" in t and "Swap" in t),
+                ("6", "System", lambda t: "System" in t and (host in t or host.split(".")[0] in t)
+                 and "Kernel" in t and "Load" in t and "RAM" in t and "Swap" in t
+                 and "Per-core usage" in t),
             ]
             checked: list[str] = []
             for key, title, content_pred in view_checks:
-                send_and_wait(session, key.encode(), lambda s: header_has(s, title), desc=f"{title} header")
+                send_and_wait(session, key.encode(), lambda s, t=title: view_in_header(s, t), desc=f"{title} header")
                 wait_seconds = 8.0 if title == "Docker" else 4.0
                 session.wait_until(lambda s, p=content_pred: p(s.text()), timeout=wait_seconds, desc=f"{title} content")
-                ac.check(header_has(session.screen, title), f"{title}: header missing after key {key}")
+                ac.check(view_in_header(session.screen, title), f"{title}: header missing after key {key}")
                 assert_header(session.screen, title, host=host)
+                ac.check("ok age" not in session.screen.text(),
+                         f"{title}: routine freshness/status metadata leaked into desktop view")
                 footer = footer_line(session.screen)
                 ac.check("q" in footer and "?" in footer, f"{title}: footer missing q/help: {footer!r}")
                 if title == "Overview":
-                    ac.check("Enter open" in footer, f"Overview footer missing Enter open: {footer!r}")
-                    ac.check("Enter inspect" not in footer, f"Overview footer advertises inapplicable Enter inspect: {footer!r}")
-                elif title == "Processes":
-                    ac.check("/" in footer or "search" in footer, f"Processes footer missing search hint: {footer!r}")
-                    ac.check("Enter open" not in footer, f"Processes footer advertises Enter open: {footer!r}")
-                elif title == "Docker":
-                    ac.check("/" in footer or "filter" in footer, f"Docker footer missing filter hint: {footer!r}")
-                    ac.check("s sort" not in footer, f"Docker footer advertises process sort: {footer!r}")
+                    ac.check(footer == MINIMAL_FOOTER, f"Overview footer should be minimal: {footer!r}")
                 else:
-                    ac.check("Enter inspect" not in footer and "s sort" not in footer,
-                             f"{title} footer advertises inapplicable keys: {footer!r}")
+                    ac.check("1-6" in footer and "q quit" in footer and "? help" in footer,
+                             f"{title}: minimal footer missing navigation/help/quit: {footer!r}")
+                    ac.check("Enter open" not in footer and "Enter inspect" not in footer
+                             and "s sort" not in footer and "p:" not in footer and " w " not in footer
+                             and "/" not in footer and "search" not in footer and "filter" not in footer,
+                             f"{title} footer advertises non-minimal or inapplicable keys: {footer!r}")
                     ac.check(provider_ok(footer), f"{title} footer missing navigation: {footer!r}")
                 if title in ("Overview", "System"):
                     ac.check(session.screen.text().count(host) == 1,
@@ -502,12 +574,12 @@ def check_six_views(ctx: PtyContext) -> tuple[str, dict[str, Any]]:
             ac.check("Top processes" not in detail80, "80-column process inspection is not full-screen")
             assert_header(session.screen, "Processes", host=host)
             footer80 = footer_line(session.screen)
-            ac.check("Esc back" in footer80 and "q" in footer80,
-                     f"inspection footer missing back/quit hints: {footer80!r}")
+            ac.check(footer80 == "Esc back  ? help  q quit",
+                     f"inspection footer should be minimal back/help/quit: {footer80!r}")
             send_and_wait(session, b"\x1b", lambda s: header_has(s, "Processes") and "PID" in s.text(),
                           timeout=3.0, desc="Esc leaves 80-column inspection")
 
-            send_and_wait(session, b"1", lambda s: header_has(s, "Overview"), desc="Overview return")
+            send_and_wait(session, b"1", lambda s: overview_header(s), desc="Overview return")
             session.write(b"q")
             code = session.wait_exit(timeout=3.0)
             ac.check(code == 0, f"six-view session quit exit {code}")
@@ -526,8 +598,8 @@ def check_six_views(ctx: PtyContext) -> tuple[str, dict[str, Any]]:
             ac.check("Top processes" not in detail, "process inspection is not full-screen (Overview side panel remains)")
             assert_header(wide.screen, "Processes", host=socket.gethostname())
             wide_footer = footer_line(wide.screen)
-            ac.check("Esc back" in wide_footer and "q" in wide_footer,
-                     f"120-column inspection footer missing back/quit hints: {wide_footer!r}")
+            ac.check(wide_footer == "Esc back  ? help  q quit",
+                     f"120-column inspection footer should be minimal back/help/quit: {wide_footer!r}")
             send_and_wait(wide, b"\x1b", lambda s: header_has(s, "Processes") and "PID" in s.text(), timeout=3.0,
                           desc="Esc leaves inspection")
             wide.write(b"q")
@@ -544,6 +616,42 @@ def check_six_views(ctx: PtyContext) -> tuple[str, dict[str, Any]]:
 # ---------------------------------------------------------------------------
 
 
+PHONE_ASCII_FORBIDDEN = "─•·↓↑█░—▁▂▃▄▅▆▇"
+PHONE_NORMAL_FOOTER = "1-6 views  ? help  q quit"
+PHONE_VIEWS = [
+    ("1", "Overview"),
+    ("2", "Processes"),
+    ("3", "Docker"),
+    ("4", "Network"),
+    ("5", "Storage"),
+    ("6", "System"),
+]
+PHONE_BREAKPOINTS = [(49, 26, False), (48, 26, True), (48, 23, False), (48, 26, True)]
+
+
+def selected_process_pid(screen: ac.VirtualScreen) -> Optional[str]:
+    lines = screen.lines()
+    for i, line in enumerate(lines):
+        m = re.match(r"^>\s*(\d+)\b", line)
+        if m:
+            return m.group(1)
+        if line.startswith("> ") and "Processes" not in line:
+            for j in range(i, min(i + 3, len(lines))):
+                m2 = re.search(r"\bPID (\d+)\b", lines[j])
+                if m2:
+                    return m2.group(1)
+    return None
+
+
+def selected_container_name(screen: ac.VirtualScreen) -> Optional[str]:
+    for line in screen.lines():
+        # Container rows are marked "> name"; status lines are ">Docker: ...".
+        m = re.match(r"^>\s+(\S+)\s+", line)
+        if m and m.group(1) not in ("Docker", "Containers", "Overview"):
+            return m.group(1)
+    return None
+
+
 def assert_phone_bounds(screen: ac.VirtualScreen, label: str) -> int:
     lines = screen.lines()
     ac.check(len(lines) == 26, f"{label}: expected 26 visible rows at 48x26, got {len(lines)}")
@@ -552,6 +660,11 @@ def assert_phone_bounds(screen: ac.VirtualScreen, label: str) -> int:
     ac.check(2 < len(visible) <= 26, f"{label}: visible rows out of 48x26 bounds ({len(visible)}): {lines!r}")
     footer = footer_line(screen)
     ac.check("q" in footer and "?" in footer, f"{label}: footer missing quit/help controls: {footer!r}")
+    text = "\n".join(lines)
+    ac.check("\ufffd" not in text, f"{label}: replacement glyph in phone frame: {text!r}")
+    for line in lines:
+        ac.check(all(ord(ch) >= 0x20 and ord(ch) != 0x7F for ch in line),
+                 f"{label}: control character in phone frame: {line!r}")
     return len(visible)
 
 
@@ -568,14 +681,6 @@ def check_phone_views(ctx: PtyContext) -> tuple[str, dict[str, Any]]:
                     return host in head or short_host in head
                 return title in header_line(screen)
 
-            views = [
-                ("1", "Overview"),
-                ("2", "Processes"),
-                ("3", "Docker"),
-                ("4", "Network"),
-                ("5", "Storage"),
-                ("6", "System"),
-            ]
             content_tokens = {
                 "Overview": ["CPU", "Memory", "Disk /", "Network", "Docker"],
                 "Processes": ["Processes", "NAME", "CPU", "RSS"],
@@ -584,7 +689,7 @@ def check_phone_views(ctx: PtyContext) -> tuple[str, dict[str, Any]]:
                 "System": ["System", "Kernel", "Load", "RAM", "Swap", "Per-core usage ("],
             }
             seen: dict[str, dict[str, Any]] = {}
-            for key, title in views:
+            for key, title in PHONE_VIEWS:
                 if key != "1":
                     send_and_wait(session, key.encode(), lambda s, t=title: identity(s, t),
                                   desc=f"{title} 48x26 header")
@@ -602,6 +707,11 @@ def check_phone_views(ctx: PtyContext) -> tuple[str, dict[str, Any]]:
                 if title in ("Overview", "System"):
                     ac.check(body_text.count(host) == 1,
                              f"{title} 48x26 should keep host identity once: {body_text!r}")
+                normal_footer = footer_line(session.screen)
+                ac.check(normal_footer == PHONE_NORMAL_FOOTER,
+                         f"{title}: 48x26 phone footer should be minimal and unwrapped: {normal_footer!r}")
+                ac.check("LIVE" not in header_line(session.screen),
+                         f"{title}: 48x26 phone header should not show LIVE: {header_line(session.screen)!r}")
 
                 send_and_wait(session, b"?", lambda s, t=title: identity(s, t) and "Help" in s.text()
                               and "Esc" in footer_line(s), desc=f"{title} 48x26 help")
@@ -628,8 +738,29 @@ def check_phone_views(ctx: PtyContext) -> tuple[str, dict[str, Any]]:
             code = session.wait_exit(timeout=3.0)
             ac.check(code == 0, f"48x26 phone session quit exit {code}")
             assert_restored_and_reaped(session)
-        return "48x26 all six phone views stay within 26 rows with identity, help, pause and return", {
+
+        # Explicit unavailable/disabled state at 48x26 must never look like zero.
+        with start_session(ctx, fx, cols=48, rows=26, args=["--docker", "off"]) as session:
+            wait_useful(session)
+            send_and_wait(session, b"3", lambda s: header_has(s, "Docker") and "disabled" in s.text(),
+                          timeout=4.0, desc="phone Docker disabled state")
+            assert_phone_bounds(session.screen, "Docker disabled")
+            disabled_text = session.screen.text()
+            ac.check("0 containers" not in disabled_text and "running 0" not in disabled_text,
+                     f"disabled Docker fabricated zero inventory: {disabled_text!r}")
+            send_and_wait(session, b"1", lambda s: socket.gethostname() in header_line(s)
+                          or socket.gethostname().split(".")[0] in header_line(s),
+                          desc="return Overview from Docker disabled")
+            overview_disabled = session.screen.text()
+            ac.check("Docker" in overview_disabled and "disabled" in overview_disabled,
+                     f"Overview 48x26 did not show explicit Docker disabled state: {overview_disabled!r}")
+            session.write(b"q")
+            code = session.wait_exit(timeout=3.0)
+            ac.check(code == 0, f"48x26 disabled-state session quit exit {code}")
+            assert_restored_and_reaped(session)
+        return "48x26 all six phone views stay within 26 rows with identity, help, pause, return and explicit disabled state", {
             "views": seen,
+            "disabled_excerpt": disabled_text[:300],
         }
 
 
@@ -677,8 +808,9 @@ def check_phone_paging(ctx: PtyContext) -> tuple[str, dict[str, Any]]:
                 ac.check(len(before_pids) == 6,
                          f"phone Processes first page should show 6 rows, got {before_pids!r}")
                 send_and_wait(session, b"g",
-                              lambda s: any(line.lstrip().startswith(">") for line in s.lines()),
+                              lambda s: selected_process_pid(s) is not None,
                               desc="phone paging select first process")
+                first_selected = selected_process_pid(session.screen)
                 session.write(b"\x1b[6~")
                 session.wait_until(lambda s: "rows 2-7 of 9" in s.text(), timeout=3.0,
                                    desc="phone process PageDown advances one compact page")
@@ -688,12 +820,31 @@ def check_phone_paging(ctx: PtyContext) -> tuple[str, dict[str, Any]]:
                 new_pids = [pid for pid in after_pids if pid not in set(before_pids)]
                 ac.check(len(new_pids) == 1,
                          f"phone process PageDown skipped entries: before={before_pids!r} after={after_pids!r}")
+                paged_selected = selected_process_pid(session.screen)
+                ac.check(paged_selected in after_pids and paged_selected != first_selected,
+                         f"phone process PageDown lost selected identity: selected={paged_selected!r} rows={after_pids!r}")
+                send_and_wait(session, b"\r",
+                              lambda s: f"Process {paged_selected} " in s.text()
+                              and f"Identity  PID {paged_selected}" in s.text(),
+                              desc="phone process inspect opens selected identity")
+                assert_phone_bounds(session.screen, "process inspect")
+                inspect_footer = footer_line(session.screen)
+                ac.check("Esc back" in inspect_footer and "q" in inspect_footer,
+                         f"process inspect footer missing recovery: {inspect_footer!r}")
+                ac.check("rows 2-7 of 9" not in session.screen.text(),
+                         "process inspect retained list rows instead of full-screen detail")
+                send_and_wait(session, b"\x1b",
+                              lambda s: "rows 2-7 of 9" in s.text()
+                              and selected_process_pid(s) == paged_selected,
+                              desc="Esc returns from process inspect with selected identity")
                 session.write(b"\x1b[5~")
                 session.wait_until(lambda s: "rows 1-6 of 9" in s.text(), timeout=3.0,
                                    desc="phone process PageUp returns one compact page")
                 back_pids = re.findall(r"PID (\d+) · user", session.screen.text())
                 ac.check(back_pids == before_pids,
                          f"phone process PageUp did not restore first page: {back_pids!r}")
+                ac.check(selected_process_pid(session.screen) == before_pids[0],
+                         f"phone process PageUp did not keep first-row selection: {selected_process_pid(session.screen)!r}")
 
                 send_and_wait(session, b"3", lambda s: header_has(s, "Docker"),
                               desc="phone paging Docker view")
@@ -702,25 +853,43 @@ def check_phone_paging(ctx: PtyContext) -> tuple[str, dict[str, Any]]:
                 session.wait_until(lambda s: "page-ctr-00" in s.text() and "page-ctr-05" in s.text(),
                                    timeout=3.0, desc="phone paging Docker first page")
                 send_and_wait(session, b"j",
-                              lambda s: any(line.lstrip().startswith(">") for line in s.lines()),
+                              lambda s: selected_container_name(s) == "page-ctr-00",
                               desc="phone paging select first container")
                 before_docker = sorted(set(re.findall(r"page-ctr-\d{2}", session.screen.text())))
                 expected_first = [f"page-ctr-{i:02d}" for i in range(6)]
                 ac.check(before_docker == expected_first,
                          f"phone Docker first page should show {expected_first!r}, got {before_docker!r}")
                 session.write(b"\x1b[6~")
-                session.wait_until(lambda s: "page-ctr-06" in s.text(), timeout=3.0,
+                session.wait_until(lambda s: "page-ctr-06" in s.text()
+                                   and selected_container_name(s) == "page-ctr-06", timeout=3.0,
                                    desc="phone Docker PageDown advances one compact page")
                 after_docker = sorted(set(re.findall(r"page-ctr-\d{2}", session.screen.text())))
                 expected_second = [f"page-ctr-{i:02d}" for i in range(1, 7)]
                 ac.check(after_docker == expected_second,
                          f"phone Docker PageDown skipped entries: got {after_docker!r}")
+                send_and_wait(session, b"\r",
+                              lambda s: "Container page-ctr-06" in s.text(),
+                              desc="phone Docker inspect opens selected container")
+                assert_phone_bounds(session.screen, "docker inspect")
+                docker_inspect_text = session.screen.text()
+                ac.check("ID        000000000007" in docker_inspect_text,
+                         f"container inspect missing full identity: {docker_inspect_text!r}")
+                ac.check("Esc back" in footer_line(session.screen),
+                         f"container inspect footer missing Esc back: {footer_line(session.screen)!r}")
+                ac.check("Containers (" not in docker_inspect_text,
+                         "container inspect retained list instead of full-screen detail")
+                send_and_wait(session, b"\x1b",
+                              lambda s: "Containers (14/14)" in s.text()
+                              and selected_container_name(s) == "page-ctr-06",
+                              desc="Esc returns from Docker inspect with selected identity")
                 session.write(b"\x1b[5~")
                 session.wait_until(lambda s: "page-ctr-00" in s.text() and "page-ctr-06" not in s.text(),
                                    timeout=3.0, desc="phone Docker PageUp returns one compact page")
                 back_docker = sorted(set(re.findall(r"page-ctr-\d{2}", session.screen.text())))
                 ac.check(back_docker == expected_first,
                          f"phone Docker PageUp did not restore first page: {back_docker!r}")
+                ac.check(selected_container_name(session.screen) == "page-ctr-00",
+                         f"phone Docker PageUp did not keep first-row selection: {selected_container_name(session.screen)!r}")
                 session.write(b"q")
                 code = session.wait_exit(timeout=3.0)
                 ac.check(code == 0, f"phone paging session quit exit {code}")
@@ -732,6 +901,263 @@ def check_phone_paging(ctx: PtyContext) -> tuple[str, dict[str, Any]]:
         "page_process_rows": 6,
         "page_docker_rows": 6,
     }
+
+
+# ---------------------------------------------------------------------------
+# U3: 48x26 phone breakpoint sequence and color/ASCII/no-color comparison
+# ---------------------------------------------------------------------------
+
+
+def _set_phone_docker_data(fx: ac.Fixture) -> None:
+    ps_lines: list[str] = []
+    stats_lines: list[str] = []
+    inspect_lines: list[str] = []
+    for i in range(14):
+        cid = f"{i + 1:012x}"
+        name = f"page-ctr-{i:02d}"
+        health = "unhealthy" if i == 2 else "healthy"
+        ps_lines.append(f"{cid}\t{name}\trunning\tUp 1 minute ({health})")
+        stats_lines.append(f"{cid}\t{name}\t1.00%\t10MiB / 100MiB")
+        inspect_lines.append(f"{cid}\t/{name}\trunning\t0")
+    fx.set_docker_data(
+        ps="\n".join(ps_lines) + "\n",
+        stats="\n".join(stats_lines) + "\n",
+        inspect="\n".join(inspect_lines) + "\n",
+    )
+
+
+def _phone_fixture_data(fx: ac.Fixture) -> tuple[list[subprocess.Popen], str]:
+    _set_phone_docker_data(fx)
+    probes: list[subprocess.Popen] = []
+    first, probe_comm = spawn_probe_process(fx.root)
+    probes.append(first)
+    for _ in range(8):
+        extra, _ = spawn_existing_probe(fx.root)
+        probes.append(extra)
+    return probes, probe_comm
+
+
+def _assert_breakpoint(
+    session: ac.PtySession,
+    label: str,
+    title: str,
+    getter: Callable[[ac.VirtualScreen], Optional[str]],
+    selected: str,
+    expect_phone: bool,
+    forbidden: tuple[str, ...],
+) -> dict[str, Any]:
+    screen = session.screen
+    head, foot, text = header_line(screen), footer_line(screen), screen.text()
+    ac.check(getter(screen) == selected,
+             f"{label}: selected identity {selected!r} lost: {getter(screen)!r}: {text!r}")
+    ac.check("LIVE" not in head, f"{label}: header still says removed LIVE: {head!r}")
+    if expect_phone:
+        assert_phone_bounds(screen, label)
+        ac.check(foot == PHONE_NORMAL_FOOTER, f"{label}: phone footer not minimal: {foot!r}")
+        ac.check("j/k" not in foot, f"{label}: phone footer kept desktop hints: {foot!r}")
+        for token in forbidden:
+            ac.check(token not in text, f"{label}: stale desktop row {token!r}: {text!r}")
+    else:
+        marker = f"[{VIEW_NUMBERS[title]} {title}]"
+        ac.check(marker in head, f"{label}: desktop header missing view identity {marker!r}: {head!r}")
+        ac.check("PAUSED" not in head, f"{label}: unexpected PAUSED in desktop header: {head!r}")
+        ac.check("1-6 views" in foot and "? help" in foot and "q quit" in foot,
+                 f"{label}: desktop footer not minimal navigation/help/quit: {foot!r}")
+        ac.check("j/k" not in foot and "p:" not in foot and " w " not in foot,
+                 f"{label}: desktop footer kept old/removed hints: {foot!r}")
+    return {
+        "layout": "phone" if expect_phone else "desktop",
+        "header": head,
+        "footer": foot,
+        "selected": getter(screen),
+    }
+
+
+def check_phone_breakpoints(ctx: PtyContext) -> tuple[str, dict[str, Any]]:
+    probes: list[subprocess.Popen] = []
+    evidence: dict[str, Any] = {}
+    with ctx.fixture(df_used_kb=90000, df_avail_kb=10000) as fx:
+        try:
+            probes, probe_comm = _phone_fixture_data(fx)
+            with start_session(ctx, fx, cols=48, rows=26) as session:
+                wait_useful(session)
+                # Docker: page to page-ctr-06, then walk the breakpoint sequence.
+                send_and_wait(session, b"3", lambda s: header_has(s, "Docker"),
+                              desc="breakpoint Docker view")
+                session.wait_until(lambda s: "Containers (14/14)" in s.text(),
+                                   timeout=10.0, desc="breakpoint Docker inventory")
+                send_and_wait(session, b"j", lambda s: selected_container_name(s) == "page-ctr-00",
+                              desc="select Docker row")
+                session.write(b"\x1b[6~")
+                session.wait_until(lambda s: selected_container_name(s) == "page-ctr-06",
+                                   timeout=3.0, desc="Docker selection pages to 06")
+                docker_selected = "page-ctr-06"
+                for cols, rows, expect_phone in PHONE_BREAKPOINTS:
+                    session.resize(cols, rows)
+                    if expect_phone:
+                        session.wait_until(lambda s: selected_container_name(s) == docker_selected
+                                           and footer_line(s) == PHONE_NORMAL_FOOTER,
+                                           timeout=4.0, desc=f"Docker phone restore {cols}x{rows}")
+                    else:
+                        session.wait_until(lambda s: view_in_header(s, "Docker")
+                                           and selected_container_name(s) == docker_selected,
+                                           timeout=4.0, desc=f"Docker desktop {cols}x{rows}")
+                    evidence[f"docker_{cols}x{rows}"] = _assert_breakpoint(
+                        session, f"Docker {cols}x{rows}", "Docker", selected_container_name, docker_selected,
+                        expect_phone, ("HEALTH", "RST"))
+                evidence["docker_selected"] = docker_selected
+
+                # Processes: filter the 9 probes, page, then walk the same sequence.
+                send_and_wait(session, b"2", lambda s: header_has(s, "Processes"),
+                              desc="breakpoint Processes view")
+                send_and_wait(session, b"/", lambda s: "Enter accept" in footer_line(s),
+                              desc="breakpoint process search")
+                session.write(probe_comm[:9].encode())
+                session.wait_until(lambda s: probe_comm[:9] in s.text(), timeout=2.0,
+                                   desc="breakpoint probe filter typed")
+                send_and_wait(session, b"\r", lambda s: "rows 1-6 of 9" in s.text(),
+                              timeout=3.0, desc="breakpoint filtered process list")
+                session.write(b"g")
+                session.pump(0.2)
+                session.write(b"\x1b[6~")
+                session.wait_until(lambda s: "rows 2-7 of 9" in s.text()
+                                   and selected_process_pid(s) is not None,
+                                   timeout=3.0, desc="breakpoint process PageDown")
+                selected_pid = selected_process_pid(session.screen)
+                ac.check(selected_pid is not None, "breakpoint process selection missing after paging")
+                for cols, rows, expect_phone in PHONE_BREAKPOINTS:
+                    session.resize(cols, rows)
+                    if expect_phone:
+                        session.wait_until(lambda s: selected_process_pid(s) == selected_pid
+                                           and footer_line(s) == PHONE_NORMAL_FOOTER,
+                                           timeout=4.0, desc=f"Processes phone restore {cols}x{rows}")
+                    else:
+                        session.wait_until(lambda s: view_in_header(s, "Processes")
+                                           and selected_process_pid(s) == selected_pid,
+                                           timeout=4.0, desc=f"Processes desktop {cols}x{rows}")
+                    evidence[f"processes_{cols}x{rows}"] = _assert_breakpoint(
+                        session, f"Processes {cols}x{rows}", "Processes", selected_process_pid, selected_pid,
+                        expect_phone, ("PID USER CPU RSS NAME",))
+                evidence["process_selected_pid"] = selected_pid
+                send_and_wait(session, b"1", lambda s: "CPU" in s.text() and "Docker" in s.text(),
+                              desc="breakpoint return Overview")
+                session.write(b"q")
+                code = session.wait_exit(timeout=3.0)
+                ac.check(code == 0, f"breakpoint session quit exit {code}")
+                assert_restored_and_reaped(session)
+        finally:
+            for proc in probes:
+                cleanup_extra_process(proc)
+    return "48x26 -> 49x26 -> 48x26 -> 48x23 -> 48x26 keeps selected identity and restores phone layout", evidence
+
+
+PHONE_PALETTE_MODES = [
+    ("truecolor", {"COLORTERM": "truecolor"}, "color"),
+    ("ansi256", {"COLORTERM": ""}, "color"),
+    ("ascii", {"NO_COLOR": "1"}, "plain"),
+    ("no-color", {"NO_COLOR": "1", "COLORTERM": "truecolor"}, "plain"),
+]
+PHONE_VIEW_ANCHORS = {
+    "Overview": ["Warning:", "Memory", "Disk /", "Network", "Docker", "Top processes"],
+    "Processes": ["Processes", "rows 1-", "NAME", "CPU", "RSS"],
+    "Docker": ["Docker", "Containers (14/14)", "running 14", "exited 0", "healthy 13", "unhealthy 1", "page-ctr-00"],
+    "Network": ["Network aggregate (excl loopback)", "Interfaces (", "rx trend"],
+    "Storage": ["Storage", "Root", "Mounts (", "Devices (", "WARN", "90.0%"],
+    "System": ["System", "Kernel", "Load", "RAM", "Swap", "Per-core usage ("],
+}
+PHONE_FOCUS = {
+    "Overview": ">CPU", "Processes": ">Processes", "Docker": ">Docker",
+    "Network": ">Network", "Storage": ">Storage", "System": ">System",
+}
+PHONE_TAB_FOCUS = {
+    "Overview": ">Memory", "Docker": ">Containers", "Network": ">Interfaces",
+    "Storage": ">Devices", "System": ">Per-core usage",
+}
+PHONE_PLAIN_SEVERITY = {"Overview": "Warning:", "Storage": "WARN", "Docker": "unhealthy"}
+
+
+def check_phone_palettes(ctx: PtyContext) -> tuple[str, dict[str, Any]]:
+    host = socket.gethostname()
+    evidence: dict[str, Any] = {
+        "expected_differences": {
+            "all": "Color truecolor/ANSI256 frames emit SGR styling only; ASCII/NO_COLOR emit no color SGR; severity words and '>' focus/selection markers stay text-visible.",
+            "Overview": "Unicode bullet, rule and bars become |, - and #-; Warning: and >CPU remain unchanged.",
+            "Processes": "Unicode separators become |; rows/NAME/CPU/RSS and >Processes focus remain unchanged.",
+            "Docker": "Unicode separators become |; counts/health words and >Docker focus remain unchanged.",
+            "Network": "Unicode arrows, separators and sparkline glyphs become v/^, | and ASCII sparkline/pattern characters; aggregate anchors remain.",
+            "Storage": "Unicode rule, bars and separators become -/#-/|; WARN, 90.0% and >Storage remain unchanged.",
+            "System": "Unicode bullet/separators/rule/bar/sparkline become ASCII equivalents; Kernel/Load/RAM/Swap anchors remain.",
+        },
+        "modes": {},
+        "frames": {},
+    }
+    with ctx.fixture(df_used_kb=90000, df_avail_kb=10000) as fx:
+        _set_phone_docker_data(fx)
+        for mode_name, env_extra, palette_kind in PHONE_PALETTE_MODES:
+            frames: dict[str, str] = {}
+            plain = palette_kind == "plain"
+            with start_session(ctx, fx, cols=48, rows=26, env_extra=env_extra) as session:
+                wait_useful(session)
+                for key, title in PHONE_VIEWS:
+                    if key != "1":
+                        send_and_wait(session, key.encode(),
+                                      lambda s, t=title: title in header_line(s),
+                                      desc=f"{mode_name} {title} header")
+                    session.wait_until(
+                        lambda s, t=title: all(a in s.text() for a in PHONE_VIEW_ANCHORS[t]),
+                        timeout=10.0 if title == "Docker" else 4.0,
+                        desc=f"{mode_name} {title} anchors",
+                    )
+                    assert_phone_bounds(session.screen, f"{mode_name} {title}")
+                    text = session.screen.text()
+                    footer = footer_line(session.screen)
+                    ac.check(footer == PHONE_NORMAL_FOOTER,
+                             f"{mode_name} {title}: footer not minimal: {footer!r}")
+                    if title in ("Overview", "System"):
+                        ac.check(text.count(host) == 1,
+                                 f"{mode_name} {title}: host identity must appear once: {text!r}")
+                    ac.check(any(line.startswith(PHONE_FOCUS[title]) for line in session.screen.lines()),
+                             f"{mode_name} {title}: focus marker {PHONE_FOCUS[title]!r} missing: {text!r}")
+                    if plain:
+                        leaked = [ch for ch in PHONE_ASCII_FORBIDDEN if ch in text]
+                        ac.check(not leaked,
+                                 f"{mode_name} {title}: Unicode glyphs leaked into plain frame: {leaked!r}")
+                        ac.check("-" * 48 in session.screen.lines(),
+                                 f"{mode_name} {title}: ASCII rule line missing: {text!r}")
+                        if title in PHONE_PLAIN_SEVERITY:
+                            word = PHONE_PLAIN_SEVERITY[title]
+                            ac.check(word in text,
+                                     f"{mode_name} {title}: severity word {word!r} missing: {text!r}")
+                        if title in PHONE_TAB_FOCUS:
+                            moved = PHONE_TAB_FOCUS[title]
+                            send_and_wait(session, b"\t",
+                                          lambda s, m=moved: any(line.startswith(m) for line in s.lines()),
+                                          desc=f"{mode_name} {title} Tab focus {moved}")
+                        else:
+                            send_and_wait(session, b"j",
+                                          lambda s: selected_process_pid(s) is not None,
+                                          desc=f"{mode_name} Processes selection marker")
+                    frames[title] = text
+                raw = session.raw_output()
+                if plain:
+                    color = sgr_color_sequences(raw)
+                    ac.check(not color, f"{mode_name}: plain palette emitted color SGR: {color[:4]!r}")
+                else:
+                    expected = b"38;2;" if mode_name == "truecolor" else b"38;5;"
+                    other = b"38;5;" if mode_name == "truecolor" else b"38;2;"
+                    ac.check(expected in raw, f"{mode_name}: expected palette SGR {expected!r} missing")
+                    ac.check(other not in raw, f"{mode_name}: unexpected palette SGR {other!r} present")
+                session.write(b"q")
+                code = session.wait_exit(timeout=3.0)
+                ac.check(code == 0, f"{mode_name} palette session quit exit {code}")
+                assert_restored_and_reaped(session)
+            evidence["frames"][mode_name] = frames
+            evidence["modes"][mode_name] = {
+                "palette": palette_kind,
+                "views": {title: {"lines": len(text.splitlines()), "header": text.splitlines()[0],
+                                  "footer": text.splitlines()[-1]} for title, text in frames.items()},
+            }
+    return "48x26 phone views keep anchors, focus and severity across color, ANSI256, ASCII and NO_COLOR", evidence
 
 
 # ---------------------------------------------------------------------------
@@ -827,18 +1253,34 @@ def check_pause_search_inspect(ctx: PtyContext) -> tuple[str, dict[str, Any]]:
                 ac.check(f'filter="{filter_term}"' in cancelled or filter_term in cancelled,
                          f"search cancel lost prior filter context: {cancelled!r}")
 
-                # w cycles observable history window within configured retention.
-                send_and_wait(session, b"w", lambda s: "w 1m" in footer_line(s), timeout=2.0, desc="window 1m")
-                send_and_wait(session, b"w", lambda s: "w 5m" in footer_line(s), timeout=2.0, desc="window 5m")
-                send_and_wait(session, b"w", lambda s: "w 5m" in footer_line(s) and "w 15m" not in footer_line(s),
-                              timeout=2.0, desc="window capped at retention")
+                # w cycles the history window, observable in help (not footer)
+                # and still capped at configured retention.
+                send_and_wait(session, b"?", lambda s: "Help - Processes" in s.text()
+                              and "current 5m" in s.text(), timeout=2.5, desc="help shows current 5m")
+                help_text = session.screen.text()
+                for token in ("1-6", "Tab/Shift+Tab", "Enter", "  w  1m/5m/15m", "  p          Pause", "q / Ctrl-C"):
+                    ac.check(token in help_text, f"help missing documented key {token!r}: {help_text!r}")
+                ac.check("w 5m" not in footer_line(session.screen),
+                         f"help footer advertises window metadata: {footer_line(session.screen)!r}")
+                send_and_wait(session, b"w", lambda s: "current 1m" in s.text(), timeout=2.0, desc="window 1m in help")
+                send_and_wait(session, b"w", lambda s: "current 5m" in s.text() and "current 1m" not in s.text(),
+                              timeout=2.0, desc="window 5m in help")
+                send_and_wait(session, b"w", lambda s: "current 5m" in s.text() and "current 15m" not in s.text(),
+                              timeout=2.0, desc="window capped at retention in help")
+                assert_header(session.screen, "Processes", host=socket.gethostname())
+                send_and_wait(session, b"\x1b", lambda s: "Help - Processes" not in s.text()
+                              and header_has(s, "Processes"), timeout=2.0, desc="help close")
 
                 send_and_wait(session, b"r", lambda s: "rev" in s.text().lower(), desc="reverse sort")
                 send_and_wait(session, b"p", lambda s: header_state(s) == "PAUSED", timeout=3.0, desc="pause")
+                assert_header(session.screen, "Processes", host=socket.gethostname(), paused=True)
                 session.pump(0.15)
                 paused_text = session.screen.text()
                 paused_footer = footer_line(session.screen)
-                ac.check("p:on" in paused_footer, f"paused footer missing p:on: {paused_footer!r}")
+                ac.check("p:on" not in paused_footer and "p:off" not in paused_footer,
+                         f"paused footer should not advertise pause state: {paused_footer!r}")
+                ac.check("1-6" in paused_footer and "? help" in paused_footer and "q quit" in paused_footer,
+                         f"paused footer lost minimal controls: {paused_footer!r}")
                 # Collection continues with a new matching process while the
                 # displayed snapshot must stay frozen.
                 extra_proc, _ = spawn_existing_probe(fx.root)
@@ -850,7 +1292,8 @@ def check_pause_search_inspect(ctx: PtyContext) -> tuple[str, dict[str, Any]]:
                          f"displayed snapshot changed while paused:\n--- before ---\n{paused_text}\n--- after ---\n{after_pause}")
                 ac.check(str(extra_proc.pid) not in after_pause, "new process appeared on screen while paused")
 
-                send_and_wait(session, b"p", lambda s: header_state(s) == "LIVE", timeout=3.0, desc="resume")
+                send_and_wait(session, b"p", lambda s: header_state(s) is None
+                              and "PAUSED" not in header_line(s), timeout=3.0, desc="resume")
                 resumed = False
                 resumed_text = ""
                 deadline = time.monotonic() + 5.0
@@ -875,8 +1318,8 @@ def check_pause_search_inspect(ctx: PtyContext) -> tuple[str, dict[str, Any]]:
                 ac.check("RSS" in inspect_text and "CPU" in inspect_text, "inspection missing CPU/RSS")
                 assert_header(session.screen, "Processes", host=socket.gethostname())
                 inspect_footer = footer_line(session.screen)
-                ac.check("Esc back" in inspect_footer and "p pause" in inspect_footer and "q" in inspect_footer,
-                         f"inspection footer missing back/pause/quit: {inspect_footer!r}")
+                ac.check(inspect_footer == "Esc back  ? help  q quit",
+                         f"inspection footer should be minimal back/help/quit: {inspect_footer!r}")
 
                 # Remove the inspected identity; detail must report disappearance, not retarget.
                 cleanup_extra_process(probe_proc)
@@ -1003,13 +1446,9 @@ def check_failure_drill(ctx: PtyContext) -> tuple[str, dict[str, Any]]:
         try:
             wait_useful(session)
             session.wait_until(
-                lambda s: (
-                    "prod-alpha-0001" in s.text()
-                    or re.search(r"Docker[^\n]*\b2c\b", s.text()) is not None
-                    or re.search(r"Docker[^\n]*2 containers", s.text(), re.I) is not None
-                ),
+                lambda s: re.search(r"Docker[^\n]*2 running", s.text()) is not None,
                 timeout=8.0,
-                desc="healthy Docker sample with 2 containers",
+                desc="healthy Docker sample with 2 running containers",
             )
             healthy_text = session.screen.text()
             host = socket.gethostname()
@@ -1052,20 +1491,16 @@ def check_failure_drill(ctx: PtyContext) -> tuple[str, dict[str, Any]]:
             # Resize 160 -> 40 columns while Docker is still stalled; input must remain responsive.
             session.resize(40, 24)
             session.wait_until(
-                lambda s: (header_has(s, "Overview") or host in header_line(s) or host.split(".")[0] in header_line(s))
-                and "CPU" in s.text() and len(s.text().strip()) > 0,
+                lambda s: overview_header(s, host) and "CPU" in s.text(),
                 timeout=4.0,
                 desc="40-column redraw during stall",
             )
             compact = session.screen.text()
             compact_head = header_line(session.screen)
-            if "Overview" in compact_head:
-                assert_header(session.screen, "Overview", host=host)
-            else:
-                ac.check(host in compact_head or host.split(".")[0] in compact_head,
-                         f"40-column phone Overview header missing host identity: {compact_head!r}")
-                ac.check("frame" not in compact_head.lower(),
-                         f"40-column phone Overview header carries frame counter: {compact_head!r}")
+            ac.check(host in compact_head or host.split(".")[0] in compact_head,
+                     f"40-column phone Overview header missing host identity: {compact_head!r}")
+            ac.check("frame" not in compact_head.lower() and "LIVE" not in compact_head,
+                     f"40-column phone Overview header carries removed metadata: {compact_head!r}")
             ac.check(compact.count(host) == 1, "40-column fallback during stall must show host identity once")
             ac.check(any(token in compact for token in ("CPU", "Mem", "Disk", "Host")), "40-column fallback unusable during stall")
             compact_footer = footer_line(session.screen)
@@ -1074,8 +1509,7 @@ def check_failure_drill(ctx: PtyContext) -> tuple[str, dict[str, Any]]:
                      f"40-column fallback lacks quit/help/navigation hints: {compact_footer!r}")
             send_and_wait(session, b"2", lambda s: header_has(s, "Processes"), timeout=3.0,
                           desc="responsive key during stall")
-            send_and_wait(session, b"1", lambda s: (header_has(s, "Overview")
-                          or host in header_line(s) or host.split(".")[0] in header_line(s))
+            send_and_wait(session, b"1", lambda s: overview_header(s, host)
                           and "CPU" in s.text(), timeout=3.0,
                           desc="return Overview during stall")
             ac.check(env_marker not in session.screen.text(), "secret marker in resized screen")
@@ -1290,6 +1724,8 @@ CHECKS = [
     ("U3.six-views", "six views and full-screen inspection", check_six_views),
     ("U3.phone-views", "48x26 all six phone views bound rows with identity, help, pause and return", check_phone_views),
     ("U3.phone-paging", "48x26 long list paging uses compact capacity without skipped entries", check_phone_paging),
+    ("U3.phone-breakpoints", "48x26 breakpoint sequence keeps selected identity and restores phone layout", check_phone_breakpoints),
+    ("U3.phone-palettes", "48x26 all views keep semantics across color/ANSI256/ASCII/NO_COLOR", check_phone_palettes),
     ("U4.input-identity", "search/sort/pause/inspect preserve identity and report disappearance", check_pause_search_inspect),
     ("U5.lifecycle", "quit/Ctrl+C/signals/disconnect restore terminal and reap children", check_lifecycle),
     ("M3.failure-drill", "Docker stall + bounded CPU + resize keeps host fresh and exits cleanly", check_failure_drill),
