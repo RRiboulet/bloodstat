@@ -1360,6 +1360,58 @@ test "dashboard desktop network packs interface rates and trends with correct ov
     assert !crowded_text.contains("iface-19")
 }
 
+test "dashboard desktop network 40x16 preserves rates and interface identity" {
+    let live = dash_test_live()
+    let empty: Vec<Diagnostic> = []
+    live.diagnostics = DiagnosticReport { diagnostics: empty, coverage: live.diagnostics.coverage.clone() }
+    live.network.aggregate_rx_bytes_per_second = .Some(1.2 * 1_048_576.0)
+    live.network.aggregate_tx_bytes_per_second = .Some(384.0 * 1024.0)
+    live.network.interfaces = [
+        NetworkInterfaceMetrics {
+            name: "lo",
+            is_loopback: true,
+            rx_bytes_per_second: .Some(1.2 * 1_048_576.0),
+            tx_bytes_per_second: .Some(384.0 * 1024.0),
+        },
+        NetworkInterfaceMetrics {
+            name: "long-interface-name-alpha-0001",
+            is_loopback: false,
+            rx_bytes_per_second: .Some(2.5 * 1_048_576.0),
+            tx_bytes_per_second: .Some(512.0 * 1024.0),
+        },
+    ]
+    let history = dash_test_history(live)
+    let state = NavigationState.new()
+    state.view = .Network
+    let lines = render_dashboard(live, history, state, dash_test_opts(.Ascii, 40, 16, 300_000_000_000))
+    dash_test_assert_frame(lines.clone(), 40, 16, true)
+    let text = dash_test_text(lines.clone())
+    assert text.contains("Interfaces (2)")
+    let lo_found = false
+    let long_found = false
+    for line in lines {
+        if line.starts_with("  lo ") {
+            assert line.contains("v 1.2 MiB/s")
+            assert line.contains("^ 384 KiB/s")
+            lo_found = true
+        }
+        if line.starts_with("  long-...0001") {
+            assert line.contains("v 2.5 MiB/s")
+            assert line.contains("^ 512 KiB/s")
+            long_found = true
+        }
+    }
+    assert lo_found
+    assert long_found
+    // When the width leaves room for the full loopback note, keep it with rates intact.
+    let wider = render_dashboard(live, history, state, dash_test_opts(.Ascii, 44, 16, 300_000_000_000))
+    dash_test_assert_frame(wider.clone(), 44, 16, true)
+    let wider_text = dash_test_text(wider)
+    assert wider_text.contains("lo (loopback)")
+    assert wider_text.contains("v 1.2 MiB/s")
+    assert wider_text.contains("^ 384 KiB/s")
+}
+
 test "dashboard desktop stale list rows mark retained metrics as last without color" {
     let live = dash_test_live()
     let history = dash_test_history(live)
@@ -1517,4 +1569,136 @@ test "dashboard desktop stale list rows mark retained metrics as last without co
     fresh_docker.view = .Docker
     let fresh_docker_text = dash_test_text(render_dashboard(live, history, fresh_docker, dash_test_opts(.Ascii, 80, 24, 300_000_000_000)))
     assert !fresh_docker_text.contains("last")
+}
+
+priv fn dash_test_paging_name(prefix: str, index: u64) -> str {
+    if index < 10 {
+        "${prefix}-0${index}"
+    } else {
+        "${prefix}-${index}"
+    }
+}
+
+priv fn dash_test_assert_paging_frames_cover(frames: Vec<str>, prefix: str, count: u64) {
+    let all = ""
+    for frame in frames {
+        all.push(frame)
+        all.push("\n")
+    }
+    let i = 0u64
+    while i < count {
+        assert all.contains(dash_test_paging_name(prefix, i))
+        i += 1
+    }
+}
+
+test "dashboard desktop list paging capacity matches rendered rows without skipping" {
+    let live = dash_test_live()
+    let records: Vec<ProcessRecord> = []
+    let i = 0u64
+    while i < 45 {
+        records.push(ProcessRecord {
+            pid: i + 1,
+            start_time_ticks: i + 1,
+            name: dash_test_paging_name("proc", i),
+            uid: .Some(1000),
+            user: .Some("ubuntu"),
+            rss_bytes: .Some(1_000 + i),
+            cpu_percent: .Some(100.0 - i.to_f64()),
+        })
+        i += 1
+    }
+    live.processes.records = records
+    let history = dash_test_history(live)
+    let rows = dashboard_process_rows(live)
+    let containers: Vec<ContainerItem> = []
+    let k = 0u64
+    while k < 45 {
+        containers.push(ContainerItem.new(ContainerFields {
+            id: "container-id-${k}",
+            name: dash_test_paging_name("container", k),
+            state: "running",
+            status: "Up 1 hour (healthy)",
+        }))
+        k += 1
+    }
+
+    let proc_state = NavigationState.new()
+    proc_state.view = .Processes
+    let proc_cap = dashboard_page_capacity(proc_state, live, 80, 24)
+    let proc_nav = NavigationState.new()
+    NavigationState.handle_key_with_containers(mut proc_nav, .Char(50), rows, containers, proc_cap)
+    NavigationState.handle_key_with_containers(mut proc_nav, .Down, rows, containers, proc_cap)
+    NavigationState.set_page_size(mut proc_nav, rows, proc_cap)
+    let proc_down: Vec<str> = []
+    proc_down.push(dash_test_text(render_dashboard(live, history, proc_nav, dash_test_opts(.Ascii, 80, 24, 300_000_000_000))))
+    let p = 0u64
+    while p < 4 {
+        NavigationState.set_page_size(mut proc_nav, rows, proc_cap)
+        NavigationState.handle_key_with_containers(mut proc_nav, .PageDown, rows, containers, proc_cap)
+        NavigationState.set_page_size(mut proc_nav, rows, proc_cap)
+        NavigationState.set_docker_page_size(mut proc_nav, containers, proc_cap)
+        proc_down.push(dash_test_text(render_dashboard(live, history, proc_nav, dash_test_opts(.Ascii, 80, 24, 300_000_000_000))))
+        p += 1
+    }
+    dash_test_assert_paging_frames_cover(proc_down, "proc", 45)
+    let proc_up: Vec<str> = []
+    proc_up.push(dash_test_text(render_dashboard(live, history, proc_nav, dash_test_opts(.Ascii, 80, 24, 300_000_000_000))))
+    let pu = 0u64
+    while pu < 4 {
+        NavigationState.set_page_size(mut proc_nav, rows, proc_cap)
+        NavigationState.handle_key_with_containers(mut proc_nav, .PageUp, rows, containers, proc_cap)
+        NavigationState.set_page_size(mut proc_nav, rows, proc_cap)
+        NavigationState.set_docker_page_size(mut proc_nav, containers, proc_cap)
+        proc_up.push(dash_test_text(render_dashboard(live, history, proc_nav, dash_test_opts(.Ascii, 80, 24, 300_000_000_000))))
+        pu += 1
+    }
+    dash_test_assert_paging_frames_cover(proc_up, "proc", 45)
+    assert NavigationState.selected_index(proc_nav, rows) == .Some(0)
+    assert proc_cap == 16
+
+    let docker_state = NavigationState.new()
+    docker_state.view = .Docker
+    let docker_cap = dashboard_page_capacity(docker_state, live, 80, 24)
+    let docker_nav = NavigationState.new()
+    NavigationState.handle_key_with_containers(mut docker_nav, .Char(51), rows, containers, docker_cap)
+    NavigationState.handle_key_with_containers(mut docker_nav, .Down, rows, containers, docker_cap)
+    NavigationState.set_docker_page_size(mut docker_nav, containers, docker_cap)
+    let docker_down: Vec<str> = []
+    docker_down.push(dash_test_text(render_dashboard_with_containers(live, history, docker_nav, dash_test_opts(.Ascii, 80, 24, 300_000_000_000), containers)))
+    let d = 0u64
+    while d < 4 {
+        NavigationState.set_docker_page_size(mut docker_nav, containers, docker_cap)
+        NavigationState.handle_key_with_containers(mut docker_nav, .PageDown, rows, containers, docker_cap)
+        NavigationState.set_page_size(mut docker_nav, rows, docker_cap)
+        NavigationState.set_docker_page_size(mut docker_nav, containers, docker_cap)
+        docker_down.push(dash_test_text(render_dashboard_with_containers(live, history, docker_nav, dash_test_opts(.Ascii, 80, 24, 300_000_000_000), containers)))
+        d += 1
+    }
+    dash_test_assert_paging_frames_cover(docker_down, "container", 45)
+    let docker_up: Vec<str> = []
+    docker_up.push(dash_test_text(render_dashboard_with_containers(live, history, docker_nav, dash_test_opts(.Ascii, 80, 24, 300_000_000_000), containers)))
+    let du = 0u64
+    while du < 4 {
+        NavigationState.set_docker_page_size(mut docker_nav, containers, docker_cap)
+        NavigationState.handle_key_with_containers(mut docker_nav, .PageUp, rows, containers, docker_cap)
+        NavigationState.set_page_size(mut docker_nav, rows, docker_cap)
+        NavigationState.set_docker_page_size(mut docker_nav, containers, docker_cap)
+        docker_up.push(dash_test_text(render_dashboard_with_containers(live, history, docker_nav, dash_test_opts(.Ascii, 80, 24, 300_000_000_000), containers)))
+        du += 1
+    }
+    dash_test_assert_paging_frames_cover(docker_up, "container", 45)
+    assert NavigationState.selected_container_index(docker_nav, containers) == .Some(0)
+    assert docker_cap == 15
+
+    let stale_proc = live.clone()
+    stale_proc.snapshot.processes.status = .Stale
+    let stale_docker = live.clone()
+    stale_docker.snapshot.docker.status = .Stale
+    assert dashboard_page_capacity(proc_state, stale_proc, 80, 24) == proc_cap
+    assert dashboard_page_capacity(docker_state, stale_docker, 80, 24) == docker_cap
+    assert dashboard_page_capacity(proc_state, live, 40, 16) == 8
+    assert dashboard_page_capacity(docker_state, live, 40, 16) == 7
+    assert dashboard_page_capacity(proc_state, live, 32, 12) == 7
+    assert dashboard_page_capacity(docker_state, live, 32, 12) == 6
 }

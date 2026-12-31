@@ -148,6 +148,14 @@ priv fn dash_overview_docker_block(
     out
 }
 
+priv fn dash_docker_desktop_rows_capacity(measure: u64, content_cap: u64) -> u64 {
+    dash_desktop_list_rows_capacity(
+        measure,
+        content_cap,
+        dash_desktop_frame_rows(measure, content_cap) + 3
+    )
+}
+
 priv fn dash_docker_name_width(width: u64) -> u64 {
     if width >= 120 {
         std.num.clamp(width - 83, 12, 43)
@@ -395,12 +403,7 @@ priv fn dash_render_docker(
         dash_desktop_frame_close(mut out, measure, palette, content_cap)
         return out
     }
-    let info_reserve = 1u64
-    let table_cap = if body_end > out.len() + info_reserve {
-        body_end - out.len() - info_reserve
-    } else {
-        0u64
-    }
+    let table_cap = dash_docker_desktop_rows_capacity(measure, content_cap)
     if table_cap == 0 {
         dash_desktop_frame_close(mut out, measure, palette, content_cap)
         return out

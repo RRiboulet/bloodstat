@@ -119,8 +119,9 @@ priv fn dashboard_container_items_from_metrics(metrics: DockerMetrics) -> Vec<Co
 }
 
 /// Number of list entries actually visible per page in the current view.
-/// Desktop keeps the historical height-2 page; phone Processes/Docker use the
-/// compact multi-line list capacity so PageUp/PageDown never skips entries.
+/// Desktop list views use the same capacity calculation as their renderers,
+/// accounting for frame, summary/header and range rows; phone Processes/Docker
+/// keep the compact multi-line list capacity so paging never skips entries.
 pub fn dashboard_page_capacity(
     state: NavigationState,
     live: LiveSnapshot,
@@ -132,7 +133,19 @@ pub fn dashboard_page_capacity(
     }
     let desktop = if height > 2 { height - 2 } else { 1 }
     if !dash_phone_shell_active(width, height) {
-        return desktop
+        let content_cap = if height > 2 { height - 2 } else { 0u64 }
+        let rows = match state.view {
+            .Processes => dash_process_desktop_rows_capacity(
+                std.num.min(width, 160),
+                content_cap
+            ),
+            .Docker => dash_docker_desktop_rows_capacity(
+                std.num.min(width, 120),
+                content_cap
+            ),
+            _ => desktop,
+        }
+        return if rows == 0 { 1 } else { rows }
     }
     let content_cap = if height > 2 { height - 2 } else { 1 }
     let rows = match state.view {

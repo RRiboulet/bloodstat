@@ -31,6 +31,14 @@ priv fn dash_proc_header(width: u64) -> str {
     " ${dash_pad_left("PID", 6)} ${dash_cell("USER", 9)} ${dash_cell("CPU%", 6)} ${dash_cell("RSS", 8)} NAME"
 }
 
+priv fn dash_process_desktop_rows_capacity(measure: u64, content_cap: u64) -> u64 {
+    dash_desktop_list_rows_capacity(
+        measure,
+        content_cap,
+        dash_desktop_frame_rows(measure, content_cap) + 2
+    )
+}
+
 priv fn dash_overview_proc_block(
     live: LiveSnapshot,
     state: NavigationState,
@@ -329,12 +337,7 @@ priv fn dash_render_processes(
         dash_desktop_frame_close(mut out, measure, opts.palette, content_cap)
         return out
     }
-    let info_reserve = if body_end > out.len() { 1u64 } else { 0u64 }
-    let table_cap = if body_end > out.len() + info_reserve {
-        body_end - out.len() - info_reserve
-    } else {
-        0u64
-    }
+    let table_cap = dash_process_desktop_rows_capacity(measure, content_cap)
     if table_cap == 0 {
         dash_desktop_frame_close(mut out, measure, opts.palette, content_cap)
         return out

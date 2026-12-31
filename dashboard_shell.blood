@@ -161,6 +161,28 @@ priv fn dash_phone_shell_active(width: u64, height: u64) -> bool {
     width >= 40 && width <= 48 && height >= 24
 }
 
+/// Desktop frame rows (breathing blank plus opening rule) shared by layout
+/// and navigation capacity accounting.
+priv fn dash_desktop_frame_rows(measure: u64, content_cap: u64) -> u64 {
+    if dash_desktop_frame_enabled(measure, content_cap) { 2 } else { 0 }
+}
+
+/// Desktop list rows shared by renderers and navigation. `fixed_rows` counts
+/// the frame rows and the view's summary/header lines; the last body row stays
+/// reserved for the renderer's `rows X-Y of Z` range line.
+priv fn dash_desktop_list_rows_capacity(
+    measure: u64,
+    content_cap: u64,
+    fixed_rows: u64
+) -> u64 {
+    let body_end = dash_desktop_body_end(measure, content_cap)
+    if body_end > fixed_rows + 1 {
+        body_end - fixed_rows - 1
+    } else {
+        0
+    }
+}
+
 /// Compact phone list rows share one capacity calculation between layout and
 /// navigation. Each entry occupies a two-line row plus a blank separator unless
 /// it is the first visible row; fixed rows are the surrounding shell/header.

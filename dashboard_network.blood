@@ -221,8 +221,24 @@ priv fn dash_render_network(
                 }
                 dash_push_line(mut out, line, measure, body_end, row_role)
             } else if measure >= 40 {
-                let name = short_name(sanitize(iface.name), name_w)
-                let row = "  ${name}${loop_note}  ${down} ${rx}  ${up} ${tx}"
+                let rates_tail = "  ${down} ${rx}  ${up} ${tx}"
+                let rates_w = display_width(rates_tail)
+                let room = if measure > 2 + rates_w { measure - 2 - rates_w } else { 0u64 }
+                let clean_name = sanitize(iface.name)
+                let name_limit = std.num.min(name_w, display_width(clean_name))
+                let note_w = display_width(loop_note)
+                let show_note = iface.is_loopback && room >= name_limit + note_w
+                let name_budget = if show_note { room - note_w } else { room }
+                let name = if name_budget > 0 {
+                    short_name(clean_name, std.num.min(name_w, name_budget))
+                } else {
+                    ""
+                }
+                let row = if show_note {
+                    "  ${name}${loop_note}${rates_tail}"
+                } else {
+                    "  ${name}${rates_tail}"
+                }
                 dash_push_line(mut out, row, measure, body_end, row_role)
             } else {
                 let tail = " ${down} ${rx}  ${up} ${tx}"
