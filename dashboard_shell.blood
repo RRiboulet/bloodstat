@@ -1,0 +1,456 @@
+/// Ownership: desktop header/footer, shared phone shell, phone helpers and help.
+namespace main
+
+priv fn dash_header(state: NavigationState, width: u64) -> str {
+    let mode = if state.paused { "PAUSED" } else { "LIVE" }
+    let core = "[${View.number(state.view)} ${View.title(state.view)}]  ${mode}"
+    let brand = "bloodstat  "
+    if display_width(brand) + display_width(core) <= width {
+        return truncate_cells("${brand}${core}", width)
+    }
+    if display_width(core) <= width {
+        return truncate_cells(core, width)
+    }
+    let compact = "${View.number(state.view)} ${View.title(state.view)} ${mode}"
+    if display_width(compact) <= width {
+        return truncate_cells(compact, width)
+    }
+    let tiny = "[${View.number(state.view)}] ${mode}"
+    if display_width(tiny) <= width {
+        return truncate_cells(tiny, width)
+    }
+    truncate_cells(mode, width)
+}
+
+priv fn dash_footer(state: NavigationState, window: str, width: u64) -> str {
+    if state.search_mode {
+        let filter_note = if state.view == .Docker { " (container filter)" } else { "" }
+        let full_suffix = "  Enter accept  Esc cancel${filter_note}"
+        let min_suffix = "  Enter accept  Esc cancel"
+        let suffix = if display_width("/xx_") + display_width(full_suffix) <= width {
+            full_suffix
+        } else {
+            min_suffix
+        }
+        let prefix = "/"
+        let budget = width - display_width(prefix) - display_width(suffix)
+        if budget >= 1 {
+            let buf = prefix_cells(state.search_buffer, budget - 1)
+            return truncate_cells("${prefix}${buf}_${suffix}", width)
+        }
+        return truncate_cells("${prefix}_${min_suffix}", width)
+    }
+    if state.help_visible {
+        let full = "Esc close help  ? toggle  q quit"
+        if display_width(full) <= width {
+            return truncate_cells(full, width)
+        }
+        let compact = "Esc close  ? help  q quit"
+        if display_width(compact) <= width {
+            return truncate_cells(compact, width)
+        }
+        return truncate_cells("Esc ? q", width)
+    }
+    if state.view == .Processes && state.inspected_process is .Some(_) {
+        let full = "Esc back  p pause  ? help  q quit"
+        if display_width(full) <= width {
+            return truncate_cells(full, width)
+        }
+        return truncate_cells("Esc back  p  ?  q quit", width)
+    }
+    if state.view == .Docker && state.inspected_container is .Some(_) {
+        let full = "Esc back  p pause  ? help  q quit"
+        if display_width(full) <= width {
+            return truncate_cells(full, width)
+        }
+        return truncate_cells("Esc back  p  ?  q quit", width)
+    }
+    let paused = if state.paused { "on" } else { "off" }
+    let compact = "1-6 p:${paused} w ${window} ? q"
+    if state.view == .Overview {
+        let full = "1-6 views  Tab focus  Enter open  p:${paused}  w ${window}  ? help  q quit"
+        if display_width(full) <= width {
+            return truncate_cells(full, width)
+        }
+        let medium = "1-6  Tab  Enter  p:${paused}  w ${window}  ?  q"
+        if display_width(medium) <= width {
+            return truncate_cells(medium, width)
+        }
+        return truncate_cells(compact, width)
+    }
+    if state.view == .Processes {
+        let full = "1-6 views  j/k  Enter inspect  / search  s sort  r rev  p:${paused}  w ${window}  ? help  q quit"
+        if display_width(full) <= width {
+            return truncate_cells(full, width)
+        }
+        let medium = "1-6  j/k  Enter  /  s  r  p:${paused}  w ${window}  ?  q"
+        if display_width(medium) <= width {
+            return truncate_cells(medium, width)
+        }
+        let small = "1-6  /  Enter  p:${paused}  w ${window}  ?  q"
+        if display_width(small) <= width {
+            return truncate_cells(small, width)
+        }
+        return truncate_cells(compact, width)
+    }
+    if state.view == .Docker {
+        let full = "1-6 views  j/k  Enter inspect  / filter  p:${paused}  w ${window}  ? help  q quit"
+        if display_width(full) <= width {
+            return truncate_cells(full, width)
+        }
+        let medium = "1-6  j/k  Enter  /  p:${paused}  w ${window}  ?  q"
+        if display_width(medium) <= width {
+            return truncate_cells(medium, width)
+        }
+        let small = "1-6  /  Enter  p:${paused}  w ${window}  ?  q"
+        if display_width(small) <= width {
+            return truncate_cells(small, width)
+        }
+        return truncate_cells(compact, width)
+    }
+    let back = if state.history.len() > 0 { "Esc back  " } else { "" }
+    let full = "1-6 views  Tab focus  ${back}p:${paused}  w ${window}  ? help  q quit"
+    if display_width(full) <= width {
+        return truncate_cells(full, width)
+    }
+    let medium = "1-6  Tab  ${back}p:${paused}  w ${window}  ?  q"
+    if display_width(medium) <= width {
+        return truncate_cells(medium, width)
+    }
+    if state.history.len() > 0 {
+        let small = "Esc back  1-6  p:${paused}  w ${window}  ?  q"
+        if display_width(small) <= width {
+            return truncate_cells(small, width)
+        }
+    }
+    truncate_cells(compact, width)
+}
+
+/// Shared shell boundary for all six views. Phone Overview uses the same
+/// boundary, while its composition remains the approved single-column phone
+/// Overview. Network/Storage/System bodies remain owned by their follow-up
+/// change; they inherit this header/footer/divider shell immediately.
+priv fn dash_phone_shell_active(width: u64, height: u64) -> bool {
+    width >= 40 && width <= 48 && height >= 24
+}
+
+/// Compact phone list rows share one capacity calculation between layout and
+/// navigation. Each entry occupies a two-line row plus a blank separator unless
+/// it is the first visible row; fixed rows are the surrounding shell/header.
+priv fn dash_phone_rows_fit(content_cap: u64, fixed: u64) -> u64 {
+    let avail = if content_cap > fixed { content_cap - fixed } else { 0u64 }
+    if avail >= 2 { 1 + (avail - 2) / 3 } else { 0u64 }
+}
+
+priv fn dash_phone_process_rows_fit(content_cap: u64) -> u64 {
+    dash_phone_rows_fit(content_cap, 5)
+}
+
+priv fn dash_phone_docker_rows_fit(content_cap: u64, stale: bool) -> u64 {
+    dash_phone_rows_fit(content_cap, if stale { 8 } else { 7 })
+}
+
+/// Palette-aware phone punctuation and icons. ASCII keeps punctuation in the
+/// 7-bit range while Unicode palettes retain the compact typographic glyphs.
+priv fn dash_phone_sep(palette: Palette) -> str {
+    if palette == .Ascii { " | " } else { " · " }
+}
+
+priv fn dash_phone_bullet(palette: Palette) -> str {
+    if palette == .Ascii { " | " } else { " • " }
+}
+
+priv fn dash_phone_dash_sep(palette: Palette) -> str {
+    if palette == .Ascii { " - " } else { " — " }
+}
+
+priv fn dash_phone_down(palette: Palette) -> str {
+    if palette == .Ascii { "v" } else { "↓" }
+}
+
+priv fn dash_phone_up(palette: Palette) -> str {
+    if palette == .Ascii { "^" } else { "↑" }
+}
+
+/// Overview-style thin rule used by phone bodies. ASCII uses '-', Unicode
+/// palettes use the same thin rule as the phone Overview.
+priv fn dash_phone_rule(width: u64, palette: Palette) -> DashLine {
+    let text = if palette == .Ascii {
+        std.text.repeat("-", width)
+    } else {
+        std.text.repeat("─", width)
+    }
+    dash_line(text, .Divider)
+}
+
+priv fn dash_source_state_role(status: SourceStatus) -> DashRole {
+    if status == .Stale {
+        return .Stale
+    }
+    if status != .Ok {
+        return .Muted
+    }
+    .Plain
+}
+
+priv fn dash_phone_identity(host: str, uptime: str, max_cells: u64, palette: Palette) -> str {
+    let dot = dash_phone_bullet(palette)
+    let full = "${host}${dot}${uptime}"
+    if display_width(full) <= max_cells {
+        return full
+    }
+    let uw = display_width(uptime)
+    let dot_w = display_width(dot)
+    if max_cells > uw + dot_w + 1 {
+        let host_w = max_cells - uw - dot_w
+        return "${truncate_cells(host, host_w)}${dot}${uptime}"
+    }
+    if max_cells >= uw {
+        return truncate_cells(uptime, max_cells)
+    }
+    truncate_cells(full, max_cells)
+}
+
+priv fn dash_phone_header(live: LiveSnapshot, state: NavigationState, palette: Palette, width: u64) -> str {
+    let host = match live.host.hostname {
+        .Some(h) => sanitize(h),
+        .None => "unavailable",
+    }
+    let uptime = match live.host.uptime_s {
+        .Some(s) => fmt_host_uptime(s),
+        .None => "n/a",
+    }
+    if state.view == .Overview {
+        let identity = dash_phone_identity(host, uptime, width, palette)
+        let left = if state.paused { "bloodstat  PAUSED" } else { "bloodstat" }
+        if display_width(left) + 1 + display_width(identity) <= width {
+            let gap = width - display_width(left) - display_width(identity)
+            return "${left}${std.text.repeat(" ", gap)}${identity}"
+        }
+        if state.paused {
+            let prefix = "PAUSED "
+            if width > display_width(prefix) {
+                let avail = width - display_width(prefix)
+                let id = dash_phone_identity(host, uptime, avail, palette)
+                let gap = avail - display_width(id)
+                return "${prefix}${std.text.repeat(" ", gap)}${id}"
+            }
+            return truncate_cells("PAUSED", width)
+        }
+        return truncate_cells(identity, width)
+    }
+    let title = "[${View.number(state.view)} ${View.title(state.view)}]"
+    let full = if state.paused {
+        "bloodstat  ${title}  PAUSED"
+    } else {
+        "bloodstat  ${title}"
+    }
+    if display_width(full) <= width {
+        return truncate_cells(full, width)
+    }
+    let with_state = if state.paused { "${title}  PAUSED" } else { title }
+    if display_width(with_state) <= width {
+        return truncate_cells(with_state, width)
+    }
+    let compact = if state.paused {
+        "${View.number(state.view)} ${View.title(state.view)} PAUSED"
+    } else {
+        "${View.number(state.view)} ${View.title(state.view)}"
+    }
+    if display_width(compact) <= width {
+        return truncate_cells(compact, width)
+    }
+    if state.paused {
+        return truncate_cells("PAUSED", width)
+    }
+    truncate_cells(title, width)
+}
+
+priv fn dash_phone_footer(state: NavigationState, window: str, width: u64) -> str {
+    if state.search_mode || state.help_visible {
+        return dash_footer(state, window, width)
+    }
+    let inspecting = (state.view == .Processes && state.inspected_process is .Some(_))
+        || (state.view == .Docker && state.inspected_container is .Some(_))
+    if inspecting {
+        let full = "Esc back  ? help  q quit"
+        if display_width(full) <= width {
+            return truncate_cells(full, width)
+        }
+        return truncate_cells("Esc ? q quit", width)
+    }
+    let full = "1-6 views  ? help  q quit"
+    if display_width(full) <= width {
+        return truncate_cells(full, width)
+    }
+    let compact = "1-6 ? q"
+    if display_width(compact) <= width {
+        return truncate_cells(compact, width)
+    }
+    truncate_cells("? q", width)
+}
+
+priv fn dash_phone_phase(status: SourceStatus, captured: Option<u64>, now_ns: u64) -> str {
+    match status {
+        .Ok => "ok",
+        .Stale => match captured {
+            .Some(at) => "stale ${dash_fmt_ns_short(dash_age_ns(now_ns, at))}",
+            .None => "stale",
+        },
+        .Collecting => "collecting",
+        .Unavailable => "unavailable",
+        .Disabled => "disabled",
+    }
+}
+
+priv fn dash_phone_num_trim(value: f64) -> str {
+    let full = dash_fmt_value(value)
+    if full.ends_with(".0") {
+        return full[0..full.len() - 2].clone()
+    }
+    full
+}
+
+priv fn dash_phone_used_total(used: u64, total: u64) -> str {
+    if total >= 1_073_741_824 && used <= total {
+        "${std.text.fmt_f64_fixed(used.to_f64() / 1_073_741_824.0, 1)}/${std.text.fmt_f64_fixed(total.to_f64() / 1_073_741_824.0, 1)} GiB"
+    } else if total >= 1_048_576 && used <= total {
+        "${std.text.fmt_f64_fixed(used.to_f64() / 1_048_576.0, 1)}/${std.text.fmt_f64_fixed(total.to_f64() / 1_048_576.0, 1)} MiB"
+    } else if total >= 1024 && used <= total {
+        "${std.text.fmt_f64_fixed(used.to_f64() / 1024.0, 1)}/${std.text.fmt_f64_fixed(total.to_f64() / 1024.0, 1)} KiB"
+    } else {
+        "${used}/${total} B"
+    }
+}
+
+priv fn dash_phone_mem(bytes: u64) -> str {
+    if bytes >= 1_073_741_824 {
+        "${std.text.fmt_f64_fixed(bytes.to_f64() / 1_073_741_824.0, 1)} GiB"
+    } else if bytes >= 1_048_576 {
+        "${std.text.fmt_f64_fixed(bytes.to_f64() / 1_048_576.0, 1)} MiB"
+    } else if bytes >= 1024 {
+        "${std.text.fmt_f64_fixed(bytes.to_f64() / 1024.0, 1)} KiB"
+    } else {
+        "${bytes} B"
+    }
+}
+
+priv fn dash_phone_rate(rate: Option<f64>) -> str {
+    match rate {
+        .Some(v) if std.f64.is_finite(v) && v >= 0.0 => {
+            if v >= 1_073_741_824.0 {
+                "${std.text.fmt_f64_fixed(v / 1_073_741_824.0, 1)} GiB/s"
+            } else if v >= 1_048_576.0 {
+                "${std.text.fmt_f64_fixed(v / 1_048_576.0, 1)} MiB/s"
+            } else if v >= 1024.0 {
+                "${std.text.fmt_f64_fixed(v / 1024.0, 1)} KiB/s"
+            } else {
+                "${v.to_u64()} B/s"
+            }
+        },
+        _ => "n/a",
+    }
+}
+
+priv fn dash_phone_bar_width(width: u64) -> u64 {
+    if width >= 48 {
+        10
+    } else if width >= 44 {
+        8
+    } else {
+        7
+    }
+}
+
+priv fn dash_phone_sev_role(sev: Severity) -> DashRole {
+    match sev {
+        .Ok => .Plain,
+        .Warning => .Warning,
+        .Critical => .Critical,
+    }
+}
+
+priv fn dash_phone_rate_pair(rx: Option<f64>, tx: Option<f64>, palette: Palette) -> str {
+    "${dash_phone_down(palette)} ${dash_phone_rate(rx)}  ${dash_phone_up(palette)} ${dash_phone_rate(tx)}"
+}
+
+priv fn dash_phone_trend_fit(
+    window: HistoryWindow<f64>,
+    max_width: u64,
+    palette: Palette,
+    fixed_max: Option<f64>
+) -> str {
+    if max_width == 0 {
+        return ""
+    }
+    let start_w = if max_width >= 12 {
+        8u64
+    } else if max_width >= 8 {
+        6u64
+    } else if max_width >= 5 {
+        4u64
+    } else {
+        max_width
+    }
+    let w = std.num.min(start_w, max_width)
+    let cur = w
+    while cur > 1 {
+        let text = dash_trend_text(window, cur, palette, fixed_max)
+        if display_width(text) <= max_width {
+            return text
+        }
+        cur -= 1
+    }
+    dash_trend_text(window, 1, palette, fixed_max)
+}
+
+priv fn dash_render_help(
+    state: NavigationState,
+    width: u64,
+    content_cap: u64,
+    window: str
+) -> Vec<str> {
+    let rows: Vec<str> = [
+        "Help - ${View.title(state.view)}",
+        "  1-6        Select Overview, Processes, Docker, Network, Storage, System",
+        "  Tab/Shift+Tab  Cycle focused panel",
+        "  Up/Down, j/k   Move selection in Processes or Docker",
+        "  g/G, Home/End  First / last row",
+        "  Enter      Inspect selected process/container or open Overview panel",
+        "  Esc        Close help, leave inspection, clear filter, or go back",
+        "  /          Search; printable keys edit query, Enter accepts, Esc cancels",
+        "  s / r      Cycle process sort key / reverse order",
+        "  w  1m/5m/15m window (current ${window}); retention",
+        "  p          Pause or resume the displayed snapshot",
+        "  ?          Toggle this help",
+        "  q / Ctrl-C Quit and restore the terminal",
+    ]
+    let out: Vec<str> = []
+    for row in rows {
+        if out.len() < content_cap {
+            out.push(truncate_cells(row, width))
+        }
+    }
+    if out.len() < content_cap {
+        if state.view == .Processes {
+            out.push(truncate_cells(
+                "Process sort: ${SortKey.label(state.sort_key)} reverse=${state.reverse} filter=\"${sanitize(state.process_filter)}\"",
+                width
+            ))
+        } else if state.view == .Overview {
+            out.push(truncate_cells("Overview resource order: CPU, Memory, Disk /, Network, Disk I/O, Docker; lists below.", width))
+        } else if state.view == .Docker {
+            out.push(truncate_cells("Docker identity uses the full container ID when reported; missing access and empty inventory are distinct.", width))
+            if out.len() < content_cap {
+                out.push(truncate_cells("Docker filter: \"${sanitize(state.docker_filter)}\"  missing metrics show n/a, never zero.", width))
+            }
+        } else if state.view == .Network {
+            out.push(truncate_cells("Network aggregate excludes loopback; trends are keyed by interface name.", width))
+        } else if state.view == .Storage {
+            out.push(truncate_cells("Storage pressure is used/(used+available); devices exclude partitions and pseudo devices.", width))
+        } else if state.view == .System {
+            out.push(truncate_cells("System shows host identity, load, per-core usage, RAM and swap.", width))
+        }
+    }
+    out
+}

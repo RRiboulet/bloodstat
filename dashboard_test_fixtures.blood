@@ -1,0 +1,322 @@
+/// Ownership: shared dashboard test fixtures and assertions.
+namespace main
+
+priv fn dash_test_host() -> HostMetrics {
+    let cores: Vec<HostCoreMetrics> = [
+        HostCoreMetrics { name: "cpu0", usage_percent: .Some(88.0) },
+        HostCoreMetrics { name: "cpu1", usage_percent: .Some(12.0) },
+    ]
+    HostMetrics {
+        captured_ns: 2_000_000_000,
+        hostname: .Some("lab-host"),
+        kernel: .Some("6.8.0"),
+        architecture: .Some("x86_64"),
+        logical_cores: .Some(4),
+        uptime_s: .Some(3_725.0),
+        load1: .Some(1.5),
+        load5: .Some(1.0),
+        load15: .Some(0.5),
+        cpu_usage_percent: .Some(55.0),
+        per_core: cores,
+        memory_total_bytes: .Some(8_000_000_000),
+        memory_available_bytes: .Some(2_000_000_000),
+        memory_used_bytes: .Some(6_000_000_000),
+        swap_total_bytes: .Some(0),
+        swap_free_bytes: .Some(0),
+        swap_used_bytes: .Some(0),
+    }
+}
+
+priv fn dash_test_storage() -> StorageMetrics {
+    let mounts: Vec<StorageMount> = [
+        StorageMount {
+            source: "/dev/sda1",
+            mount_point: "/",
+            fs_type: "ext4",
+            total_bytes: .Some(100_000_000_000),
+            used_bytes: .Some(90_000_000_000),
+            available_bytes: .Some(10_000_000_000),
+            status: .Ok,
+        },
+        StorageMount {
+            source: "/dev/sdb1",
+            mount_point: "/data",
+            fs_type: "xfs",
+            total_bytes: .Some(10_000_000_000),
+            used_bytes: .Some(5_000_000_000),
+            available_bytes: .Some(5_000_000_000),
+            status: .Ok,
+        },
+    ]
+    let devices: Vec<StorageDevice> = [
+        StorageDevice {
+            name: "sda",
+            read_bytes_per_second: .Some(2048.0),
+            write_bytes_per_second: .Some(1024.0),
+        },
+    ]
+    StorageMetrics {
+        mounts_status: .Ok,
+        mounts_captured_ns: .Some(2_000_000_000),
+        mounts_reason: .None,
+        mounts: mounts,
+        devices_status: .Ok,
+        devices_captured_ns: .Some(2_000_000_000),
+        devices_reason: .None,
+        devices: devices,
+    }
+}
+
+priv fn dash_test_processes() -> ProcessMetrics {
+    let records: Vec<ProcessRecord> = [
+        ProcessRecord {
+            pid: 42,
+            start_time_ticks: 777,
+            name: "python3",
+            uid: .Some(1000),
+            user: .Some("ubuntu"),
+            rss_bytes: .Some(1_073_741_824),
+            cpu_percent: .Some(12.5),
+        },
+        ProcessRecord {
+            pid: 7,
+            start_time_ticks: 111,
+            name: "database",
+            uid: .Some(0),
+            user: .Some("root"),
+            rss_bytes: .Some(2_097_152),
+            cpu_percent: .Some(75.0),
+        },
+    ]
+    ProcessMetrics {
+        captured_ns: .Some(2_000_000_000),
+        status: .Ok,
+        reason: .None,
+        records: records,
+    }
+}
+
+priv fn dash_test_network() -> NetworkMetrics {
+    let interfaces: Vec<NetworkInterfaceMetrics> = [
+        NetworkInterfaceMetrics {
+            name: "lo",
+            is_loopback: true,
+            rx_bytes_per_second: .Some(500.0),
+            tx_bytes_per_second: .Some(500.0),
+        },
+        NetworkInterfaceMetrics {
+            name: "eth0",
+            is_loopback: false,
+            rx_bytes_per_second: .Some(2048.0),
+            tx_bytes_per_second: .Some(1024.0),
+        },
+    ]
+    NetworkMetrics {
+        captured_ns: 2_000_000_000,
+        interfaces: interfaces,
+        aggregate_rx_bytes_per_second: .Some(2048.0),
+        aggregate_tx_bytes_per_second: .Some(1024.0),
+    }
+}
+
+priv fn dash_test_live() -> LiveSnapshot {
+    let host = dash_test_host()
+    let storage = dash_test_storage()
+    let processes = dash_test_processes()
+    let containers: Vec<ContainerEntry> = [
+        ContainerEntry {
+            name: "production-api-service-alpha-0001",
+            status: "Up 2 hours (healthy)",
+        },
+        ContainerEntry {
+            name: "production-api-service-alpha-0002",
+            status: "Up 2 minutes (unhealthy)",
+        },
+    ]
+    let docker = DockerSource {
+        status: .Ok,
+        captured_ns: .Some(2_000_000_000),
+        containers: containers,
+    }
+    let snapshot = snapshot_from_live_parts(
+        2_000_000_000,
+        host,
+        storage,
+        processes,
+        docker,
+        .Ok
+    )
+    let diagnostics: Vec<Diagnostic> = [
+        Diagnostic {
+            code: .CpuUsageHigh,
+            severity: .Warning,
+            resource: "cpu:aggregate",
+            observed_value: 91.0,
+            threshold: 90.0,
+            unit: "percent",
+            window_ns: 30_000_000_000,
+            observed_window_ns: 30_000_000_000,
+            first_observed_ns: 2_000_000_000,
+            observed_at_ns: .Some(2_000_000_000),
+            fresh: true,
+            age_ns: .None,
+            state_detail: "",
+            suggestion: "Open the Processes view sorted by CPU usage",
+        },
+        Diagnostic {
+            code: .DiskUsageHigh,
+            severity: .Critical,
+            resource: "disk:/",
+            observed_value: 97.0,
+            threshold: 95.0,
+            unit: "percent",
+            window_ns: 0,
+            observed_window_ns: 0,
+            first_observed_ns: 2_000_000_000,
+            observed_at_ns: .Some(2_000_000_000),
+            fresh: true,
+            age_ns: .None,
+            state_detail: "",
+            suggestion: "Open the Storage view to inspect filesystem capacity",
+        },
+    ]
+    let coverage: Vec<CoverageEntry> = [
+        CoverageEntry {
+            rule: .CpuUsageHigh,
+            resource: "cpu:aggregate",
+            status: .Waiting,
+            fresh: true,
+            observed_window_ns: 2_000_000_000,
+            required_window_ns: 30_000_000_000,
+            reason: "window_incomplete",
+        },
+    ]
+    LiveSnapshot {
+        snapshot: snapshot,
+        host: host,
+        network: dash_test_network(),
+        storage: storage,
+        processes: processes,
+        diagnostics: DiagnosticReport { diagnostics: diagnostics, coverage: coverage },
+    }
+}
+
+priv fn dash_test_history(live: LiveSnapshot) -> LiveHistory {
+    let cfg = default_config()
+    let h = LiveHistory.new(cfg)
+    let first = live.clone()
+    h.record(first)
+    let second = live.clone()
+    second.snapshot.captured_ns = 4_000_000_000
+    second.host.captured_ns = 4_000_000_000
+    second.network.captured_ns = 4_000_000_000
+    h.record(second)
+    h
+}
+
+priv fn dash_test_opts(palette: Palette, width: u64, height: u64, window_ns: u64) -> DashboardOpts {
+    DashboardOpts {
+        palette: palette,
+        width: width,
+        height: height,
+        frame: 0,
+        window_ns: window_ns,
+        thresholds: default_config().thresholds,
+    }
+}
+
+priv fn dash_test_assert_frame(lines: Vec<str>, width: u64, height: u64, ascii: bool) {
+    assert lines.len() <= height
+    let e = std.text.from_scalar(27)
+    for line in lines {
+        assert display_width(line) <= width
+        if ascii {
+            assert !line.contains(e)
+        }
+    }
+}
+
+priv fn dash_test_text(lines: Vec<str>) -> str {
+    let text = ""
+    for line in lines {
+        text.push(line)
+        text.push("\n")
+    }
+    text
+}
+
+priv fn dash_test_diag(
+    code: RuleCode,
+    severity: DiagnosticSeverity,
+    resource: str,
+    observed: f64,
+    threshold: f64,
+    fresh: bool,
+    age_ns: Option<u64>
+) -> Diagnostic {
+    Diagnostic {
+        code: code,
+        severity: severity,
+        resource: resource.clone(),
+        observed_value: observed,
+        threshold: threshold,
+        unit: "percent",
+        window_ns: 0,
+        observed_window_ns: 0,
+        first_observed_ns: 2_000_000_000,
+        observed_at_ns: .Some(2_000_000_000),
+        fresh: fresh,
+        age_ns: age_ns,
+        state_detail: "",
+        suggestion: "",
+    }
+}
+
+priv fn dash_test_line_index(lines: Vec<str>, token: str) -> Option<u64> {
+    let i = 0u64
+    while i < lines.len() {
+        if lines[i].contains(token) {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn dash_test_strip_sgr(line: str) -> str {
+    sanitize(line)
+}
+
+priv fn dash_test_normalize_palette_line(line: str) -> str {
+    let out = dash_test_strip_sgr(line)
+    for ch in ["█", "░", "·", "▁", "▂", "▃", "▄", "▅", "▆", "▇", "#", "-", "_", ".", "=", "+", "*", "@", "?"] {
+        out = out.replace(ch, "x")
+    }
+    out
+}
+
+priv fn docker_test_rich_one(id: str, name: str) -> Vec<ContainerItem> {
+    let items: Vec<ContainerItem> = [
+        ContainerItem.new(ContainerFields {
+            id: id.clone(),
+            name: name.clone(),
+            state: "running",
+            status: "Up 1 minute (healthy)",
+        }),
+    ]
+    items
+}
+
+priv fn dash_test_assert_frame_one(line: str, width: u64) {
+    assert display_width(line) <= width
+}
+
+priv fn dash_test_assert_ascii_bytes(lines: Vec<str>) {
+    for line in lines {
+        let i = 0u64
+        while i < line.len() {
+            assert line.byte(i) < 128
+            i += 1
+        }
+    }
+}

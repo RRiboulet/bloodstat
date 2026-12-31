@@ -1,0 +1,894 @@
+/// Ownership: desktop Overview resource panels, lists and composition.
+namespace main
+
+priv fn dash_combine_roles(a: DashRole, b: DashRole) -> DashRole {
+    if a == .Plain { return b }
+    if b == .Plain { return a }
+    if a == .Critical || b == .Critical { return .Critical }
+    if a == .Warning || b == .Warning { return .Warning }
+    if a == .Stale || b == .Stale { return .Stale }
+    if a == .Selected || b == .Selected { return .Selected }
+    if a == .Focus || b == .Focus { return .Focus }
+    if a == .Info || b == .Info { return .Info }
+    a
+}
+
+priv fn dash_overview_lists(
+    live: LiveSnapshot,
+    containers: Vec<ContainerItem>,
+    state: NavigationState,
+    width: u64,
+    remaining: u64
+) -> Vec<DashLine> {
+    let out: Vec<DashLine> = []
+    if remaining == 0 {
+        return out
+    }
+    if width >= 120 {
+        let left_w = (width - 3) / 2
+        let right_w = width - left_w - 3
+        let left = dash_overview_proc_block(live, state, remaining, left_w)
+        let right = dash_overview_docker_block(live, containers, state, remaining, right_w)
+        let i = 0u64
+        while i < remaining && (i < left.len() || i < right.len()) {
+            let l_text = if i < left.len() { left[i].text.clone() } else { "" }
+            let r_text = if i < right.len() { right[i].text.clone() } else { "" }
+            let l_role: DashRole = if i < left.len() { left[i].role } else { .Plain }
+            let r_role: DashRole = if i < right.len() { right[i].role } else { .Plain }
+            if l_text.is_empty() && r_text.is_empty() {
+                i += 1
+                continue
+            }
+            if r_text.is_empty() {
+                out.push(dash_line(truncate_cells(l_text, width), l_role))
+            } else if l_text.is_empty() {
+                let pad = std.text.repeat(" ", left_w + 3)
+                out.push(dash_line(truncate_cells("${pad}${r_text}", width), r_role))
+            } else {
+                let merged = "${dash_cell(l_text, left_w)} | ${r_text}"
+                out.push(dash_line(truncate_cells(merged, width), dash_combine_roles(l_role, r_role)))
+            }
+            i += 1
+        }
+        return out
+    }
+    if remaining == 1 {
+        let procs = dashboard_process_rows(live).len()
+        out.push(dash_line(truncate_cells("Processes ${procs}  Containers ${containers.len()} (more height for lists)", width), .Plain))
+        return out
+    }
+    let half = remaining / 2
+    let proc_alloc = if half >= 2 { half } else { remaining - 1 }
+    let docker_alloc = remaining - proc_alloc
+    let left = dash_overview_proc_block(live, state, proc_alloc, width)
+    let right = dash_overview_docker_block(live, containers, state, docker_alloc, width)
+    for line in left {
+        out.push(line.clone())
+    }
+    for line in right {
+        out.push(line.clone())
+    }
+    out
+}
+
+priv fn dash_source_phrase(status: SourceStatus, captured: Option<u64>, now_ns: u64) -> str {
+    match status {
+        .Ok => match captured {
+            .Some(at) => "fresh age ${dash_fmt_ns_short(dash_age_ns(now_ns, at))}",
+            .None => "fresh (no sample age)",
+        },
+        .Stale => match captured {
+            .Some(at) => "stale age ${dash_fmt_ns_short(dash_age_ns(now_ns, at))}",
+            .None => "stale (no sample age)",
+        },
+        .Collecting => "collecting (no sample)",
+        .Unavailable => "unavailable",
+        .Disabled => "disabled",
+    }
+}
+
+priv fn dash_role_for_metric(state: NavigationState, panel: u64, status: SourceStatus, sev: Severity, missing: bool) -> DashRole {
+    if status == .Stale {
+        return .Stale
+    }
+    if status != .Ok {
+        return .Muted
+    }
+    if missing {
+        return .Muted
+    }
+    if sev == .Critical {
+        return .Critical
+    }
+    if sev == .Warning {
+        return .Warning
+    }
+    if state.focus == panel {
+        return .Focus
+    }
+    .Plain
+}
+
+priv fn dash_sev_token(sev: Severity) -> str {
+    // Explicit compact severity label; normal/OK state is text, never implied
+    // by an empty field or by color alone.
+    match sev {
+        .Ok => "OK",
+        .Warning => "WARN",
+        .Critical => "CRIT",
+    }
+}
+
+priv fn dash_overview_value_state(
+    status: SourceStatus,
+    captured: Option<u64>,
+    sev: Severity,
+    now_ns: u64
+) -> str {
+    match status {
+        .Ok => dash_sev_token(sev),
+        .Stale => "${dash_sev_token(sev)} ${dash_source_phrase(status, captured, now_ns)}",
+        _ => dash_source_phrase(status, captured, now_ns),
+    }
+}
+
+priv fn dash_used_total(used: u64, total: u64) -> str {
+    if total >= 1_073_741_824 && used <= total {
+        "${std.text.fmt_f64_fixed(used.to_f64() / 1_073_741_824.0, 1)}/${std.text.fmt_f64_fixed(total.to_f64() / 1_073_741_824.0, 1)}GiB"
+    } else {
+        "${dash_fmt_bytes_short(used)}/${dash_fmt_bytes_short(total)}"
+    }
+}
+
+priv fn dash_mem_detail_compact(m: MemorySource, host: HostMetrics) -> str {
+    match (m.total_bytes, memory_used_bytes(m), m.available_bytes) {
+        (.Some(total), .Some(used), .Some(avail)) => {
+            "used ${dash_used_total(used, total)} avail ${dash_fmt_bytes(avail)} swap ${dash_swap_text(host)}"
+        },
+        (.Some(total), _, _) => "total ${dash_fmt_bytes(total)} usage unavailable swap ${dash_swap_text(host)}",
+        _ => "unavailable swap ${dash_swap_text(host)}",
+    }
+}
+
+priv fn dash_overview_resource_line(
+    marker: str,
+    label: str,
+    value: str,
+    sev_token: str,
+    bar: str,
+    spark: str,
+    details: str,
+    width: u64
+) -> str {
+    let line = "${marker}${dash_cell(label, 8)} ${dash_cell(value, 6)} ${dash_cell(sev_token, 4)} ${dash_cell(bar, 10)} ${dash_cell(spark, 6)} ${details}"
+    truncate_cells(line, width)
+}
+
+priv fn dash_overview_resource_stale_line(
+    marker: str,
+    label: str,
+    value: str,
+    sev_token: str,
+    fresh_phrase: str,
+    details: str,
+    width: u64
+) -> str {
+    let line = "${marker}${dash_cell(label, 8)} ${dash_cell(value, 6)} ${dash_cell(sev_token, 4)} ${fresh_phrase}  ${details}"
+    truncate_cells(line, width)
+}
+
+priv fn dash_overview_col_summary(
+    marker: str,
+    label: str,
+    value: str,
+    sev_token: str,
+    details: str,
+    width: u64
+) -> str {
+    let line = "${marker}${dash_cell(label, 6)} ${dash_cell(value, 6)} ${dash_cell(sev_token, 4)} ${details}"
+    truncate_cells(line, width)
+}
+
+priv fn dash_overview_col_text(
+    marker: str,
+    label: str,
+    details: str,
+    width: u64
+) -> str {
+    truncate_cells("${marker}${dash_cell(label, 6)} ${details}", width)
+}
+
+priv fn dash_merge_overview_columns(
+    left: Vec<DashLine>,
+    right: Vec<DashLine>,
+    left_w: u64,
+    right_w: u64,
+    width: u64
+) -> Vec<DashLine> {
+    let out: Vec<DashLine> = []
+    let i = 0u64
+    while i < left.len() || i < right.len() {
+        let l_text = if i < left.len() { left[i].text.clone() } else { "" }
+        let r_text = if i < right.len() { right[i].text.clone() } else { "" }
+        let l_role: DashRole = if i < left.len() { left[i].role } else { .Plain }
+        let r_role: DashRole = if i < right.len() { right[i].role } else { .Plain }
+        if l_text.is_empty() && r_text.is_empty() {
+            i += 1
+            continue
+        }
+        if r_text.is_empty() {
+            out.push(dash_line(truncate_cells(l_text, width), l_role))
+        } else if l_text.is_empty() {
+            let pad = std.text.repeat(" ", left_w + 3)
+            out.push(dash_line(truncate_cells("${pad}${truncate_cells(r_text, right_w)}", width), r_role))
+        } else {
+            let merged = "${dash_cell(l_text, left_w)} | ${truncate_cells(r_text, right_w)}"
+            out.push(dash_line(truncate_cells(merged, width), dash_combine_roles(l_role, r_role)))
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn dash_window_flag(window: HistoryWindow<f64>) -> u64 {
+    let gaps = window.gaps.len()
+    if window.present_count == 0 {
+        4
+    } else if window.partial && gaps > 0 {
+        3
+    } else if window.partial {
+        1
+    } else if gaps > 0 {
+        2
+    } else {
+        0
+    }
+}
+
+priv fn dash_overview_history_note(
+    history: LiveHistory,
+    now: u64,
+    view_ns: u64,
+    palette: Palette,
+    width: u64
+) -> str {
+    let flags = [
+        dash_window_flag(history.cpu_percent.window("cpu:aggregate", now, view_ns)),
+        dash_window_flag(history.memory_available_percent.window("memory:available", now, view_ns)),
+        dash_window_flag(history.disk_percent.window("disk:/", now, view_ns)),
+        dash_window_flag(history.network_rx_bps.window("network:rx", now, view_ns)),
+        dash_window_flag(history.network_tx_bps.window("network:tx", now, view_ns)),
+    ]
+    let any_empty = false
+    let any_partial = false
+    let any_gaps = false
+    for flag in flags {
+        if flag == 4 { any_empty = true }
+        if flag == 3 || flag == 1 || flag == 4 { any_partial = true }
+        if flag == 3 || flag == 2 { any_gaps = true }
+    }
+    let win = dash_window_label(view_ns)
+    let gap_char = if palette == .Ascii { "?" } else { "·" }
+    if any_empty && !any_partial && !any_gaps {
+        return truncate_cells("Trends ${win}: no samples yet", width)
+    }
+    if width < 40 {
+        if any_partial {
+            return truncate_cells("Trends ${win}: partial", width)
+        }
+        if any_gaps {
+            return truncate_cells("Trends ${win}: gaps ${gap_char}", width)
+        }
+        return truncate_cells("Trends ${win}", width)
+    }
+    if any_partial && any_gaps {
+        truncate_cells("Trends ${win}: partial, gap markers ${gap_char}", width)
+    } else if any_partial {
+        truncate_cells("Trends ${win}: partial", width)
+    } else if any_gaps {
+        truncate_cells("Trends ${win}: gaps marked ${gap_char}", width)
+    } else {
+        truncate_cells("Trends ${win}: complete", width)
+    }
+}
+
+priv fn dash_overview_resources(
+    live: LiveSnapshot,
+    history: LiveHistory,
+    state: NavigationState,
+    opts: DashboardOpts,
+    containers: Vec<ContainerItem>,
+    view_ns: u64,
+    width: u64
+) -> Vec<DashLine> {
+    let out: Vec<DashLine> = []
+    let palette = opts.palette
+    let th = opts.thresholds
+    let now = live.snapshot.captured_ns
+
+    let cpu_usable = live.snapshot.cpu.status == .Ok || live.snapshot.cpu.status == .Stale
+    let cpu_pct: Option<f64> = if cpu_usable { live.snapshot.cpu.usage_percent } else { .None }
+    let cpu_sev: Severity = match cpu_pct {
+        .Some(v) => dash_sev_high(v, th.cpu_warning, th.cpu_critical),
+        .None => .Ok,
+    }
+    let cpu_window = history.cpu_percent.window("cpu:aggregate", now, view_ns)
+    let cpu_spark = dash_sparkline(cpu_window, 6, palette, .Some(100.0))
+
+    let mem_usable = live.snapshot.memory.status == .Ok || live.snapshot.memory.status == .Stale
+    let mem_avail_pct: Option<f64> = if mem_usable {
+        host_memory_available_percent(live.host)
+    } else {
+        .None
+    }
+    let mem_used_pct: Option<f64> = if mem_usable {
+        memory_used_percent(live.snapshot.memory)
+    } else {
+        .None
+    }
+    let mem_sev: Severity = match mem_avail_pct {
+        .Some(v) => dash_sev_low(v, th.memory_available_warning, th.memory_available_critical),
+        .None => .Ok,
+    }
+    let mem_window = history.memory_available_percent.window("memory:available", now, view_ns)
+    let mem_spark = dash_sparkline(mem_window, 6, palette, .Some(100.0))
+
+    let disk_usable = live.snapshot.root.status == .Ok || live.snapshot.root.status == .Stale
+    let disk_pct: Option<f64> = if disk_usable { disk_used_percent(live.snapshot.root) } else { .None }
+    let disk_sev: Severity = match disk_pct {
+        .Some(v) => dash_sev_high(v, th.disk_warning, th.disk_critical),
+        .None => .Ok,
+    }
+    let disk_window = history.disk_percent.window("disk:/", now, view_ns)
+    let disk_spark = dash_sparkline(disk_window, 6, palette, .Some(100.0))
+
+    let net_rx_window = history.network_rx_bps.window("network:rx", now, view_ns)
+    let net_tx_window = history.network_tx_bps.window("network:tx", now, view_ns)
+    let net_spark_rx = dash_sparkline(net_rx_window, 6, palette, .None)
+    let net_spark_tx = dash_sparkline(net_tx_window, 6, palette, .None)
+
+    if width < 40 {
+        let cpu_marker = dash_focus_mark(state, 0)
+        let cpu_state = dash_overview_value_state(
+            live.snapshot.cpu.status,
+            live.snapshot.cpu.captured_ns,
+            cpu_sev,
+            now
+        )
+        let cpu_text = if cpu_usable {
+            let load = "${dash_fmt_load(live.host.load1)}/${dash_fmt_load(live.host.load5)}/${dash_fmt_load(live.host.load15)}"
+            if cpu_pct is .None {
+                "CPU n/a ${cpu_state} load ${load}"
+            } else {
+                "CPU ${dash_fmt_pct(cpu_pct)} ${cpu_state} load ${load}"
+            }
+        } else {
+            "CPU ${dash_source_phrase(live.snapshot.cpu.status, live.snapshot.cpu.captured_ns, now)}"
+        }
+        out.push(dash_line(truncate_cells("${cpu_marker}${cpu_text}", width), dash_role_for_metric(state, 0, live.snapshot.cpu.status, cpu_sev, cpu_pct is .None)))
+
+        let mem_marker = dash_focus_mark(state, 1)
+        let mem_state = dash_overview_value_state(
+            live.snapshot.memory.status,
+            live.snapshot.memory.captured_ns,
+            mem_sev,
+            now
+        )
+        let mem_text = if mem_usable && mem_used_pct is .Some(_) {
+            match (live.snapshot.memory.total_bytes, live.snapshot.memory.available_bytes) {
+                (.Some(total), .Some(avail)) => {
+                    "Mem ${dash_fmt_pct(mem_used_pct)} ${mem_state} avail ${dash_fmt_bytes_short(avail)}/${dash_fmt_bytes_short(total)}"
+                },
+                _ => "Mem ${dash_source_phrase(live.snapshot.memory.status, live.snapshot.memory.captured_ns, now)}",
+            }
+        } else {
+            "Mem ${dash_source_phrase(live.snapshot.memory.status, live.snapshot.memory.captured_ns, now)}"
+        }
+        out.push(dash_line(truncate_cells("${mem_marker}${mem_text}", width), dash_role_for_metric(state, 1, live.snapshot.memory.status, mem_sev, mem_used_pct is .None)))
+
+        let disk_marker = dash_focus_mark(state, 2)
+        let disk_state = dash_overview_value_state(
+            live.snapshot.root.status,
+            live.snapshot.root.captured_ns,
+            disk_sev,
+            now
+        )
+        let disk_text = if disk_usable && disk_pct is .Some(_) {
+            match (live.snapshot.root.available_bytes, live.snapshot.root.total_bytes) {
+                (.Some(avail), .Some(total)) => {
+                    "Disk / ${dash_fmt_pct(disk_pct)} ${disk_state} free ${dash_fmt_bytes_short(avail)}/${dash_fmt_bytes_short(total)}"
+                },
+                _ => "Disk / ${dash_source_phrase(live.snapshot.root.status, live.snapshot.root.captured_ns, now)}",
+            }
+        } else {
+            "Disk / ${dash_source_phrase(live.snapshot.root.status, live.snapshot.root.captured_ns, now)}"
+        }
+        out.push(dash_line(truncate_cells("${disk_marker}${disk_text}", width), dash_role_for_metric(state, 2, live.snapshot.root.status, disk_sev, disk_pct is .None)))
+
+        let net_marker = dash_focus_mark(state, 3)
+        let net_text = if live.network.aggregate_rx_bytes_per_second is .None && live.network.aggregate_tx_bytes_per_second is .None {
+            "Net unavailable (no interface sample)"
+        } else {
+            "Net r ${dash_fmt_rate_short(live.network.aggregate_rx_bytes_per_second)} t ${dash_fmt_rate_short(live.network.aggregate_tx_bytes_per_second)}"
+        }
+        let net_role: DashRole = if live.network.aggregate_rx_bytes_per_second is .None && live.network.aggregate_tx_bytes_per_second is .None { .Muted } else if state.focus == 3 { .Focus } else { .Plain }
+        out.push(dash_line(truncate_cells("${net_marker}${net_text}", width), net_role))
+
+        let io_marker = dash_focus_mark(state, 2)
+        let (dsr, dsw) = dash_storage_rate_totals(live.storage)
+        let io_text = if live.storage.devices_status == .Ok || live.storage.devices_status == .Stale {
+            let phase = if live.storage.devices_status == .Stale { "${dash_source_phrase(live.storage.devices_status, live.storage.devices_captured_ns, now)}  " } else { "" }
+            if live.storage.devices.is_empty() {
+                "Disk I/O ${phase}0 devices (observed empty)"
+            } else {
+                "Disk I/O ${phase}${live.storage.devices.len()} dev r ${dash_fmt_rate_short(dsr)} w ${dash_fmt_rate_short(dsw)}"
+            }
+        } else {
+            "Disk I/O ${dash_source_phrase(live.storage.devices_status, live.storage.devices_captured_ns, now)}"
+        }
+        let io_role: DashRole = if live.storage.devices_status == .Stale { .Stale } else if live.storage.devices_status != .Ok { .Muted } else if state.focus == 2 { .Focus } else { .Plain }
+        out.push(dash_line(truncate_cells("${io_marker}${io_text}", width), io_role))
+
+        let docker_marker = dash_focus_mark(state, 4)
+        let docker_w = if width > 10 { width - 10 } else { 1u64 }
+        let docker_detail = dash_docker_detail(live, containers, docker_w)
+        let docker_role: DashRole = if live.snapshot.docker.status == .Stale { .Stale } else if live.snapshot.docker.status != .Ok { .Muted } else if state.focus == 4 { .Focus } else { .Plain }
+        out.push(dash_line(truncate_cells("${docker_marker}Docker ${docker_detail}", width), docker_role))
+        return out
+    }
+
+    if width >= 120 {
+        // Genuine two-column resource grid: CPU|Mem, Disk|Net and Disk I/O|Docker.
+        // Each row preserves the detail shown at 80 columns; stale rows show
+        // their stale age on the row rather than a fresh/current label.
+        let left_w = (width - 3) / 2
+        let right_w = width - left_w - 3
+        let left: Vec<DashLine> = []
+        let right: Vec<DashLine> = []
+
+        let cpu_marker = dash_focus_mark(state, 0)
+        let cpu_role = dash_role_for_metric(state, 0, live.snapshot.cpu.status, cpu_sev, cpu_pct is .None)
+        let cpu_active = cpu_usable && cpu_pct is .Some(_)
+        if cpu_active {
+            let details = "${dash_cores_label(live)}  load ${dash_fmt_load(live.host.load1)}/${dash_fmt_load(live.host.load5)}/${dash_fmt_load(live.host.load15)}"
+            if live.snapshot.cpu.status == .Stale {
+                let stale = dash_source_phrase(live.snapshot.cpu.status, live.snapshot.cpu.captured_ns, now)
+                left.push(dash_line(dash_overview_col_summary(cpu_marker, "CPU", dash_fmt_pct(cpu_pct), dash_sev_token(cpu_sev), stale, left_w), .Stale))
+                left.push(dash_line(truncate_cells("  ${details}", left_w), .Stale))
+            } else {
+                left.push(dash_line(dash_overview_col_summary(cpu_marker, "CPU", dash_fmt_pct(cpu_pct), dash_sev_token(cpu_sev), details, left_w), cpu_role))
+                let bar = dash_bar_plain(cpu_pct ?? 0.0, 6, palette)
+                let trend_role: DashRole = if state.focus == 0 && cpu_role == .Plain { .Focus } else { .Plain }
+                left.push(dash_line(truncate_cells("  ${bar}  trend ${cpu_spark}", left_w), trend_role))
+            }
+        } else {
+            left.push(dash_line(truncate_cells("${cpu_marker}${dash_cell("CPU", 6)} ${dash_source_phrase(live.snapshot.cpu.status, live.snapshot.cpu.captured_ns, now)}", left_w), .Muted))
+            left.push(dash_blank())
+        }
+
+        let mem_marker = dash_focus_mark(state, 1)
+        let mem_role = dash_role_for_metric(state, 1, live.snapshot.memory.status, mem_sev, mem_used_pct is .None)
+        let mem_active = mem_usable && mem_used_pct is .Some(_)
+        if mem_active {
+            let details = dash_mem_detail_compact(live.snapshot.memory, live.host)
+            if live.snapshot.memory.status == .Stale {
+                let stale = dash_source_phrase(live.snapshot.memory.status, live.snapshot.memory.captured_ns, now)
+                right.push(dash_line(dash_overview_col_summary(mem_marker, "Mem", dash_fmt_pct(mem_used_pct), dash_sev_token(mem_sev), stale, right_w), .Stale))
+                right.push(dash_line(truncate_cells("  ${details}", right_w), .Stale))
+            } else {
+                right.push(dash_line(dash_overview_col_summary(mem_marker, "Mem", dash_fmt_pct(mem_used_pct), dash_sev_token(mem_sev), details, right_w), mem_role))
+                let bar = dash_bar_plain(100.0 - (mem_avail_pct ?? 0.0), 6, palette)
+                let trend_role: DashRole = if state.focus == 1 && mem_role == .Plain { .Focus } else { .Plain }
+                right.push(dash_line(truncate_cells("  ${bar}  trend avail ${mem_spark}", right_w), trend_role))
+            }
+        } else {
+            right.push(dash_line(truncate_cells("${mem_marker}${dash_cell("Mem", 6)} ${dash_source_phrase(live.snapshot.memory.status, live.snapshot.memory.captured_ns, now)}", right_w), .Muted))
+            right.push(dash_blank())
+        }
+
+        let disk_marker = dash_focus_mark(state, 2)
+        let disk_role = dash_role_for_metric(state, 2, live.snapshot.root.status, disk_sev, disk_pct is .None)
+        let disk_active = disk_usable && disk_pct is .Some(_)
+        if disk_active {
+            let details = dash_disk_detail(live.snapshot.root)
+            if live.snapshot.root.status == .Stale {
+                let stale = dash_source_phrase(live.snapshot.root.status, live.snapshot.root.captured_ns, now)
+                left.push(dash_line(dash_overview_col_summary(disk_marker, "Disk /", dash_fmt_pct(disk_pct), dash_sev_token(disk_sev), stale, left_w), .Stale))
+                left.push(dash_line(truncate_cells("  ${details}", left_w), .Stale))
+            } else {
+                left.push(dash_line(dash_overview_col_summary(disk_marker, "Disk /", dash_fmt_pct(disk_pct), dash_sev_token(disk_sev), details, left_w), disk_role))
+                let bar = dash_bar_plain(disk_pct ?? 0.0, 6, palette)
+                let trend_role: DashRole = if state.focus == 2 && disk_role == .Plain { .Focus } else { .Plain }
+                left.push(dash_line(truncate_cells("  ${bar}  trend ${disk_spark}", left_w), trend_role))
+            }
+        } else {
+            left.push(dash_line(truncate_cells("${disk_marker}${dash_cell("Disk /", 6)} ${dash_source_phrase(live.snapshot.root.status, live.snapshot.root.captured_ns, now)}", left_w), .Muted))
+            left.push(dash_blank())
+        }
+
+        let net_marker = dash_focus_mark(state, 3)
+        let net_missing = live.network.aggregate_rx_bytes_per_second is .None && live.network.aggregate_tx_bytes_per_second is .None
+        if net_missing {
+            right.push(dash_line(dash_overview_col_text(net_marker, "Net", "unavailable (no interface sample)", right_w), .Muted))
+            right.push(dash_blank())
+        } else {
+            let net_details = "rx ${dash_fmt_rate(live.network.aggregate_rx_bytes_per_second)} tx ${dash_fmt_rate(live.network.aggregate_tx_bytes_per_second)} excl loopback"
+            right.push(dash_line(dash_overview_col_text(net_marker, "Net", net_details, right_w), if state.focus == 3 { .Focus } else { .Plain }))
+            let trend_role: DashRole = if state.focus == 3 { .Focus } else { .Plain }
+            right.push(dash_line(truncate_cells("  trend rx ${net_spark_rx} tx ${net_spark_tx}", right_w), trend_role))
+        }
+
+        let (dsr, dsw) = dash_storage_rate_totals(live.storage)
+        let io_active = live.storage.devices_status == .Ok || live.storage.devices_status == .Stale
+        let io_marker = dash_focus_mark(state, 2)
+        let io_text = if io_active {
+            let phase = if live.storage.devices_status == .Stale { "${dash_source_phrase(live.storage.devices_status, live.storage.devices_captured_ns, now)}  " } else { "" }
+            if live.storage.devices.is_empty() {
+                "${phase}0 devices (observed empty)"
+            } else {
+                "${phase}${live.storage.devices.len()} dev  r ${dash_fmt_rate(dsr)}  w ${dash_fmt_rate(dsw)}"
+            }
+        } else {
+            dash_source_phrase(live.storage.devices_status, live.storage.devices_captured_ns, now)
+        }
+        let io_role: DashRole = if live.storage.devices_status == .Stale { .Stale } else if live.storage.devices_status != .Ok { .Muted } else if state.focus == 2 { .Focus } else { .Plain }
+        left.push(dash_line(truncate_cells("${io_marker}${dash_cell("Disk I/O", 8)} ${io_text}", left_w), io_role))
+
+        let docker_marker = dash_focus_mark(state, 4)
+        let d = live.snapshot.docker
+        let docker_role: DashRole = if d.status == .Stale { .Stale } else if d.status != .Ok { .Muted } else if state.focus == 4 { .Focus } else { .Plain }
+        if d.status == .Disabled {
+            right.push(dash_line(truncate_cells("${docker_marker}${dash_cell("Docker", 6)} disabled (docker=off)", right_w), .Muted))
+            right.push(dash_blank())
+        } else if d.status == .Collecting {
+            right.push(dash_line(truncate_cells("${docker_marker}${dash_cell("Docker", 6)} collecting (no sample yet)", right_w), .Muted))
+            right.push(dash_blank())
+        } else if d.status == .Unavailable {
+            right.push(dash_line(truncate_cells("${docker_marker}${dash_cell("Docker", 6)} unavailable (no sample)", right_w), .Muted))
+            right.push(dash_blank())
+        } else {
+            let phase = dash_source_phrase(d.status, d.captured_ns, now)
+            let n = containers.len()
+            if n == 0 {
+                right.push(dash_line(truncate_cells("${docker_marker}${dash_cell("Docker", 6)} ${phase} 0 containers", right_w), docker_role))
+                right.push(dash_line(truncate_cells("  (observed empty)", right_w), .Plain))
+            } else {
+                let (running, exited, restarting, healthy, unhealthy) = dash_docker_counts(containers)
+                right.push(dash_line(truncate_cells("${docker_marker}${dash_cell("Docker", 6)} ${phase} ${n} containers", right_w), docker_role))
+                let counts_full = "running ${running}  exited ${exited}  restarting ${restarting}  healthy ${healthy}  unhealthy ${unhealthy}"
+                let counts_tight = "run ${running}  exit ${exited}  restart ${restarting}  healthy ${healthy}  unhealthy ${unhealthy}"
+                let counts = if display_width(" ${counts_full}") <= right_w {
+                    counts_full
+                } else if display_width(" ${counts_tight}") <= right_w {
+                    counts_tight
+                } else {
+                    counts_full
+                }
+                right.push(dash_line(truncate_cells(" ${counts}", right_w), docker_role))
+            }
+        }
+
+        let merged = dash_merge_overview_columns(left, right, left_w, right_w, width)
+        for line in merged {
+            out.push(line.clone())
+        }
+        return out
+    }
+
+    if width >= 80 {
+        let cpu_marker = dash_focus_mark(state, 0)
+        let mem_marker = dash_focus_mark(state, 1)
+        let disk_marker = dash_focus_mark(state, 2)
+        let net_marker = dash_focus_mark(state, 3)
+
+        let cpu_active = cpu_usable && cpu_pct is .Some(_)
+        if cpu_active {
+            let sev = dash_sev_token(cpu_sev)
+            let details = "${dash_cores_label(live)}  load ${dash_fmt_load(live.host.load1)}/${dash_fmt_load(live.host.load5)}/${dash_fmt_load(live.host.load15)}"
+            let role = dash_role_for_metric(state, 0, live.snapshot.cpu.status, cpu_sev, false)
+            if live.snapshot.cpu.status == .Stale {
+                let stale = dash_source_phrase(live.snapshot.cpu.status, live.snapshot.cpu.captured_ns, now)
+                out.push(dash_line(dash_overview_resource_stale_line(cpu_marker, "CPU", dash_fmt_pct(cpu_pct), sev, stale, details, width), role))
+            } else {
+                let bar = dash_bar_plain(cpu_pct ?? 0.0, 8, palette)
+                out.push(dash_line(dash_overview_resource_line(cpu_marker, "CPU", dash_fmt_pct(cpu_pct), sev, bar, cpu_spark, details, width), role))
+            }
+        } else {
+            let text = if cpu_usable {
+                "CPU n/a ${dash_source_phrase(live.snapshot.cpu.status, live.snapshot.cpu.captured_ns, now)}"
+            } else {
+                "CPU ${dash_source_phrase(live.snapshot.cpu.status, live.snapshot.cpu.captured_ns, now)}"
+            }
+            out.push(dash_line(truncate_cells("${cpu_marker}${text}", width), dash_role_for_metric(state, 0, live.snapshot.cpu.status, cpu_sev, true)))
+        }
+
+        let mem_active = mem_usable && mem_used_pct is .Some(_)
+        if mem_active {
+            let sev = dash_sev_token(mem_sev)
+            let details = dash_mem_detail_compact(live.snapshot.memory, live.host)
+            let role = dash_role_for_metric(state, 1, live.snapshot.memory.status, mem_sev, false)
+            if live.snapshot.memory.status == .Stale {
+                let stale = dash_source_phrase(live.snapshot.memory.status, live.snapshot.memory.captured_ns, now)
+                out.push(dash_line(dash_overview_resource_stale_line(mem_marker, "Mem", dash_fmt_pct(mem_used_pct), sev, stale, details, width), role))
+            } else {
+                let bar = dash_bar_plain(100.0 - (mem_avail_pct ?? 0.0), 8, palette)
+                out.push(dash_line(dash_overview_resource_line(mem_marker, "Mem", dash_fmt_pct(mem_used_pct), sev, bar, mem_spark, details, width), role))
+            }
+        } else {
+            let text = if mem_usable {
+                "Mem n/a ${dash_source_phrase(live.snapshot.memory.status, live.snapshot.memory.captured_ns, now)}"
+            } else {
+                "Mem ${dash_source_phrase(live.snapshot.memory.status, live.snapshot.memory.captured_ns, now)}"
+            }
+            out.push(dash_line(truncate_cells("${mem_marker}${dash_cell("Mem", 8)} ${text}", width), dash_role_for_metric(state, 1, live.snapshot.memory.status, mem_sev, true)))
+        }
+
+        let disk_active = disk_usable && disk_pct is .Some(_)
+        if disk_active {
+            let sev = dash_sev_token(disk_sev)
+            let details = dash_disk_detail(live.snapshot.root)
+            let role = dash_role_for_metric(state, 2, live.snapshot.root.status, disk_sev, false)
+            if live.snapshot.root.status == .Stale {
+                let stale = dash_source_phrase(live.snapshot.root.status, live.snapshot.root.captured_ns, now)
+                out.push(dash_line(dash_overview_resource_stale_line(disk_marker, "Disk /", dash_fmt_pct(disk_pct), sev, stale, details, width), role))
+            } else {
+                let bar = dash_bar_plain(disk_pct ?? 0.0, 8, palette)
+                out.push(dash_line(dash_overview_resource_line(disk_marker, "Disk /", dash_fmt_pct(disk_pct), sev, bar, disk_spark, details, width), role))
+            }
+        } else {
+            let text = if disk_usable {
+                "Disk / n/a ${dash_source_phrase(live.snapshot.root.status, live.snapshot.root.captured_ns, now)}"
+            } else {
+                "Disk / ${dash_source_phrase(live.snapshot.root.status, live.snapshot.root.captured_ns, now)}"
+            }
+            out.push(dash_line(truncate_cells("${disk_marker}${dash_cell("Disk /", 8)} ${text}", width), dash_role_for_metric(state, 2, live.snapshot.root.status, disk_sev, true)))
+        }
+
+        let net_missing = live.network.aggregate_rx_bytes_per_second is .None && live.network.aggregate_tx_bytes_per_second is .None
+        if net_missing {
+            out.push(dash_line(truncate_cells("${net_marker}${dash_cell("Net", 8)} unavailable (no interface sample)", width), .Muted))
+        } else {
+            let net_line = "${net_marker}${dash_cell("Net", 8)} rx ${dash_fmt_rate(live.network.aggregate_rx_bytes_per_second)} ${net_spark_rx}  tx ${dash_fmt_rate(live.network.aggregate_tx_bytes_per_second)} ${net_spark_tx}  excl loopback"
+            out.push(dash_line(truncate_cells(net_line, width), if state.focus == 3 { .Focus } else { .Plain }))
+        }
+
+        let (dsr, dsw) = dash_storage_rate_totals(live.storage)
+        let io_active = live.storage.devices_status == .Ok || live.storage.devices_status == .Stale
+        if io_active {
+            let phase = if live.storage.devices_status == .Stale { "${dash_source_phrase(live.storage.devices_status, live.storage.devices_captured_ns, now)}  " } else { "" }
+            let text = if live.storage.devices.is_empty() {
+                "${phase}0 devices (observed empty)"
+            } else {
+                "${phase}${live.storage.devices.len()} dev  r ${dash_fmt_rate(dsr)}  w ${dash_fmt_rate(dsw)}"
+            }
+            let line = "${dash_focus_mark(state, 2)}${dash_cell("Disk I/O", 8)} ${text}"
+            let role: DashRole = if live.storage.devices_status == .Stale { .Stale } else if state.focus == 2 { .Focus } else { .Plain }
+            out.push(dash_line(truncate_cells(line, width), role))
+        } else {
+            let line = "${dash_focus_mark(state, 2)}${dash_cell("Disk I/O", 8)} ${dash_source_phrase(live.storage.devices_status, live.storage.devices_captured_ns, now)}"
+            out.push(dash_line(truncate_cells(line, width), .Muted))
+        }
+
+        let docker_detail = dash_docker_detail(live, containers, width - 10)
+        let docker_line = "${dash_focus_mark(state, 4)}${dash_cell("Docker", 8)} ${docker_detail}"
+        let docker_role: DashRole = if live.snapshot.docker.status == .Stale { .Stale } else if live.snapshot.docker.status != .Ok { .Muted } else if state.focus == 4 { .Focus } else { .Plain }
+        out.push(dash_line(truncate_cells(docker_line, width), docker_role))
+        return out
+    }
+
+    // 40..79 columns: compact labelled rows with stable order and no bars.
+    let cpu_marker = dash_focus_mark(state, 0)
+    let mem_marker = dash_focus_mark(state, 1)
+    let disk_marker = dash_focus_mark(state, 2)
+    let net_marker = dash_focus_mark(state, 3)
+
+    let cpu_active = cpu_usable && cpu_pct is .Some(_)
+    let cpu_text = if cpu_active {
+        let state_text = dash_overview_value_state(
+            live.snapshot.cpu.status,
+            live.snapshot.cpu.captured_ns,
+            cpu_sev,
+            now
+        )
+        "CPU ${dash_fmt_pct(cpu_pct)} ${state_text} ${dash_cores_label(live)} load ${dash_fmt_load(live.host.load1)}/${dash_fmt_load(live.host.load5)}/${dash_fmt_load(live.host.load15)}"
+    } else if cpu_usable {
+        "CPU n/a ${dash_overview_value_state(live.snapshot.cpu.status, live.snapshot.cpu.captured_ns, cpu_sev, now)}"
+    } else {
+        "CPU ${dash_source_phrase(live.snapshot.cpu.status, live.snapshot.cpu.captured_ns, now)}"
+    }
+    out.push(dash_line(truncate_cells("${cpu_marker}${cpu_text}", width), dash_role_for_metric(state, 0, live.snapshot.cpu.status, cpu_sev, cpu_pct is .None)))
+
+    let mem_active = mem_usable && mem_used_pct is .Some(_)
+    let mem_text = if mem_active {
+        let state_text = dash_overview_value_state(
+            live.snapshot.memory.status,
+            live.snapshot.memory.captured_ns,
+            mem_sev,
+            now
+        )
+        "Mem ${dash_fmt_pct(mem_used_pct)} ${state_text} ${dash_mem_detail_compact(live.snapshot.memory, live.host)}"
+    } else if mem_usable {
+        "Mem n/a ${dash_overview_value_state(live.snapshot.memory.status, live.snapshot.memory.captured_ns, mem_sev, now)}"
+    } else {
+        "Mem ${dash_source_phrase(live.snapshot.memory.status, live.snapshot.memory.captured_ns, now)}"
+    }
+    out.push(dash_line(truncate_cells("${mem_marker}${mem_text}", width), dash_role_for_metric(state, 1, live.snapshot.memory.status, mem_sev, mem_used_pct is .None)))
+
+    let disk_active = disk_usable && disk_pct is .Some(_)
+    let disk_text = if disk_active {
+        let state_text = dash_overview_value_state(
+            live.snapshot.root.status,
+            live.snapshot.root.captured_ns,
+            disk_sev,
+            now
+        )
+        "Disk / ${dash_fmt_pct(disk_pct)} ${state_text} ${dash_disk_detail(live.snapshot.root)}"
+    } else if disk_usable {
+        "Disk / n/a ${dash_overview_value_state(live.snapshot.root.status, live.snapshot.root.captured_ns, disk_sev, now)}"
+    } else {
+        "Disk / ${dash_source_phrase(live.snapshot.root.status, live.snapshot.root.captured_ns, now)}"
+    }
+    out.push(dash_line(truncate_cells("${disk_marker}${disk_text}", width), dash_role_for_metric(state, 2, live.snapshot.root.status, disk_sev, disk_pct is .None)))
+
+    let net_missing = live.network.aggregate_rx_bytes_per_second is .None && live.network.aggregate_tx_bytes_per_second is .None
+    let net_text = if net_missing {
+        "Net unavailable (no interface sample)"
+    } else {
+        "Net rx ${dash_fmt_rate(live.network.aggregate_rx_bytes_per_second)} tx ${dash_fmt_rate(live.network.aggregate_tx_bytes_per_second)} (excl loopback)"
+    }
+    out.push(dash_line(truncate_cells("${net_marker}${net_text}", width), if net_missing { .Muted } else if state.focus == 3 { .Focus } else { .Plain }))
+
+    let (dsr, dsw) = dash_storage_rate_totals(live.storage)
+    let io_active = live.storage.devices_status == .Ok || live.storage.devices_status == .Stale
+    let io_text = if io_active {
+        let phase = if live.storage.devices_status == .Stale { "${dash_source_phrase(live.storage.devices_status, live.storage.devices_captured_ns, now)}  " } else { "" }
+        if live.storage.devices.is_empty() {
+            "Disk I/O ${phase}0 devices (observed empty)"
+        } else {
+            "Disk I/O ${phase}${live.storage.devices.len()} dev r ${dash_fmt_rate(dsr)} w ${dash_fmt_rate(dsw)}"
+        }
+    } else {
+        "Disk I/O ${dash_source_phrase(live.storage.devices_status, live.storage.devices_captured_ns, now)}"
+    }
+    let io_role: DashRole = if live.storage.devices_status == .Stale { .Stale } else if live.storage.devices_status != .Ok { .Muted } else if state.focus == 2 { .Focus } else { .Plain }
+    out.push(dash_line(truncate_cells("${dash_focus_mark(state, 2)}${io_text}", width), io_role))
+
+    let docker_detail = dash_docker_detail(live, containers, width - 10)
+    let docker_line = "${dash_focus_mark(state, 4)}Docker ${docker_detail}"
+    let docker_role: DashRole = if live.snapshot.docker.status == .Stale { .Stale } else if live.snapshot.docker.status != .Ok { .Muted } else if state.focus == 4 { .Focus } else { .Plain }
+    out.push(dash_line(truncate_cells(docker_line, width), docker_role))
+    out
+}
+
+priv fn dash_cores_label(live: LiveSnapshot) -> str {
+    match live.host.logical_cores {
+        .Some(n) => if n == 1 { "1 core" } else { "${n} cores" },
+        .None => "cores n/a",
+    }
+}
+
+priv fn dash_mem_detail(m: MemorySource) -> str {
+    match (m.total_bytes, memory_used_bytes(m), m.available_bytes) {
+        (.Some(total), .Some(used), .Some(avail)) => {
+            "used ${dash_fmt_bytes(used)}/${dash_fmt_bytes(total)} avail ${dash_fmt_bytes(avail)}"
+        },
+        (.Some(total), _, _) => "total ${dash_fmt_bytes(total)} usage unavailable",
+        _ => "unavailable",
+    }
+}
+
+priv fn dash_disk_detail(d: DiskSource) -> str {
+    match (disk_used_percent(d), d.used_bytes, d.available_bytes, d.total_bytes) {
+        (.Some(_), .Some(used), .Some(avail), .Some(total)) => {
+            "used ${dash_fmt_bytes(used)}/${dash_fmt_bytes(total)} free ${dash_fmt_bytes(avail)}"
+        },
+        _ => match d.status {
+            .Ok => "capacity unavailable",
+            _ => dash_status(d.status),
+        },
+    }
+}
+
+priv fn dash_swap_text(host: HostMetrics) -> str {
+    match (host.swap_total_bytes, host.swap_used_bytes, host.swap_free_bytes) {
+        (.Some(total), _, _) if total == 0 => "none",
+        (.Some(total), .Some(used), _) => "${dash_fmt_bytes(used)}/${dash_fmt_bytes(total)}",
+        (.Some(total), .None, _) => "${dash_fmt_bytes(total)} usage n/a",
+        _ => "unavailable",
+    }
+}
+
+priv fn dash_storage_rate_totals(storage: StorageMetrics) -> (Option<f64>, Option<f64>) {
+    if (storage.devices_status != .Ok && storage.devices_status != .Stale) || storage.devices.is_empty() {
+        return (.None, .None)
+    }
+    let read = 0.0
+    let write = 0.0
+    for d in storage.devices {
+        let .Some(r) = d.read_bytes_per_second else { return (.None, .None) }
+        let .Some(w) = d.write_bytes_per_second else { return (.None, .None) }
+        if !std.f64.is_finite(r) || !std.f64.is_finite(w) || r < 0.0 || w < 0.0 {
+            return (.None, .None)
+        }
+        read += r
+        write += w
+    }
+    (.Some(read), .Some(write))
+}
+
+priv fn dash_render_overview(
+    live: LiveSnapshot,
+    history: LiveHistory,
+    state: NavigationState,
+    opts: DashboardOpts,
+    containers: Vec<ContainerItem>,
+    view_ns: u64,
+    width: u64,
+    content_cap: u64
+) -> Vec<DashLine> {
+    let out: Vec<DashLine> = []
+    if content_cap == 0 {
+        return out
+    }
+    let hostname = match live.host.hostname {
+        .Some(h) => sanitize(h),
+        .None => "unavailable",
+    }
+    let kernel = match live.host.kernel {
+        .Some(k) => sanitize(k),
+        .None => "unavailable",
+    }
+    let arch = match live.host.architecture {
+        .Some(a) => sanitize(a),
+        .None => "unavailable",
+    }
+    let uptime = match live.host.uptime_s {
+        .Some(s) => fmt_host_uptime(s),
+        .None => "n/a",
+    }
+    // Compact host identity: kernel and architecture live in the System view;
+    // the Overview host line stays host + uptime at every width.
+    let _ = kernel
+    let _ = arch
+    let host_line = "Host ${hostname} up ${uptime}"
+    out.push(dash_line(truncate_cells(host_line, width), .Plain))
+
+    let height_budget = if opts.height >= 24 {
+        3u64
+    } else if opts.height >= 16 {
+        2u64
+    } else {
+        1u64
+    }
+    let available_budget = if content_cap > 1 { content_cap - 1 } else { 0u64 }
+    let alert_budget = std.num.min(height_budget, available_budget)
+    let alerts = dash_attention_lines(live, width, alert_budget)
+    for line in alerts {
+        if out.len() < content_cap {
+            out.push(line.clone())
+        }
+    }
+    // If content_cap was smaller than the host plus attention budget, keep the
+    // fixed resource start row stable by clipping only here.
+    let resources = dash_overview_resources(live, history, state, opts, containers, view_ns, width)
+    for line in resources {
+        if out.len() < content_cap {
+            out.push(line.clone())
+        }
+    }
+    if out.len() < content_cap {
+        let note = dash_overview_history_note(history, live.snapshot.captured_ns, view_ns, opts.palette, width)
+        out.push(dash_line(note, .Muted))
+    }
+    if out.len() >= content_cap {
+        return out
+    }
+    let remaining = content_cap - out.len()
+    let lists = dash_overview_lists(live, containers, state, width, remaining)
+    for line in lists {
+        if out.len() < content_cap {
+            out.push(line.clone())
+        }
+    }
+    out
+}

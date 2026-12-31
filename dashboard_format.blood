@@ -1,0 +1,393 @@
+/// Ownership: pure dashboard formatting, palette styling and semantic line roles.
+namespace main
+
+priv fn dash_esc() -> str {
+    std.text.from_scalar(27)
+}
+
+/// Official Blood palette (bterm/bpm/bdu): primary crimson #dc1f3a and
+/// bright ember #ff4258. Only structural roles use these hues; ordinary
+/// values stay neutral and severity keeps its accessible amber/red tones.
+priv fn dash_brand_code(p: Palette) -> str {
+    match p {
+        .TrueColor => "1;38;2;220;31;58",
+        .Ansi256 => "1;38;5;161",
+        .Ansi16 => "1;91",
+        .Mono => "1",
+        .Ascii => "",
+    }
+}
+
+priv fn dash_heading_code(p: Palette) -> str {
+    match p {
+        .TrueColor => "38;2;220;31;58",
+        .Ansi256 => "38;5;161",
+        .Ansi16 => "91",
+        .Mono => "1",
+        .Ascii => "",
+    }
+}
+
+priv fn dash_divider_code(p: Palette) -> str {
+    match p {
+        .TrueColor => "2;38;2;255;66;88",
+        .Ansi256 => "2;38;5;203",
+        .Ansi16 => "2;91",
+        .Mono => "2",
+        .Ascii => "",
+    }
+}
+
+priv fn dash_ember_code(p: Palette, selected: bool) -> str {
+    if selected {
+        match p {
+            .TrueColor => "1;7;38;2;255;66;88",
+            .Ansi256 => "1;7;38;5;203",
+            .Ansi16 => "1;7;91",
+            .Mono => "1;7",
+            .Ascii => "",
+        }
+    } else {
+        match p {
+            .TrueColor => "1;38;2;255;66;88",
+            .Ansi256 => "1;38;5;203",
+            .Ansi16 => "1;91",
+            .Mono => "1",
+            .Ascii => "",
+        }
+    }
+}
+
+priv fn dash_tone_code(p: Palette, sev: Severity) -> str {
+    match p {
+        .Ascii => "",
+        .Mono => "",
+        .TrueColor => match sev {
+            .Ok => "38;2;46;160;67",
+            .Warning => "38;2;230;160;30",
+            .Critical => "38;2;220;50;50",
+        },
+        .Ansi256 => match sev {
+            .Ok => "38;5;34",
+            .Warning => "38;5;178",
+            .Critical => "38;5;196",
+        },
+        .Ansi16 => match sev {
+            .Ok => "32",
+            .Warning => "33",
+            .Critical => "31",
+        },
+    }
+}
+
+priv fn dash_dim_code(p: Palette) -> str {
+    if p == .Ascii { "" } else { "2" }
+}
+
+priv fn dash_bold_code(p: Palette) -> str {
+    if p == .Ascii { "" } else { "1" }
+}
+
+priv fn dash_wrap(p: Palette, code: str, text: str) -> str {
+    if code.is_empty() {
+        return text.clone()
+    }
+    let e = dash_esc()
+    let out = ""
+    out.push(e)
+    out.push("[")
+    out.push(code)
+    out.push("m")
+    out.push(text)
+    out.push(e)
+    out.push("[0m")
+    out
+}
+
+priv fn dash_pad_right(s: str, width: u64) -> str {
+    let out = s.clone()
+    let i = display_width(out)
+    while i < width {
+        out.push(" ")
+        i += 1
+    }
+    out
+}
+
+priv fn dash_pad_left(s: str, width: u64) -> str {
+    let out = ""
+    let i = display_width(s)
+    while i < width {
+        out.push(" ")
+        i += 1
+    }
+    out.push(s)
+    out
+}
+
+priv fn dash_cell(s: str, width: u64) -> str {
+    let out = dash_pad_right(truncate_cells(s, width), width)
+    out
+}
+
+priv fn dash_status(status: SourceStatus) -> str {
+    match status {
+        .Ok => "ok",
+        .Collecting => "collecting",
+        .Stale => "stale",
+        .Unavailable => "unavailable",
+        .Disabled => "disabled",
+    }
+}
+
+priv fn dash_fmt_ns_short(ns: u64) -> str {
+    if ns >= 60_000_000_000 {
+        let mins = ns / 60_000_000_000
+        let secs = (ns % 60_000_000_000) / 1_000_000_000
+        if secs == 0 { "${mins}m" } else { "${mins}m${secs}s" }
+    } else if ns >= 1_000_000_000 {
+        "${std.text.fmt_f64_fixed(ns.to_f64() / 1_000_000_000.0, 1)}s"
+    } else if ns >= 1_000_000 {
+        "${ns / 1_000_000}ms"
+    } else {
+        "0s"
+    }
+}
+
+priv fn dash_age_ns(now_ns: u64, captured_ns: u64) -> u64 {
+    if now_ns >= captured_ns { now_ns - captured_ns } else { 0 }
+}
+
+/// Source state with age evidence; never fabricates a last-success age.
+priv fn dash_freshness(status: SourceStatus, captured: Option<u64>, now_ns: u64) -> str {
+    match status {
+        .Disabled => "disabled",
+        .Collecting => "collecting",
+        .Unavailable => "unavailable",
+        .Stale => match captured {
+            .Some(at) => "stale age ${dash_fmt_ns_short(dash_age_ns(now_ns, at))}",
+            .None => "stale (no sample age)",
+        },
+        .Ok => match captured {
+            .Some(at) => "ok age ${dash_fmt_ns_short(dash_age_ns(now_ns, at))}",
+            .None => "ok (no sample age)",
+        },
+    }
+}
+
+priv fn dash_fmt_bytes(bytes: u64) -> str {
+    let v = bytes.to_f64()
+    if bytes >= 1_073_741_824 {
+        "${std.text.fmt_f64_fixed(v / 1_073_741_824.0, 1)}GiB"
+    } else if bytes >= 1_048_576 {
+        "${std.text.fmt_f64_fixed(v / 1_048_576.0, 1)}MiB"
+    } else if bytes >= 1024 {
+        "${std.text.fmt_f64_fixed(v / 1024.0, 1)}KiB"
+    } else {
+        "${bytes}B"
+    }
+}
+
+priv fn dash_fmt_bytes_short(bytes: u64) -> str {
+    let v = bytes.to_f64()
+    if bytes >= 1_073_741_824 {
+        "${std.text.fmt_f64_fixed(v / 1_073_741_824.0, 1)}G"
+    } else if bytes >= 1_048_576 {
+        "${std.text.fmt_f64_fixed(v / 1_048_576.0, 1)}M"
+    } else if bytes >= 1024 {
+        "${std.text.fmt_f64_fixed(v / 1024.0, 0)}K"
+    } else {
+        "${bytes}B"
+    }
+}
+
+priv fn dash_fmt_opt_bytes(value: Option<u64>) -> str {
+    match value {
+        .Some(v) => dash_fmt_bytes(v),
+        .None => "n/a",
+    }
+}
+
+priv fn dash_fmt_rate(rate: Option<f64>) -> str {
+    match rate {
+        .Some(v) if std.f64.is_finite(v) && v >= 0.0 => {
+            if v >= 1_073_741_824.0 {
+                "${std.text.fmt_f64_fixed(v / 1_073_741_824.0, 1)}GiB/s"
+            } else if v >= 1_048_576.0 {
+                "${std.text.fmt_f64_fixed(v / 1_048_576.0, 1)}MiB/s"
+            } else if v >= 1024.0 {
+                "${std.text.fmt_f64_fixed(v / 1024.0, 1)}KiB/s"
+            } else {
+                "${std.text.fmt_f64_fixed(v, 0)}B/s"
+            }
+        },
+        _ => "n/a",
+    }
+}
+
+priv fn dash_fmt_rate_short(rate: Option<f64>) -> str {
+    match rate {
+        .Some(v) if std.f64.is_finite(v) && v >= 0.0 => {
+            if v >= 1_073_741_824.0 {
+                "${std.text.fmt_f64_fixed(v / 1_073_741_824.0, 1)}G/s"
+            } else if v >= 1_048_576.0 {
+                "${std.text.fmt_f64_fixed(v / 1_048_576.0, 1)}M/s"
+            } else if v >= 1024.0 {
+                "${std.text.fmt_f64_fixed(v / 1024.0, 0)}K/s"
+            } else {
+                "${v.to_u64()}B/s"
+            }
+        },
+        _ => "n/a",
+    }
+}
+
+priv fn dash_fmt_pct(pct: Option<f64>) -> str {
+    match pct {
+        .Some(v) if std.f64.is_finite(v) && v >= 0.0 => {
+            "${std.text.fmt_f64_fixed(v, 1)}%"
+        },
+        _ => "n/a",
+    }
+}
+
+priv fn dash_fmt_restart(value: Option<u64>) -> str {
+    match value {
+        .Some(v) => "${v}",
+        .None => "n/a",
+    }
+}
+
+priv fn dash_fmt_mem_pair(usage: Option<u64>, limit: Option<u64>) -> str {
+    match (usage, limit) {
+        (.Some(u), .Some(l)) => "${dash_fmt_bytes_short(u)}/${dash_fmt_bytes_short(l)}",
+        (.Some(u), .None) => dash_fmt_bytes_short(u),
+        _ => "n/a",
+    }
+}
+
+priv fn dash_fmt_age_evidence(captured: Option<u64>, now_ns: u64) -> str {
+    match captured {
+        .Some(at) => "age ${dash_fmt_ns_short(dash_age_ns(now_ns, at))}",
+        .None => "n/a",
+    }
+}
+
+priv fn dash_fmt_load(value: Option<f64>) -> str {
+    match value {
+        .Some(v) if std.f64.is_finite(v) && v >= 0.0 => {
+            std.text.fmt_f64_fixed(v, 2)
+        },
+        _ => "n/a",
+    }
+}
+
+priv fn dash_fmt_value(value: f64) -> str {
+    if !std.f64.is_finite(value) {
+        return "n/a"
+    }
+    std.text.fmt_f64_fixed(value, 1)
+}
+
+priv fn dash_sev_high(value: f64, warn: f64, crit: f64) -> Severity {
+    if value >= crit {
+        .Critical
+    } else if value >= warn {
+        .Warning
+    } else {
+        .Ok
+    }
+}
+
+priv fn dash_sev_low(value: f64, warn: f64, crit: f64) -> Severity {
+    if value <= crit {
+        .Critical
+    } else if value <= warn {
+        .Warning
+    } else {
+        .Ok
+    }
+}
+
+priv fn dash_sev_name(sev: Severity) -> str {
+    match sev {
+        .Ok => "OK",
+        .Warning => "WARN",
+        .Critical => "CRIT",
+    }
+}
+
+priv fn dash_bar_plain(pct: f64, width: u64, palette: Palette) -> str {
+    let w = std.num.max(width, 1)
+    let filled = bar_filled(pct, w)
+    let fill_char = if palette == .Ascii { "#" } else { "█" }
+    let empty_char = if palette == .Ascii { "-" } else { "░" }
+    let out = "["
+    out.push(std.text.repeat(fill_char, filled))
+    out.push(std.text.repeat(empty_char, w - filled))
+    out.push("]")
+    out
+}
+
+// Semantic roles are assigned from structured renderer state, never by
+// matching untrusted text.
+@derive(Copy, Eq)
+pub enum DashRole {
+    Plain
+    Header
+    Heading
+    Divider
+    Footer
+    Focus
+    Selected
+    Critical
+    Warning
+    Stale
+    Info
+    Muted
+}
+
+pub struct DashLine {
+    pub text: str
+    pub role: DashRole
+}
+
+priv fn dash_line(text: str, role: DashRole) -> DashLine {
+    DashLine { text: text.clone(), role: role }
+}
+
+priv fn dash_blank() -> DashLine {
+    DashLine { text: "", role: .Plain }
+}
+
+priv fn dash_plain_lines(lines: Vec<str>) -> Vec<DashLine> {
+    let out: Vec<DashLine> = []
+    for line in lines {
+        out.push(DashLine { text: line.clone(), role: .Plain })
+    }
+    out
+}
+
+priv fn dash_role_code(p: Palette, role: DashRole) -> str {
+    match role {
+        .Plain => "",
+        .Header => dash_brand_code(p),
+        .Heading => dash_heading_code(p),
+        .Divider => dash_divider_code(p),
+        .Footer => dash_dim_code(p),
+        .Focus => dash_ember_code(p, false),
+        .Selected => dash_ember_code(p, true),
+        .Critical => dash_tone_code(p, .Critical),
+        .Warning => dash_tone_code(p, .Warning),
+        .Stale => dash_tone_code(p, .Warning),
+        .Info => dash_bold_code(p),
+        .Muted => dash_dim_code(p),
+    }
+}
+
+priv fn dash_style(palette: Palette, text: str, role: DashRole) -> str {
+    if text.is_empty() {
+        return ""
+    }
+    dash_wrap(palette, dash_role_code(palette, role), text)
+}

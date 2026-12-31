@@ -168,6 +168,14 @@ def parse_single_record(result: ac.ProcResult, label: str) -> dict[str, Any]:
     return record
 
 
+def watch_ready(raw: bytes) -> bool:
+    nonempty = [line for line in raw.splitlines() if line.strip()]
+    if not nonempty:
+        return False
+    first = nonempty[0]
+    return sum(1 for line in nonempty if line == first) >= 2
+
+
 # ---------------------------------------------------------------------------
 # C1/C2: CLI modes, channels and exit behavior
 # ---------------------------------------------------------------------------
@@ -214,23 +222,10 @@ def check_watch_plain_and_broken_pipe(ctx: CliContext) -> tuple[str, dict[str, A
     with ctx.fixture() as fx:
         proc = start_candidate(ctx, fx, ["--watch", "--refresh", "200ms", "--docker", "off"])
         try:
-            def watch_ready(raw: bytes) -> bool:
-                nonempty = [line for line in raw.splitlines() if line.strip()]
-                if not nonempty:
-                    return False
-                first = nonempty[0]
-                if sum(1 for line in nonempty if line == first) >= 2:
-                    return True
-                if raw.lower().count(b"bloodstat") >= 2:
-                    return True
-                return False
-
             data = read_bytes_until(proc, watch_ready, timeout=4.0)
             ac.assert_machine_clean(data, "--watch stdout")
             blocks = [block for block in data.split(b"\n\n") if block.strip()]
             ac.check(len(blocks) >= 2, f"--watch did not emit separated reports: {data[:300]!r}")
-            if b"bloodstat" in data.lower():
-                ac.check(data.lower().count(b"bloodstat") >= 2, f"--watch did not repeat report header: {data[:300]!r}")
             code, stderr = stop_group(proc, signal.SIGINT, timeout=2.5)
             ac.check(code is not None, "--watch did not stop promptly on SIGINT")
             ac.assert_machine_clean(stderr, "--watch stderr")

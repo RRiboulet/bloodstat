@@ -1,0 +1,479 @@
+/// Ownership: diagnostic rule regression tests and their snapshot/assertion fixtures.
+namespace main
+
+test "cpu warning requires the full inclusive 30s fresh window" {
+    let cfg = default_config()
+    let t0 = 100_000_000_000
+    let snap0 = snapshot_at(t0, 90.0)
+    let state0 = DiagnosticsState.new()
+    let a = evaluate_diagnostics(move state0, snap0, cfg, empty_input())
+    assert count_code(a.diagnostics, .CpuUsageHigh) == 0
+    assert !has_warning(a.diagnostics)
+
+    let snap29 = snapshot_at(t0 + 29_000_000_000, 90.0)
+    let b = evaluate_diagnostics(move a.state, snap29, cfg, empty_input())
+    assert count_code(b.diagnostics, .CpuUsageHigh) == 0
+    let cov29 = find_coverage(b.coverage, .CpuUsageHigh, "cpu:aggregate")
+    assert cov29.status is .Waiting && cov29.observed_window_ns == 29_000_000_000 && cov29.required_window_ns == 30_000_000_000
+
+    let snap30 = snapshot_at(t0 + 30_000_000_000, 90.0)
+    let c = evaluate_diagnostics(move b.state, snap30, cfg, empty_input())
+    assert count_code(c.diagnostics, .CpuUsageHigh) == 1
+    let d = find_diag(c.diagnostics, .CpuUsageHigh, "cpu:aggregate")
+    assert d.severity is .Warning
+    assert d.observed_value == 90.0
+    assert d.threshold == 90.0
+    assert d.window_ns == 30_000_000_000
+    assert d.first_observed_ns == t0
+    assert d.fresh
+}
+
+test "cpu critical outranks warning and deduplicates one resource rule finding" {
+    let cfg = default_config()
+    let t0 = 1_000_000_000
+    let res = evaluate_diagnostics(move DiagnosticsState.new(), snapshot_at(t0, 98.0), cfg, empty_input())
+    res = evaluate_diagnostics(move res.state, snapshot_at(t0 + 30_000_000_000, 98.0), cfg, empty_input())
+    assert count_code(res.diagnostics, .CpuUsageHigh) == 1
+    assert find_diag(res.diagnostics, .CpuUsageHigh, "cpu:aggregate").severity is .Warning
+    res = evaluate_diagnostics(move res.state, snapshot_at(t0 + 59_000_000_000, 98.0), cfg, empty_input())
+    assert count_code(res.diagnostics, .CpuUsageHigh) == 1
+    assert find_diag(res.diagnostics, .CpuUsageHigh, "cpu:aggregate").severity is .Warning
+    res = evaluate_diagnostics(move res.state, snapshot_at(t0 + 60_000_000_000, 98.0), cfg, empty_input())
+    assert count_code(res.diagnostics, .CpuUsageHigh) == 1
+    let d = find_diag(res.diagnostics, .CpuUsageHigh, "cpu:aggregate")
+    assert d.severity is .Critical
+    assert d.threshold == 98.0
+    assert d.window_ns == 60_000_000_000
+    assert d.first_observed_ns == t0
+    // Critical precedes warning in stable output order.
+    let many = fixture_disk(95.0, 100_000_000_000)
+    many.memory = MemorySource {
+        status: .Ok,
+        captured_ns: .Some(100_000_000_000),
+        total_bytes: .Some(1000),
+        available_bytes: .Some(150),
+    }
+    let r2 = evaluate_once(many, cfg)
+    assert r2.diagnostics.len() == 2
+    assert r2.diagnostics[0].severity is .Critical
+    assert r2.diagnostics[1].severity is .Warning
+}
+
+test "stale intervals neither advance an unalerted window nor clear an active alert" {
+    let cfg = default_config()
+    let t0 = 10_000_000_000
+    let a = evaluate_diagnostics(move DiagnosticsState.new(), snapshot_at(t0, 95.0), cfg, empty_input())
+    // 20s in, CPU goes stale for 15s: the window must restart after freshness returns.
+    let b = evaluate_diagnostics(move a.state, snapshot_at(t0 + 20_000_000_000, 95.0), cfg, empty_input())
+    let stale = snapshot_stale_at(t0 + 35_000_000_000)
+    let c = evaluate_diagnostics(move b.state, stale, cfg, empty_input())
+    let cov = find_coverage(c.coverage, .CpuUsageHigh, "cpu:aggregate")
+    assert cov.status is .Stale && !cov.fresh
+    let d = evaluate_diagnostics(move c.state, snapshot_at(t0 + 36_000_000_000, 95.0), cfg, empty_input())
+    assert count_code(d.diagnostics, .CpuUsageHigh) == 0
+    // Another 30s from the fresh restart is needed, not cumulative stale time.
+    let e = evaluate_diagnostics(move d.state, snapshot_at(t0 + 65_000_000_000, 95.0), cfg, empty_input())
+    assert count_code(e.diagnostics, .CpuUsageHigh) == 0
+    let f = evaluate_diagnostics(move e.state, snapshot_at(t0 + 66_000_000_000, 95.0), cfg, empty_input())
+    assert count_code(f.diagnostics, .CpuUsageHigh) == 1
+    assert f.diagnostics[0].severity is .Warning
+
+    // An active alert survives stale data without being cleared, and reports age.
+    let stale2 = snapshot_stale_at(t0 + 70_000_000_000)
+    let g = evaluate_diagnostics(move f.state, stale2, cfg, empty_input())
+    let sd = find_diag(g.diagnostics, .CpuUsageHigh, "cpu:aggregate")
+    assert !sd.fresh && sd.severity is .Warning
+    assert sd.age_ns is .Some(4_000_000_000)
+}
+
+test "recovery needs two fresh samples and uses percentage hysteresis" {
+    let cfg = default_config()
+    let a = evaluate_diagnostics(move DiagnosticsState.new(), fixture_disk(85.0, 1), cfg, empty_input())
+    assert count_code(a.diagnostics, .DiskUsageHigh) == 1
+    // Inside the 2-point hysteresis band (80..82 triggers, <=78 clears): still active.
+    let b = evaluate_diagnostics(move a.state, fixture_disk_at(81.0, 2), cfg, empty_input())
+    assert count_code(b.diagnostics, .DiskUsageHigh) == 1
+    let c = evaluate_diagnostics(move b.state, fixture_disk_at(78.0, 3), cfg, empty_input())
+    assert count_code(c.diagnostics, .DiskUsageHigh) == 1
+    let d = evaluate_diagnostics(move c.state, fixture_disk_at(78.0, 4), cfg, empty_input())
+    assert count_code(d.diagnostics, .DiskUsageHigh) == 0
+    // Stale does not count as a recovery sample.
+    let e = evaluate_diagnostics(move d.state, fixture_disk_at(90.0, 5), cfg, empty_input())
+    let f = evaluate_diagnostics(move e.state, fixture_disk_stale(6), cfg, empty_input())
+    let g = evaluate_diagnostics(move f.state, fixture_disk_at(78.0, 7), cfg, empty_input())
+    assert count_code(g.diagnostics, .DiskUsageHigh) == 1
+    let h = evaluate_diagnostics(move g.state, fixture_disk_at(78.0, 8), cfg, empty_input())
+    assert count_code(h.diagnostics, .DiskUsageHigh) == 0
+}
+
+test "disk, memory and custom near-limit thresholds are inclusive and recoverable" {
+    let defaults = default_config()
+    let disk = evaluate_once(fixture_disk(95.0, 1), defaults)
+    let dd = find_diag(disk.diagnostics, .DiskUsageHigh, "disk:/")
+    assert dd.severity is .Critical && dd.observed_value == 95.0 && dd.threshold == 95.0
+    let disk80 = evaluate_once(fixture_disk(80.0, 1), defaults)
+    assert find_diag(disk80.diagnostics, .DiskUsageHigh, "disk:/").severity is .Warning
+
+    let mem_warn = evaluate_once(fixture_memory_available(15.0, 1), defaults)
+    let md = find_diag(mem_warn.diagnostics, .MemoryAvailableLow, "memory:available")
+    assert md.severity is .Warning && md.observed_value == 15.0 && md.threshold == 15.0
+    let mem_crit = evaluate_once(fixture_memory_available(5.0, 1), defaults)
+    assert find_diag(mem_crit.diagnostics, .MemoryAvailableLow, "memory:available").severity is .Critical
+
+    let near = parse_config_toml("/cfg", "[thresholds]\ndisk_warning = 1\ndisk_critical = 100\nmemory_available_warning = 99\nmemory_available_critical = 1\ncpu_warning = 1\ncpu_critical = 100\n")?
+    let d1 = evaluate_diagnostics(move DiagnosticsState.new(), fixture_disk(0.5, 1), near, empty_input())
+    assert count_code(d1.diagnostics, .DiskUsageHigh) == 0
+    let d2 = evaluate_diagnostics(move d1.state, fixture_disk(1.0, 2), near, empty_input())
+    assert count_code(d2.diagnostics, .DiskUsageHigh) == 1
+    let d3 = evaluate_diagnostics(move d2.state, fixture_disk(0.0, 3), near, empty_input())
+    let d4 = evaluate_diagnostics(move d3.state, fixture_disk(0.0, 4), near, empty_input())
+    assert count_code(d4.diagnostics, .DiskUsageHigh) == 0
+    let c1 = evaluate_diagnostics(move DiagnosticsState.new(), fixture_memory_available(100.0, 1), near, empty_input())
+    assert count_code(c1.diagnostics, .MemoryAvailableLow) == 0
+    let c2 = evaluate_diagnostics(move c1.state, fixture_memory_available(50.0, 2), near, empty_input())
+    assert count_code(c2.diagnostics, .MemoryAvailableLow) == 1
+    assert find_diag(c2.diagnostics, .MemoryAvailableLow, "memory:available").severity is .Warning
+    let c2b = evaluate_diagnostics(move c2.state, fixture_memory_available(50.0, 3), near, empty_input())
+    let c2c = evaluate_diagnostics(move c2b.state, fixture_memory_available(0.5, 4), near, empty_input())
+    assert find_diag(c2c.diagnostics, .MemoryAvailableLow, "memory:available").severity is .Critical
+    let c3 = evaluate_diagnostics(move c2c.state, fixture_memory_available(100.0, 5), near, empty_input())
+    let c4 = evaluate_diagnostics(move c3.state, fixture_memory_available(100.0, 6), near, empty_input())
+    assert count_code(c4.diagnostics, .MemoryAvailableLow) == 0
+}
+
+test "load per core sustained thresholds and hysteresis" {
+    let cfg = default_config()
+    let t0 = 1_000_000_000
+    let input = load_input(6.0, 4, .Ok, t0) // 1.5 per core
+    let a = evaluate_diagnostics(move DiagnosticsState.new(), snapshot_cores(4, t0), cfg, input)
+    let b = evaluate_diagnostics(move a.state, snapshot_cores(4, t0 + 59_000_000_000), cfg, load_input(6.0, 4, .Ok, t0 + 59_000_000_000))
+    assert count_code(b.diagnostics, .LoadPerCoreHigh) == 0
+    let c = evaluate_diagnostics(move b.state, snapshot_cores(4, t0 + 60_000_000_000), cfg, load_input(6.0, 4, .Ok, t0 + 60_000_000_000))
+    let d = find_diag(c.diagnostics, .LoadPerCoreHigh, "load:1m")
+    assert d.severity is .Warning && d.observed_value == 1.5 && d.threshold == 1.5
+    assert d.first_observed_ns == t0
+    let crit = evaluate_diagnostics(move DiagnosticsState.new(), snapshot_cores(4, t0), cfg, load_input(12.0, 4, .Ok, t0))
+    let crit2 = evaluate_diagnostics(move crit.state, snapshot_cores(4, t0 + 60_000_000_000), cfg, load_input(12.0, 4, .Ok, t0 + 60_000_000_000))
+    assert find_diag(crit2.diagnostics, .LoadPerCoreHigh, "load:1m").severity is .Critical
+}
+
+test "container unhealthy warning escalates at 60s and recovers after two healthy samples" {
+    let cfg = default_config()
+    let t0 = 5_000_000_000
+    let c0 = ContainerInput.new("abc123", "web")
+    c0.health = .Unhealthy
+    c0.status = .Ok
+    c0.captured_ns = .Some(t0)
+    let inp = DiagnosticInput { load: empty_load(), containers: [c0], collectors: [] }
+    let a = evaluate_diagnostics(move DiagnosticsState.new(), snapshot_docker_ok(t0, "web", "Up 1m (unhealthy)"), cfg, inp)
+    let d = find_diag(a.diagnostics, .ContainerUnhealthy, "container:abc123")
+    assert d.severity is .Warning && d.state_detail == "unhealthy" && d.first_observed_ns == t0
+    let c1 = ContainerInput.new("abc123", "web")
+    c1.health = .Unhealthy
+    c1.status = .Ok
+    c1.captured_ns = .Some(t0 + 60_000_000_000)
+    let inp2 = DiagnosticInput { load: empty_load(), containers: [c1], collectors: [] }
+    let b = evaluate_diagnostics(move a.state, snapshot_docker_ok(t0 + 60_000_000_000, "web", "Up 2m (unhealthy)"), cfg, inp2)
+    let dc = find_diag(b.diagnostics, .ContainerUnhealthy, "container:abc123")
+    assert dc.severity is .Critical && dc.observed_value == 60.0 && dc.state_detail == "unhealthy"
+    assert dc.first_observed_ns == t0
+
+    let c_healthy = ContainerInput.new("abc123", "web")
+    c_healthy.health = .Healthy
+    c_healthy.status = .Ok
+    c_healthy.captured_ns = .Some(t0 + 62_000_000_000)
+    let inp3 = DiagnosticInput { load: empty_load(), containers: [c_healthy], collectors: [] }
+    let cc = evaluate_diagnostics(move b.state, snapshot_docker_ok(t0 + 62_000_000_000, "web", "Up 2m (healthy)"), cfg, inp3)
+    assert count_code(cc.diagnostics, .ContainerUnhealthy) == 1
+
+    let c_healthy2 = ContainerInput.new("abc123", "web")
+    c_healthy2.health = .Healthy
+    c_healthy2.status = .Ok
+    c_healthy2.captured_ns = .Some(t0 + 64_000_000_000)
+    let inp4 = DiagnosticInput { load: empty_load(), containers: [c_healthy2], collectors: [] }
+    let cd = evaluate_diagnostics(move cc.state, snapshot_docker_ok(t0 + 64_000_000_000, "web", "Up 2m (healthy)"), cfg, inp4)
+    assert count_code(cd.diagnostics, .ContainerUnhealthy) == 0
+}
+
+test "container restart loop thresholds, reset handling and recovery" {
+    let cfg = default_config()
+    let base = 10_000_000_000
+    let res = evaluate_diagnostics(move DiagnosticsState.new(), snapshot_docker_ok(base, "db", "Up 1m"), cfg, restart_input("db", 0, base))
+    // Need two more observed restarts for warning.
+    res = evaluate_diagnostics(move res.state, snapshot_docker_ok(base + 1_000_000_000, "db", "Up 1m"), cfg, restart_input("db", 1, base + 1_000_000_000))
+    res = evaluate_diagnostics(move res.state, snapshot_docker_ok(base + 2_000_000_000, "db", "Up 1m"), cfg, restart_input("db", 2, base + 2_000_000_000))
+    assert count_code(res.diagnostics, .ContainerRestartLoop) == 0
+    res = evaluate_diagnostics(move res.state, snapshot_docker_ok(base + 3_000_000_000, "db", "Up 1m"), cfg, restart_input("db", 3, base + 3_000_000_000))
+    let w = find_diag(res.diagnostics, .ContainerRestartLoop, "container:db")
+    assert w.severity is .Warning && w.observed_value == 3.0 && w.threshold == 3.0
+    assert w.first_observed_ns == base + 1_000_000_000
+    res = evaluate_diagnostics(move res.state, snapshot_docker_ok(base + 4_000_000_000, "db", "Up 1m"), cfg, restart_input("db", 4, base + 4_000_000_000))
+    res = evaluate_diagnostics(move res.state, snapshot_docker_ok(base + 5_000_000_000, "db", "Up 1m"), cfg, restart_input("db", 5, base + 5_000_000_000))
+    let c = find_diag(res.diagnostics, .ContainerRestartLoop, "container:db")
+    assert c.severity is .Critical && c.observed_value == 5.0 && c.threshold == 5.0
+    // A counter reset is not a fake restart delta and old events are discarded.
+    res = evaluate_diagnostics(move res.state, snapshot_docker_ok(base + 6_000_000_000, "db", "Up 1m"), cfg, restart_input("db", 0, base + 6_000_000_000))
+    res = evaluate_diagnostics(move res.state, snapshot_docker_ok(base + 7_000_000_000, "db", "Up 1m"), cfg, restart_input("db", 0, base + 7_000_000_000))
+    assert count_code(res.diagnostics, .ContainerRestartLoop) == 0
+    let cov = find_coverage(res.coverage, .ContainerRestartLoop, "container:db")
+    assert cov.status is .Evaluated && cov.reason == "ok"
+}
+
+test "collector failure warns after three failures, respects disabled and optional docker" {
+    let cfg = default_config()
+    let t0 = 1_000_000_000
+    // Snapshot-driven streak: each unavailable observation increments consecutive failures.
+    let res = evaluate_diagnostics(move DiagnosticsState.new(), snapshot_with_disk_unavailable(t0), cfg, empty_input())
+    res = evaluate_diagnostics(move res.state, snapshot_with_disk_unavailable(t0 + 1_000_000_000), cfg, empty_input())
+    assert !has_warning(res.diagnostics)
+    res = evaluate_diagnostics(move res.state, snapshot_with_disk_unavailable(t0 + 2_000_000_000), cfg, empty_input())
+    let d = find_diag(res.diagnostics, .CollectorFailure, "collector:disk")
+    assert d.severity is .Warning && d.observed_value == 3.0 && d.threshold == 3.0
+
+    // Optional missing Docker in auto mode is informational coverage, never an incident.
+    let auto_snap = snapshot_with_docker_unavailable(t0)
+    let opt = evaluate_diagnostics(move DiagnosticsState.new(), auto_snap, cfg, empty_input())
+    for i in 1..5 {
+        opt = evaluate_diagnostics(move opt.state, snapshot_with_docker_unavailable(t0 + i * 1_000_000_000), cfg, empty_input())
+    }
+    assert count_code(opt.diagnostics, .CollectorFailure) == 0
+    let dcov = find_coverage(opt.coverage, .CollectorFailure, "collector:docker")
+    assert dcov.status is .OptionalAbsent
+
+    let off_cfg = parse_config_toml("/cfg", "[collectors]\ndocker = \"off\"\n")?
+    let ci = CollectorInput.new("docker", true, .Unavailable, 9)
+    let inp = DiagnosticInput { load: empty_load(), containers: [], collectors: [ci] }
+    let off = evaluate_diagnostics(move DiagnosticsState.new(), auto_snap, off_cfg, inp)
+    assert count_code(off.diagnostics, .CollectorFailure) == 0
+    assert find_coverage(off.coverage, .CollectorFailure, "collector:docker").status is .Disabled
+
+    // An explicitly disabled source status is distinct from failures.
+    let disabled_snap = snapshot_at(t0, 1.0)
+    disabled_snap.docker = DockerSource { status: .Disabled, captured_ns: .None, containers: [] }
+    let dis = evaluate_diagnostics(move DiagnosticsState.new(), disabled_snap, cfg, empty_input())
+    assert count_code(dis.diagnostics, .CollectorFailure) == 0
+    assert find_coverage(dis.coverage, .CollectorFailure, "collector:docker").status is .Disabled
+
+    // Three consecutive fresh successes clear an active collector warning.
+    let bad = CollectorInput.new("disk", true, .Unavailable, 3)
+    let bad_in = DiagnosticInput { load: empty_load(), containers: [], collectors: [bad] }
+    let a = evaluate_diagnostics(move DiagnosticsState.new(), snapshot_at(t0, 1.0), cfg, bad_in)
+    assert find_diag(a.diagnostics, .CollectorFailure, "collector:disk").severity is .Warning
+    let ok1 = CollectorInput.new("disk", true, .Ok, 0)
+    ok1.captured_ns = .Some(t0 + 1_000_000_000)
+    let ok1_in = DiagnosticInput { load: empty_load(), containers: [], collectors: [ok1] }
+    let b = evaluate_diagnostics(move a.state, snapshot_at(t0 + 1_000_000_000, 1.0), cfg, ok1_in)
+    assert count_code(b.diagnostics, .CollectorFailure) == 1
+    let ok2 = CollectorInput.new("disk", true, .Ok, 0)
+    ok2.captured_ns = .Some(t0 + 2_000_000_000)
+    let ok2_in = DiagnosticInput { load: empty_load(), containers: [], collectors: [ok2] }
+    let c = evaluate_diagnostics(move b.state, snapshot_at(t0 + 2_000_000_000, 1.0), cfg, ok2_in)
+    assert count_code(c.diagnostics, .CollectorFailure) == 0
+}
+
+test "coverage distinguishes unavailable missing history from healthy and sorted order is stable" {
+    let cfg = default_config()
+    let r = evaluate_once(snapshot_at(1_000_000_000, 10.0), cfg)
+    let cov = find_coverage(r.coverage, .CpuUsageHigh, "cpu:aggregate")
+    assert cov.status is .Waiting && cov.fresh && cov.reason == "window_incomplete"
+    assert cov.observed_window_ns == 0 && cov.required_window_ns == CPU_WARNING_WINDOW_NS
+    let load_cov = find_coverage(r.coverage, .LoadPerCoreHigh, "load:1m")
+    assert load_cov.status is .Unavailable && !load_cov.fresh && load_cov.reason == "metric_unavailable"
+    assert r.diagnostics.is_empty()
+
+    let cold_load = evaluate_diagnostics(
+        move DiagnosticsState.new(),
+        snapshot_cores(4, 1_000_000_000),
+        cfg,
+        load_input(0.5, 4, .Ok, 1_000_000_000)
+    )
+    let cold_load_cov = find_coverage(cold_load.coverage, .LoadPerCoreHigh, "load:1m")
+    assert cold_load_cov.status is .Waiting && cold_load_cov.fresh
+    assert cold_load_cov.reason == "window_incomplete"
+    assert cold_load_cov.observed_window_ns == 0 && cold_load_cov.required_window_ns == LOAD_WINDOW_NS
+    assert cold_load.diagnostics.is_empty()
+
+    let empty_snap = snapshot_all_unavailable(2_000_000_000)
+    let r2 = evaluate_once(empty_snap, cfg)
+    assert r2.diagnostics.is_empty()
+    assert find_coverage(r2.coverage, .DiskUsageHigh, "disk:/").status is .Unavailable
+    assert find_coverage(r2.coverage, .CpuUsageHigh, "cpu:aggregate").status is .Unavailable
+    assert find_coverage(r2.coverage, .MemoryAvailableLow, "memory:available").status is .Unavailable
+}
+
+// --- Test fixtures ---------------------------------------------------------
+
+priv fn empty_load() -> LoadInput {
+    LoadInput { load1: .None, cores: .None, status: .Unavailable, captured_ns: .None }
+}
+
+priv fn empty_docker(captured_ns: u64) -> DockerSource {
+    DockerSource { status: .Ok, captured_ns: .Some(captured_ns), containers: [] }
+}
+
+priv fn snapshot_at(t: u64, cpu: f64) -> Snapshot {
+    Snapshot {
+        captured_ns: t,
+        cpu: CpuSource { status: .Ok, captured_ns: .Some(t), usage_percent: .Some(cpu), cores: .Some(4) },
+        memory: MemorySource { status: .Ok, captured_ns: .Some(t), total_bytes: .Some(1000), available_bytes: .Some(500) },
+        root: DiskSource { status: .Ok, captured_ns: .Some(t), total_bytes: .Some(1000), used_bytes: .Some(500), available_bytes: .Some(500) },
+        processes: ProcessSource { status: .Ok, captured_ns: .Some(t), entries: [] },
+        docker: DockerSource { status: .Unavailable, captured_ns: .None, containers: [] },
+    }
+}
+
+priv fn snapshot_cores(cores: u64, t: u64) -> Snapshot {
+    let s = snapshot_at(t, 10.0)
+    s.cpu.cores = .Some(cores)
+    s
+}
+
+priv fn snapshot_stale_at(t: u64) -> Snapshot {
+    Snapshot {
+        captured_ns: t,
+        cpu: CpuSource { status: .Stale, captured_ns: .Some(t - 5_000_000_000), usage_percent: .Some(95.0), cores: .Some(4) },
+        memory: MemorySource { status: .Ok, captured_ns: .Some(t), total_bytes: .Some(1000), available_bytes: .Some(500) },
+        root: DiskSource { status: .Ok, captured_ns: .Some(t), total_bytes: .Some(1000), used_bytes: .Some(500), available_bytes: .Some(500) },
+        processes: ProcessSource { status: .Ok, captured_ns: .Some(t), entries: [] },
+        docker: DockerSource { status: .Unavailable, captured_ns: .None, containers: [] },
+    }
+}
+
+priv fn fixture_disk(pct: f64, t: u64) -> Snapshot {
+    let s = snapshot_at(t, 10.0)
+    let total = 1000u64
+    let used = (pct * 10.0).to_u64()
+    s.root = DiskSource { status: .Ok, captured_ns: .Some(t), total_bytes: .Some(total), used_bytes: .Some(used), available_bytes: .Some(total - used) }
+    s
+}
+
+priv fn fixture_disk_at(pct: f64, t: u64) -> Snapshot {
+    fixture_disk(pct, t)
+}
+
+priv fn fixture_disk_stale(t: u64) -> Snapshot {
+    let s = fixture_disk(90.0, t)
+    s.root = DiskSource { status: .Stale, captured_ns: .Some(t), total_bytes: .Some(1000), used_bytes: .Some(900), available_bytes: .Some(100) }
+    s
+}
+
+priv fn fixture_memory_available(avail_pct: f64, t: u64) -> Snapshot {
+    let s = snapshot_at(t, 10.0)
+    let total = 1000u64
+    let avail = (avail_pct * 10.0).to_u64()
+    s.memory = MemorySource { status: .Ok, captured_ns: .Some(t), total_bytes: .Some(total), available_bytes: .Some(avail) }
+    s
+}
+
+priv fn snapshot_docker_ok(t: u64, name: str, status: str) -> Snapshot {
+    let s = snapshot_at(t, 10.0)
+    let containers: Vec<ContainerEntry> = [ContainerEntry { name: name.clone(), status: status.clone() }]
+    s.docker = DockerSource { status: .Ok, captured_ns: .Some(t), containers: containers }
+    s
+}
+
+priv fn snapshot_with_disk_unavailable(t: u64) -> Snapshot {
+    let s = snapshot_at(t, 10.0)
+    s.root = DiskSource { status: .Unavailable, captured_ns: .None, total_bytes: .None, used_bytes: .None, available_bytes: .None }
+    s
+}
+
+priv fn snapshot_with_docker_unavailable(t: u64) -> Snapshot {
+    let s = snapshot_at(t, 10.0)
+    s.docker = DockerSource { status: .Unavailable, captured_ns: .None, containers: [] }
+    s
+}
+
+priv fn snapshot_all_unavailable(t: u64) -> Snapshot {
+    Snapshot {
+        captured_ns: t,
+        cpu: CpuSource { status: .Unavailable, captured_ns: .None, usage_percent: .None, cores: .None },
+        memory: MemorySource { status: .Unavailable, captured_ns: .None, total_bytes: .None, available_bytes: .None },
+        root: DiskSource { status: .Unavailable, captured_ns: .None, total_bytes: .None, used_bytes: .None, available_bytes: .None },
+        processes: ProcessSource { status: .Unavailable, captured_ns: .None, entries: [] },
+        docker: DockerSource { status: .Unavailable, captured_ns: .None, containers: [] },
+    }
+}
+
+priv fn load_input(load1: f64, cores: u64, status: SourceStatus, captured_ns: u64) -> DiagnosticInput {
+    DiagnosticInput {
+        load: LoadInput { load1: .Some(load1), cores: .Some(cores), status: status, captured_ns: .Some(captured_ns) },
+        containers: [],
+        collectors: [],
+    }
+}
+
+priv fn restart_input(name: str, count: u64, captured_ns: u64) -> DiagnosticInput {
+    let c = ContainerInput.new(name, name)
+    c.health = .None
+    c.restart_count = .Some(count)
+    c.status = .Ok
+    c.captured_ns = .Some(captured_ns)
+    DiagnosticInput { load: empty_load(), containers: [c], collectors: [] }
+}
+
+priv fn count_code(diags: Vec<Diagnostic>, code: RuleCode) -> u64 {
+    let n = 0u64
+    for d in diags {
+        if d.code == code {
+            n += 1
+        }
+    }
+    n
+}
+
+priv fn has_warning(diags: Vec<Diagnostic>) -> bool {
+    for d in diags {
+        if d.severity is .Warning || d.severity is .Critical {
+            return true
+        }
+    }
+    false
+}
+
+priv fn find_diag(diags: Vec<Diagnostic>, code: RuleCode, resource: str) -> Diagnostic {
+    let i = 0u64
+    while i < diags.len() {
+        if diags[i].code == code && diags[i].resource == resource {
+            return diags[i].clone()
+        }
+        i += 1
+    }
+    assert false
+    Diagnostic {
+        code: code,
+        severity: .Warning,
+        resource: resource.clone(),
+        observed_value: 0.0,
+        threshold: 0.0,
+        unit: "",
+        window_ns: 0,
+        observed_window_ns: 0,
+        first_observed_ns: 0,
+        observed_at_ns: .None,
+        fresh: false,
+        age_ns: .None,
+        state_detail: "",
+        suggestion: "",
+    }
+}
+
+priv fn find_coverage(covs: Vec<CoverageEntry>, code: RuleCode, resource: str) -> CoverageEntry {
+    let i = 0u64
+    while i < covs.len() {
+        if covs[i].rule == code && covs[i].resource == resource {
+            return covs[i].clone()
+        }
+        i += 1
+    }
+    assert false
+    CoverageEntry {
+        rule: code,
+        resource: resource.clone(),
+        status: .Unavailable,
+        fresh: false,
+        observed_window_ns: 0,
+        required_window_ns: 0,
+        reason: "",
+    }
+}

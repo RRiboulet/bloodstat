@@ -1,0 +1,440 @@
+/// Ownership: shared rule engine — state keys, source freshness, numeric
+/// evaluation, and diagnostic/coverage emission.
+namespace main
+
+/// One-shot convenience: immediate rules are evaluated and duration rules
+/// remain Waiting for samples instead of waiting or reusing prior runs.
+priv fn evaluate_once(snapshot: Snapshot, config: Config) -> DiagnosticResult {
+    let input = empty_input()
+    let state = DiagnosticsState.new()
+    evaluate_diagnostics(move state, snapshot, config, input)
+}
+
+priv fn suggestion_for(code: RuleCode) -> str {
+    match code {
+        .DiskUsageHigh => "Open the Storage view to inspect filesystem capacity",
+        .MemoryAvailableLow => "Open the System view to inspect memory availability",
+        .CpuUsageHigh => "Open the Processes view sorted by CPU usage",
+        .LoadPerCoreHigh => "Open the Processes view to inspect runnable load",
+        .ContainerUnhealthy => "Open the Docker view to inspect container health",
+        .ContainerRestartLoop => "Open the Docker view to inspect restart history",
+        .CollectorFailure => "Inspect the source status and permissions; no automatic changes are made",
+    }
+}
+
+priv fn elapsed_since(now_ns: u64, since_ns: u64) -> u64 {
+    if now_ns >= since_ns {
+        now_ns - since_ns
+    } else {
+        0
+    }
+}
+
+priv fn source_is_fresh(status: SourceStatus, captured_ns: Option<u64>, now_ns: u64, max_age_ns: u64) -> bool {
+    if status != .Ok {
+        return false
+    }
+    let .Some(captured) = captured_ns else { return false }
+    elapsed_since(now_ns, captured) <= max_age_ns
+}
+
+priv fn rule_key(code: RuleCode, resource: str) -> str {
+    let key = code.name()
+    key.push("|")
+    key.push(resource)
+    key
+}
+
+priv fn take_rule(mut rules: Map<str, RuleState>, code: RuleCode, resource: str) -> RuleState {
+    let key = rule_key(code, resource)
+    match rules.remove(key) {
+        .Some(st) => st,
+        .None => RuleState.new(),
+    }
+}
+
+priv fn put_rule(mut rules: Map<str, RuleState>, code: RuleCode, resource: str, move st: RuleState) {
+    let key = rule_key(code, resource)
+    rules.insert(key, move st)
+}
+
+priv fn rule_status_from_source(
+    status: SourceStatus,
+    captured_ns: Option<u64>,
+    now_ns: u64,
+    max_age_ns: u64
+) -> RuleStatus {
+    if status == .Disabled {
+        return .Disabled
+    }
+    if status == .Stale {
+        return .Stale
+    }
+    if status == .Unavailable {
+        return .Unavailable
+    }
+    if status == .Collecting {
+        return .Waiting
+    }
+    if source_is_fresh(status, captured_ns, now_ns, max_age_ns) {
+        return .Evaluated
+    }
+    if captured_ns is .Some(_) {
+        return .Stale
+    }
+    .Unavailable
+}
+
+priv fn reason_from_source(status: SourceStatus, captured_ns: Option<u64>, now_ns: u64, max_age_ns: u64) -> str {
+    if status == .Disabled {
+        return "source_disabled"
+    }
+    if status == .Collecting {
+        return "collecting"
+    }
+    if status == .Unavailable {
+        return "source_unavailable"
+    }
+    if status == .Stale {
+        return "source_stale"
+    }
+    if source_is_fresh(status, captured_ns, now_ns, max_age_ns) {
+        return "ok"
+    }
+    if captured_ns is .Some(_) {
+        "source_stale"
+    } else {
+        "source_unavailable"
+    }
+}
+
+priv fn is_bad(value: f64, threshold: f64, low_is_bad: bool) -> bool {
+    if low_is_bad {
+        value <= threshold
+    } else {
+        value >= threshold
+    }
+}
+
+priv fn is_clear(value: f64, threshold: f64, hysteresis: f64, low_is_bad: bool) -> bool {
+    if low_is_bad {
+        let clear = std.num.min(threshold + hysteresis, 100.0)
+        clear > threshold && value >= clear
+    } else {
+        let clear = std.num.max(threshold - hysteresis, 0.0)
+        clear < threshold && value <= clear
+    }
+}
+
+priv fn push_numeric_diagnostic(
+    mut diagnostics: Vec<Diagnostic>,
+    code: RuleCode,
+    resource: str,
+    severity: DiagnosticSeverity,
+    observed_value: f64,
+    threshold: f64,
+    unit: str,
+    window_ns: u64,
+    observed_window_ns: u64,
+    first_observed_ns: u64,
+    observed_at_ns: u64
+) {
+    diagnostics.push(Diagnostic {
+        code: code,
+        severity: severity,
+        resource: resource.clone(),
+        observed_value: observed_value,
+        threshold: threshold,
+        unit: unit.clone(),
+        window_ns: window_ns,
+        observed_window_ns: observed_window_ns,
+        first_observed_ns: first_observed_ns,
+        observed_at_ns: .Some(observed_at_ns),
+        fresh: true,
+        age_ns: .None,
+        state_detail: "",
+        suggestion: suggestion_for(code),
+    })
+}
+
+priv fn push_stale_diagnostic(
+    mut diagnostics: Vec<Diagnostic>,
+    code: RuleCode,
+    resource: str,
+    severity: DiagnosticSeverity,
+    st: RuleState,
+    now_ns: u64
+) {
+    let age = elapsed_since(now_ns, st.last_fresh_at_ns)
+    diagnostics.push(Diagnostic {
+        code: code,
+        severity: severity,
+        resource: resource.clone(),
+        observed_value: st.last_value,
+        threshold: st.last_threshold,
+        unit: st.last_unit.clone(),
+        window_ns: st.last_window_ns,
+        observed_window_ns: st.last_observed_window_ns,
+        first_observed_ns: st.first_observed_ns,
+        observed_at_ns: .Some(st.last_observed_at_ns),
+        fresh: false,
+        age_ns: .Some(age),
+        state_detail: st.last_state_detail.clone(),
+        suggestion: suggestion_for(code),
+    })
+}
+
+priv fn push_coverage(
+    mut coverage: Vec<CoverageEntry>,
+    code: RuleCode,
+    resource: str,
+    status: RuleStatus,
+    fresh: bool,
+    observed_window_ns: u64,
+    required_window_ns: u64,
+    reason: str
+) {
+    coverage.push(CoverageEntry {
+        rule: code,
+        resource: resource.clone(),
+        status: status,
+        fresh: fresh,
+        observed_window_ns: observed_window_ns,
+        required_window_ns: required_window_ns,
+        reason: reason.clone(),
+    })
+}
+
+priv fn evaluate_numeric_fresh(
+    mut rules: Map<str, RuleState>,
+    mut diagnostics: Vec<Diagnostic>,
+    mut coverage: Vec<CoverageEntry>,
+    code: RuleCode,
+    resource: str,
+    value: f64,
+    warn_threshold: f64,
+    crit_threshold: f64,
+    low_is_bad: bool,
+    warn_window_ns: u64,
+    crit_window_ns: u64,
+    hysteresis: f64,
+    now_ns: u64,
+    unit: str
+) {
+    let st = take_rule(mut rules, code, resource)
+    if warn_window_ns > 0 && st.coverage_since_ns is .None {
+        st.coverage_since_ns = .Some(now_ns)
+    }
+
+    // Warning level.
+    if st.active_warning {
+        if is_clear(value, warn_threshold, hysteresis, low_is_bad) {
+            st.recovery_warning += 1
+            if st.recovery_warning >= RECOVERY_SAMPLES {
+                st.active_warning = false
+                st.recovery_warning = 0
+                st.warning_since_ns = .None
+            }
+        } else {
+            st.recovery_warning = 0
+        }
+    } else {
+        st.recovery_warning = 0
+        if is_bad(value, warn_threshold, low_is_bad) {
+            if warn_window_ns == 0 {
+                st.active_warning = true
+                st.warning_since_ns = .Some(now_ns)
+                if !st.first_observed_set {
+                    st.first_observed_ns = now_ns
+                    st.first_observed_set = true
+                }
+            } else {
+                match st.warning_since_ns {
+                    .Some(since) => {
+                        if elapsed_since(now_ns, since) >= warn_window_ns {
+                            st.active_warning = true
+                            if !st.first_observed_set {
+                                st.first_observed_ns = since
+                                st.first_observed_set = true
+                            }
+                        }
+                    },
+                    .None => {
+                        st.warning_since_ns = .Some(now_ns)
+                    },
+                }
+            }
+        } else {
+            st.warning_since_ns = .None
+        }
+    }
+
+    // Critical level.
+    if st.active_critical {
+        if is_clear(value, crit_threshold, hysteresis, low_is_bad) {
+            st.recovery_critical += 1
+            if st.recovery_critical >= RECOVERY_SAMPLES {
+                st.active_critical = false
+                st.recovery_critical = 0
+                st.critical_since_ns = .None
+            }
+        } else {
+            st.recovery_critical = 0
+        }
+    } else {
+        st.recovery_critical = 0
+        if is_bad(value, crit_threshold, low_is_bad) {
+            if crit_window_ns == 0 {
+                st.active_critical = true
+                st.critical_since_ns = .Some(now_ns)
+                if !st.first_observed_set {
+                    st.first_observed_ns = now_ns
+                    st.first_observed_set = true
+                }
+            } else {
+                match st.critical_since_ns {
+                    .Some(since) => {
+                        if elapsed_since(now_ns, since) >= crit_window_ns {
+                            st.active_critical = true
+                            if !st.first_observed_set {
+                                st.first_observed_ns = since
+                                st.first_observed_set = true
+                            }
+                        }
+                    },
+                    .None => {
+                        st.critical_since_ns = .Some(now_ns)
+                    },
+                }
+            }
+        } else {
+            st.critical_since_ns = .None
+        }
+    }
+
+    if !st.active_warning && !st.active_critical {
+        st.first_observed_set = false
+        if !is_bad(value, warn_threshold, low_is_bad) {
+            st.warning_since_ns = .None
+        }
+        if !is_bad(value, crit_threshold, low_is_bad) {
+            st.critical_since_ns = .None
+        }
+    }
+
+    st.last_fresh_at_ns = now_ns
+    if st.active_critical {
+        let since = st.critical_since_ns ?? now_ns
+        let observed_window = elapsed_since(now_ns, since)
+        let first_observed = if st.first_observed_set { st.first_observed_ns } else { now_ns }
+        st.first_observed_ns = first_observed
+        st.first_observed_set = true
+        st.last_value = value
+        st.last_threshold = crit_threshold
+        st.last_unit = unit.clone()
+        st.last_window_ns = crit_window_ns
+        st.last_observed_window_ns = observed_window
+        st.last_observed_at_ns = now_ns
+        st.last_state_detail = ""
+        push_numeric_diagnostic(
+            mut diagnostics,
+            code,
+            resource,
+            .Critical,
+            value,
+            crit_threshold,
+            unit,
+            crit_window_ns,
+            observed_window,
+            first_observed,
+            now_ns
+        )
+        push_coverage(mut coverage, code, resource, .Evaluated, true, observed_window, crit_window_ns, "alert_critical")
+    } else if st.active_warning {
+        let since = st.warning_since_ns ?? now_ns
+        let observed_window = elapsed_since(now_ns, since)
+        let first_observed = if st.first_observed_set { st.first_observed_ns } else { now_ns }
+        st.first_observed_ns = first_observed
+        st.first_observed_set = true
+        st.last_value = value
+        st.last_threshold = warn_threshold
+        st.last_unit = unit.clone()
+        st.last_window_ns = warn_window_ns
+        st.last_observed_window_ns = observed_window
+        st.last_observed_at_ns = now_ns
+        st.last_state_detail = ""
+        push_numeric_diagnostic(
+            mut diagnostics,
+            code,
+            resource,
+            .Warning,
+            value,
+            warn_threshold,
+            unit,
+            warn_window_ns,
+            observed_window,
+            first_observed,
+            now_ns
+        )
+        push_coverage(mut coverage, code, resource, .Evaluated, true, observed_window, warn_window_ns, "alert_warning")
+    } else {
+        match st.warning_since_ns {
+            .Some(since) => {
+                let observed_window = elapsed_since(now_ns, since)
+                if warn_window_ns > 0 && observed_window < warn_window_ns {
+                    push_coverage(mut coverage, code, resource, .Waiting, true, observed_window, warn_window_ns, "window_incomplete")
+                } else {
+                    push_coverage(mut coverage, code, resource, .Evaluated, true, observed_window, warn_window_ns, "ok")
+                }
+            },
+            .None => {
+                let observed_window = match st.coverage_since_ns {
+                    .Some(since) => elapsed_since(now_ns, since),
+                    .None => 0,
+                }
+                if warn_window_ns > 0 && observed_window < warn_window_ns {
+                    push_coverage(mut coverage, code, resource, .Waiting, true, observed_window, warn_window_ns, "window_incomplete")
+                } else {
+                    push_coverage(mut coverage, code, resource, .Evaluated, true, observed_window, warn_window_ns, "ok")
+                }
+            },
+        }
+    }
+    put_rule(mut rules, code, resource, move st)
+}
+
+priv fn evaluate_numeric_unfresh(
+    mut rules: Map<str, RuleState>,
+    mut diagnostics: Vec<Diagnostic>,
+    mut coverage: Vec<CoverageEntry>,
+    code: RuleCode,
+    resource: str,
+    status: RuleStatus,
+    fresh: bool,
+    reason: str,
+    now_ns: u64,
+    required_window_ns: u64,
+    unit: str
+) {
+    let st = take_rule(mut rules, code, resource)
+    st.coverage_since_ns = .None
+    if !st.active_warning {
+        st.warning_since_ns = .None
+    }
+    if !st.active_critical {
+        st.critical_since_ns = .None
+    }
+    st.recovery_warning = 0
+    st.recovery_critical = 0
+    if !st.active_warning && !st.active_critical {
+        st.first_observed_set = false
+    }
+    if st.active_critical {
+        push_stale_diagnostic(mut diagnostics, code, resource, .Critical, st, now_ns)
+    } else if st.active_warning {
+        push_stale_diagnostic(mut diagnostics, code, resource, .Warning, st, now_ns)
+    }
+    let observed = if st.active_warning || st.active_critical { st.last_observed_window_ns } else { 0 }
+    push_coverage(mut coverage, code, resource, status, fresh, observed, required_window_ns, reason)
+    put_rule(mut rules, code, resource, move st)
+}

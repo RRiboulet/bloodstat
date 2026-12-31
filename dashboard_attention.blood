@@ -1,0 +1,405 @@
+/// Ownership: desktop attention summary, findings and coverage rendering.
+namespace main
+
+priv fn dash_attention_unit(unit: str) -> str {
+    let clean = sanitize(unit)
+    if clean.is_empty() {
+        ""
+    } else if clean == "percent" {
+        "%"
+    } else {
+        " ${truncate_cells(clean, 10)}"
+    }
+}
+
+priv fn dash_attention_resource(resource: str) -> str {
+    let clean = sanitize(resource)
+    if clean == "disk:/" { return "Disk /" }
+    if clean == "cpu:aggregate" { return "CPU" }
+    if clean == "memory:available" { return "Memory" }
+    if clean == "docker" { return "Docker" }
+    if clean == "storage:devices" { return "Storage devices" }
+    if clean == "load:1m" { return "Load" }
+    clean
+}
+
+priv fn dash_attention_sev(d: Diagnostic) -> str {
+    match d.severity {
+        .Critical => "CRIT",
+        .Warning => "WARN",
+        .Info => "INFO",
+    }
+}
+
+priv fn dash_attention_role(d: Diagnostic) -> DashRole {
+    if !d.fresh {
+        return .Stale
+    }
+    match d.severity {
+        .Critical => .Critical,
+        .Warning => .Warning,
+        .Info => .Info,
+    }
+}
+
+priv fn dash_attention_fresh(d: Diagnostic, compact: bool) -> str {
+    if d.fresh {
+        match d.age_ns {
+            .Some(age) => if compact {
+                "fresh ${dash_fmt_ns_short(age)}"
+            } else {
+                "fresh age ${dash_fmt_ns_short(age)}"
+            },
+            .None => "fresh",
+        }
+    } else {
+        match d.age_ns {
+            .Some(age) => if compact {
+                "stale ${dash_fmt_ns_short(age)}"
+            } else {
+                "stale age ${dash_fmt_ns_short(age)}"
+            },
+            .None => "stale (no sample age)",
+        }
+    }
+}
+
+priv fn dash_attention_finding(d: Diagnostic, width: u64) -> str {
+    let sev = dash_attention_sev(d)
+    let code = d.code.name()
+    let res = dash_attention_resource(d.resource)
+    let unit = dash_attention_unit(d.unit)
+    let value = "${dash_fmt_value(d.observed_value)}${unit}"
+    let threshold = "${dash_fmt_value(d.threshold)}${unit}"
+    let fresh = dash_attention_fresh(d, false)
+    let fresh_short = dash_attention_fresh(d, true)
+    // Action-first: show the affected resource and observed value before the
+    // diagnostic code where there is room. Concise fallbacks keep the code.
+    let full = "${sev} ${res} at ${value} (threshold ${threshold}, ${fresh}) ${code}"
+    if display_width(full) <= width {
+        if !d.suggestion.is_empty() && width >= 120 {
+            let with_suggestion = "${full} - ${sanitize(d.suggestion)}"
+            if display_width(with_suggestion) <= width {
+                return with_suggestion
+            }
+        }
+        return full
+    }
+    let c1 = "${sev} ${res} ${value} ${code} ${fresh_short}"
+    if display_width(c1) <= width {
+        return c1
+    }
+    let c2 = "${sev} ${code} ${res} ${value} ${fresh_short}"
+    if display_width(c2) <= width {
+        return c2
+    }
+    let c3 = "${sev} ${code} ${res} ${value}"
+    if display_width(c3) <= width {
+        return c3
+    }
+    let c4 = "${sev} ${code} ${fresh_short}"
+    if display_width(c4) <= width {
+        return c4
+    }
+    let c5 = "${sev} ${code}"
+    if display_width(c5) <= width {
+        return c5
+    }
+    truncate_cells(full, width)
+}
+
+priv fn dash_attention_summary_full(
+    n: u64,
+    critical: u64,
+    warning: u64,
+    info: u64,
+    omitted: u64,
+    width: u64
+) -> str {
+    let info_part = if info > 0 { ", ${info} info" } else { "" }
+    let omitted_part = if omitted > 0 { ", ${omitted} omitted" } else { "" }
+    let noun = if n == 1 { "finding" } else { "findings" }
+    let full = "Attention: ${n} ${noun}: ${critical} critical, ${warning} warning${info_part}${omitted_part}"
+    if display_width(full) <= width {
+        return full
+    }
+    let info_compact = if info > 0 { " ${info}I" } else { "" }
+    let compact = "Attention: ${n} (${critical}C ${warning}W${info_compact})${omitted_part}"
+    if display_width(compact) <= width {
+        return compact
+    }
+    let omitted_short = if omitted > 0 { " +${omitted}m" } else { "" }
+    let tiny = "Attention ${n}:${critical}C${warning}W${info_compact}${omitted_short}"
+    if display_width(tiny) <= width {
+        return tiny
+    }
+    truncate_cells(full, width)
+}
+
+priv fn dash_attention_oneline(diags: Vec<Diagnostic>, width: u64) -> DashLine {
+    let top = diags[0]
+    let n = diags.len()
+    let critical = 0u64
+    let warning = 0u64
+    let info = 0u64
+    for d in diags {
+        match d.severity {
+            .Critical => critical += 1,
+            .Warning => warning += 1,
+            .Info => info += 1,
+        }
+    }
+    let omitted = if n > 1 { n - 1 } else { 0 }
+    let sev = dash_attention_sev(top)
+    let code = top.code.name()
+    let res = dash_attention_resource(top.resource)
+    let unit = dash_attention_unit(top.unit)
+    let value = "${dash_fmt_value(top.observed_value)}${unit}"
+    let threshold = "${dash_fmt_value(top.threshold)}${unit}"
+    let fresh_full = dash_attention_fresh(top, false)
+    let fresh_short = dash_attention_fresh(top, true)
+    let role = dash_attention_role(top)
+    let info_word = if info > 0 { ", ${info} info" } else { "" }
+    let omitted_word = if omitted > 0 { ", ${omitted} omitted" } else { "" }
+    let omitted_more = if omitted > 0 { " +${omitted} more" } else { "" }
+    let omitted_short = if omitted > 0 { " +${omitted}m" } else { "" }
+    let info_tight = if info > 0 { " ${info}I" } else { "" }
+
+    let noun = if n == 1 { "finding" } else { "findings" }
+    let full = "Attention: ${n} ${noun}: ${critical} critical, ${warning} warning${info_word}${omitted_word}; ${sev} ${res} at ${value} (threshold ${threshold}, ${fresh_full}) ${code}"
+    if display_width(full) <= width {
+        return dash_line(full, role)
+    }
+    let with_words = "Attention: ${n} (${critical} CRIT, ${warning} WARN${info_tight}): ${sev} ${res} ${value} ${code} ${fresh_short}${omitted_more}"
+    if display_width(with_words) <= width {
+        return dash_line(with_words, role)
+    }
+    let mid = "Attention ${n} (${critical}C ${warning}W${info_tight}): ${sev} ${res} ${value} ${code} ${fresh_short}${omitted_more}"
+    if display_width(mid) <= width {
+        return dash_line(mid, role)
+    }
+    let shorter = "Attention ${n} (${critical}C ${warning}W${info_tight}): ${sev} ${res} ${code}${omitted_short}"
+    if display_width(shorter) <= width {
+        return dash_line(shorter, role)
+    }
+    let terse = "${n}:${critical}C${warning}W${info_tight} ${sev} ${code}${omitted_short}"
+    if display_width(terse) <= width {
+        return dash_line(terse, role)
+    }
+    let no_info_terse = "${n}:${critical}C${warning}W ${sev} ${code}${omitted_short}"
+    if display_width(no_info_terse) <= width {
+        return dash_line(no_info_terse, role)
+    }
+    let tiny = "${n}:${critical}C${warning}W ${sev} ${code}"
+    if display_width(tiny) <= width {
+        return dash_line(tiny, role)
+    }
+    dash_line(truncate_cells(full, width), role)
+}
+
+priv fn dash_coverage_tokens(live: LiveSnapshot, compact: bool) -> Vec<str> {
+    let waiting = 0u64
+    let stale = 0u64
+    let unavailable = 0u64
+    let disabled = 0u64
+    let optional_absent = 0u64
+    let fresh_evaluated = 0u64
+    let unfresh_evaluated = 0u64
+    for cov in live.diagnostics.coverage {
+        match cov.status {
+            .Waiting => waiting += 1,
+            .Stale => stale += 1,
+            .Unavailable => unavailable += 1,
+            .Disabled => disabled += 1,
+            .OptionalAbsent => optional_absent += 1,
+            .Evaluated => {
+                if cov.fresh {
+                    fresh_evaluated += 1
+                } else {
+                    unfresh_evaluated += 1
+                }
+            },
+        }
+    }
+    let tokens: Vec<str> = []
+    if waiting > 0 {
+        tokens.push(if compact { "${waiting} wait" } else { "${waiting} waiting" })
+    }
+    if stale > 0 { tokens.push("${stale} stale") }
+    if unavailable > 0 {
+        tokens.push(if compact { "${unavailable} unavail" } else { "${unavailable} unavailable" })
+    }
+    if disabled > 0 { tokens.push("${disabled} disabled") }
+    if optional_absent > 0 {
+        tokens.push(if compact { "${optional_absent} opt-absent" } else { "${optional_absent} optional-absent" })
+    }
+    if unfresh_evaluated > 0 {
+        tokens.push(if compact { "${unfresh_evaluated} not-fresh" } else { "${unfresh_evaluated} evaluated not fresh" })
+    }
+    if fresh_evaluated > 0 {
+        tokens.push(if compact { "${fresh_evaluated} eval/fresh" } else { "${fresh_evaluated} evaluated/fresh" })
+    }
+    tokens
+}
+
+priv fn dash_coverage_fill(live: LiveSnapshot, width: u64, max_lines: u64) -> Vec<DashLine> {
+    let out: Vec<DashLine> = []
+    if live.diagnostics.coverage.is_empty() {
+        if max_lines > 0 {
+            out.push(dash_line(truncate_cells("Attention: no active findings; coverage unavailable (no rules evaluated)", width), .Muted))
+        }
+        while out.len() < max_lines {
+            out.push(dash_blank())
+        }
+        return out
+    }
+    let tokens = dash_coverage_tokens(live, width < 120)
+    if max_lines == 1 {
+        let joined = ""
+        let i = 0u64
+        while i < tokens.len() {
+            if i > 0 { joined.push(", ") }
+            joined.push(tokens[i].clone())
+            i += 1
+        }
+        let full = "Attention: no active findings; ${joined}"
+        if display_width(full) <= width {
+            out.push(dash_line(full, .Muted))
+        } else {
+            let short = "No findings; ${joined}"
+            if display_width(short) <= width {
+                out.push(dash_line(short, .Muted))
+            } else {
+                out.push(dash_line(truncate_cells(full, width), .Muted))
+            }
+        }
+        return out
+    }
+    out.push(dash_line("Attention: no active findings", .Plain))
+    let lines_left = max_lines - 1
+    let mut_line = "Coverage: "
+    let mut_count = 0u64
+    let i = 0u64
+    while i < tokens.len() && mut_count < lines_left {
+        let tok = tokens[i]
+        let sep = if mut_line.ends_with(": ") || mut_line.ends_with("  ") { "" } else { ", " }
+        if display_width(mut_line) + display_width(sep) + display_width(tok) > width && display_width(mut_line) > 2 {
+            out.push(dash_line(truncate_cells(mut_line, width), .Muted))
+            mut_count += 1
+            if mut_count >= lines_left {
+                break
+            }
+            mut_line = "  "
+        }
+        mut_line.push(sep)
+        mut_line.push(tok)
+        i += 1
+    }
+    if mut_count < lines_left && !mut_line.trim().is_empty() {
+        out.push(dash_line(truncate_cells(mut_line, width), .Muted))
+    }
+    while out.len() < max_lines {
+        out.push(dash_blank())
+    }
+    out
+}
+
+priv fn dash_attention_lines(live: LiveSnapshot, width: u64, max_lines: u64) -> Vec<DashLine> {
+    let out: Vec<DashLine> = []
+    if max_lines == 0 {
+        return out
+    }
+    let diags: Vec<Diagnostic> = live.diagnostics.diagnostics.clone()
+    if diags.is_empty() {
+        return dash_coverage_fill(live, width, max_lines)
+    }
+    diags.sort_by { a, b =>
+        match a.severity.rank().cmp(b.severity.rank()) {
+            .Equal => match a.resource.cmp(b.resource) {
+                .Equal => a.code.rank().cmp(b.code.rank()),
+                o => o,
+            },
+            o => o,
+        }
+    }
+    if max_lines == 1 {
+        out.push(dash_attention_oneline(diags, width))
+        return out
+    }
+    let critical = 0u64
+    let warning = 0u64
+    let info = 0u64
+    for d in diags {
+        match d.severity {
+            .Critical => critical += 1,
+            .Warning => warning += 1,
+            .Info => info += 1,
+        }
+    }
+    let n = diags.len()
+    if max_lines == 2 {
+        if n <= 1 {
+            out.push(dash_line(dash_attention_summary_full(n, critical, warning, info, 0, width), d_role_for_max(diags)))
+            let i = 0u64
+            while i < diags.len() && out.len() < max_lines {
+                let d = diags[i]
+                out.push(dash_line(truncate_cells(dash_attention_finding(d, width), width), dash_attention_role(d)))
+                i += 1
+            }
+        } else {
+            out.push(dash_line(dash_attention_summary_full(n, critical, warning, info, n - 1, width), d_role_for_max(diags)))
+            let top = diags[0]
+            let omitted = n - 1
+            let base = dash_attention_finding(top, width)
+            let suffix = " (+${omitted} more)"
+            let line = if display_width(base) + display_width(suffix) <= width {
+                "${base}${suffix}"
+            } else {
+                base
+            }
+            out.push(dash_line(truncate_cells(line, width), dash_attention_role(top)))
+        }
+        while out.len() < max_lines {
+            out.push(dash_blank())
+        }
+        return out
+    }
+    // Three-line budget: summary, highest-priority finding(s), explicit overflow.
+    out.push(dash_line(truncate_cells(dash_attention_summary_full(n, critical, warning, info, 0, width), width), d_role_for_max(diags)))
+    let remaining = max_lines - 1
+    if n <= remaining {
+        let i = 0u64
+        while i < n && out.len() < max_lines {
+            let d = diags[i]
+            out.push(dash_line(truncate_cells(dash_attention_finding(d, width), width), dash_attention_role(d)))
+            i += 1
+        }
+    } else {
+        let overflow = if remaining >= 2 { 1u64 } else { 0u64 }
+        let show = remaining - overflow
+        let i = 0u64
+        while i < show && i < n {
+            let d = diags[i]
+            out.push(dash_line(truncate_cells(dash_attention_finding(d, width), width), dash_attention_role(d)))
+            i += 1
+        }
+        if overflow > 0 {
+            out.push(dash_line(truncate_cells("... and ${n - show} more finding(s)", width), .Muted))
+        }
+    }
+    while out.len() < max_lines {
+        out.push(dash_blank())
+    }
+    out
+}
+
+priv fn d_role_for_max(diags: Vec<Diagnostic>) -> DashRole {
+    if diags.is_empty() {
+        return .Plain
+    }
+    match diags[0].severity {
+        .Critical => .Critical,
+        .Warning => .Warning,
+        .Info => .Info,
+    }
+}

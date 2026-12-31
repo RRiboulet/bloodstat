@@ -1,0 +1,479 @@
+/// Ownership: desktop and phone System views.
+namespace main
+
+priv fn dash_render_system(
+    live: LiveSnapshot,
+    history: LiveHistory,
+    state: NavigationState,
+    opts: DashboardOpts,
+    view_ns: u64,
+    width: u64,
+    content_cap: u64
+) -> Vec<str> {
+    let out: Vec<str> = []
+    if content_cap == 0 {
+        return out
+    }
+    let h = live.host
+    let now = live.snapshot.captured_ns
+    let palette = opts.palette
+    let hostname = match h.hostname {
+        .Some(v) => sanitize(v),
+        .None => "unavailable",
+    }
+    let kernel = match h.kernel {
+        .Some(v) => sanitize(v),
+        .None => "unavailable",
+    }
+    let arch = match h.architecture {
+        .Some(v) => sanitize(v),
+        .None => "unavailable",
+    }
+    let uptime = match h.uptime_s {
+        .Some(s) => fmt_host_uptime(s),
+        .None => "n/a",
+    }
+    if width < 60 {
+        out.push(truncate_cells("${dash_focus_mark(state, 0)}System ${hostname} up ${uptime}", width))
+        if out.len() < content_cap {
+            out.push(truncate_cells("  kernel ${kernel}  ${arch}", width))
+        }
+    } else {
+        out.push(truncate_cells(
+            "${dash_focus_mark(state, 0)}System ${hostname}  kernel ${kernel}  ${arch}  up ${uptime}",
+            width
+        ))
+    }
+    if out.len() >= content_cap {
+        return out
+    }
+    out.push(truncate_cells(
+        "  Load 1m ${dash_fmt_load(h.load1)}  5m ${dash_fmt_load(h.load5)}  15m ${dash_fmt_load(h.load15)}",
+        width
+    ))
+    if out.len() >= content_cap {
+        return out
+    }
+    let cpu_status = dash_freshness(
+        live.snapshot.cpu.status,
+        live.snapshot.cpu.captured_ns,
+        now
+    )
+    let cpu_pct: Option<f64> = if live.snapshot.cpu.status == .Ok { h.cpu_usage_percent } else { .None }
+    let cpu_sev: Severity = match cpu_pct {
+        .Some(v) => dash_sev_high(v, opts.thresholds.cpu_warning, opts.thresholds.cpu_critical),
+        .None => .Ok,
+    }
+    let cpu_trend = dash_trend_fixed(
+        history.cpu_percent.window("cpu:aggregate", now, view_ns),
+        if width >= 80 { 10 } else { 6 },
+        palette
+    )
+    if width >= 80 {
+        out.push(truncate_cells(
+            "  CPU ${dash_fmt_pct(cpu_pct)} ${dash_sev_name(cpu_sev)} ${dash_cores_label(live)}  source ${cpu_status}",
+            width
+        ))
+    } else {
+        out.push(truncate_cells(
+            "  CPU ${dash_fmt_pct(cpu_pct)} ${dash_sev_name(cpu_sev)} ${cpu_status}",
+            width
+        ))
+    }
+    if out.len() < content_cap {
+        let bar = if width >= 60 {
+            " ${dash_bar_plain(cpu_pct ?? 0.0, 10, palette)}"
+        } else {
+            ""
+        }
+        out.push(truncate_cells(
+            "    trend ${dash_window_label(view_ns)}: ${cpu_trend}${bar}",
+            width
+        ))
+    }
+    if out.len() >= content_cap {
+        return out
+    }
+    let mem_status = dash_freshness(
+        live.snapshot.memory.status,
+        live.snapshot.memory.captured_ns,
+        now
+    )
+    let mem_avail: Option<f64> = if live.snapshot.memory.status == .Ok {
+        host_memory_available_percent(h)
+    } else {
+        .None
+    }
+    let mem_used_pct: Option<f64> = if live.snapshot.memory.status == .Ok {
+        memory_used_percent(live.snapshot.memory)
+    } else {
+        .None
+    }
+    let mem_sev: Severity = match mem_avail {
+        .Some(v) => dash_sev_low(v, opts.thresholds.memory_available_warning, opts.thresholds.memory_available_critical),
+        .None => .Ok,
+    }
+    match (h.memory_total_bytes, h.memory_used_bytes, h.memory_available_bytes) {
+        (.Some(total), .Some(used), .Some(avail)) => {
+            out.push(truncate_cells(
+                "  RAM ${dash_fmt_pct(mem_used_pct)} ${dash_sev_name(mem_sev)} used ${dash_fmt_bytes(used)} / ${dash_fmt_bytes(total)}  available ${dash_fmt_bytes(avail)}  avail ${dash_fmt_pct(mem_avail)}  ${mem_status}",
+                width
+            ))
+        },
+        _ => out.push(truncate_cells("  RAM ${mem_status}", width)),
+    }
+    if out.len() < content_cap {
+        let mem_trend = dash_trend_fixed(
+            history.memory_available_percent.window("memory:available", now, view_ns),
+            if width >= 80 { 10 } else { 6 },
+            palette
+        )
+        out.push(truncate_cells(
+            "    available trend ${dash_window_label(view_ns)}: ${mem_trend}",
+            width
+        ))
+    }
+    if out.len() >= content_cap {
+        return out
+    }
+    out.push(truncate_cells("  Swap ${dash_swap_text(h)}", width))
+    if out.len() >= content_cap {
+        return out
+    }
+    out.push(truncate_cells("${dash_focus_mark(state, 1)}Per-core usage (${h.per_core.len()})", width))
+    if out.len() >= content_cap {
+        return out
+    }
+    if h.per_core.is_empty() {
+        out.push(truncate_cells("  (per-core usage unavailable)", width))
+        return out
+    }
+    let core_cells: Vec<str> = []
+    for core in h.per_core {
+        let name = sanitize(core.name)
+        let pct = dash_fmt_pct(core.usage_percent)
+        if width >= 80 {
+            let bar = if core.usage_percent is .Some(v) {
+                " ${dash_bar_plain(v, 6, palette)}"
+            } else {
+                ""
+            }
+            core_cells.push("  ${dash_cell(name, 8)} ${dash_cell(pct, 6)}${bar}")
+        } else {
+            core_cells.push("  ${name} ${pct}")
+        }
+    }
+    let core_rows: Vec<str> = []
+    if width >= 110 {
+        let cell_w = (width - 1) / 2
+        let i = 0u64
+        while i < core_cells.len() {
+            let left = core_cells[i].clone()
+            let right = if i + 1 < core_cells.len() {
+                core_cells[i + 1].clone()
+            } else {
+                ""
+            }
+            core_rows.push("${dash_cell(left, cell_w)} ${right}")
+            i += 2
+        }
+    } else {
+        for cell in core_cells {
+            core_rows.push(cell.clone())
+        }
+    }
+    let remaining = content_cap - out.len()
+    dash_append_limited(mut out, core_rows, remaining, width)
+    out
+}
+
+priv fn dash_phone_swap_text(h: HostMetrics, palette: Palette) -> str {
+    match (h.swap_total_bytes, h.swap_free_bytes) {
+        (.Some(total), _) if total == 0 => "none",
+        (.Some(total), .Some(free)) => {
+            let bounded = std.num.min(free, total)
+            dash_phone_used_total(total - bounded, total)
+        },
+        (.Some(total), .None) => "${dash_phone_mem(total)} total${dash_phone_sep(palette)}free n/a",
+        _ => "unavailable",
+    }
+}
+
+priv fn dash_render_system_phone(
+    live: LiveSnapshot,
+    history: LiveHistory,
+    state: NavigationState,
+    opts: DashboardOpts,
+    view_ns: u64,
+    width: u64,
+    content_cap: u64
+) -> Vec<DashLine> {
+    let out: Vec<DashLine> = []
+    if content_cap == 0 {
+        return out
+    }
+    let h = live.host
+    let snap = live.snapshot
+    let now = snap.captured_ns
+    let body_limit = if content_cap >= 2 { content_cap - 1 } else { content_cap }
+    let bar_w = dash_phone_bar_width(width)
+    out.push(dash_phone_rule(width, opts.palette))
+
+    let host_name = match h.hostname {
+        .Some(value) => sanitize(value),
+        .None => "unavailable",
+    }
+    let uptime = match h.uptime_s {
+        .Some(s) => fmt_host_uptime(s),
+        .None => "n/a",
+    }
+    let avail0 = if width > 9 { width - 9 } else { 1u64 }
+    let identity = dash_phone_identity(host_name, uptime, avail0, opts.palette)
+    let host_role: DashRole = if h.hostname is .None {
+        .Muted
+    } else if state.focus == 0 {
+        .Focus
+    } else {
+        .Heading
+    }
+    dash_push_line(
+        mut out,
+        dash_phone_simple_row(dash_focus_mark(state, 0), "System", identity, width),
+        width,
+        body_limit,
+        host_role
+    )
+
+    let kernel = match h.kernel {
+        .Some(v) => sanitize(v),
+        .None => "unavailable",
+    }
+    let arch = match h.architecture {
+        .Some(v) => sanitize(v),
+        .None => "unavailable",
+    }
+    let ka_role: DashRole = if h.kernel is .None || h.architecture is .None { .Muted } else { .Plain }
+    let ka_text = "${kernel}${dash_phone_sep(opts.palette)}${arch}"
+    let ka_raw = " ${dash_cell("Kernel", 7)} ${ka_text}"
+    if display_width(ka_raw) <= width {
+        dash_push_line(mut out, ka_raw, width, body_limit, ka_role)
+    } else {
+        dash_push_line(mut out, " ${dash_cell("Kernel", 7)} ${kernel}", width, body_limit, ka_role)
+        dash_push_line(mut out, " ${dash_cell("Arch", 7)} ${arch}", width, body_limit, ka_role)
+    }
+
+    let load_sep = dash_phone_sep(opts.palette)
+    let load_text = "1m ${dash_fmt_load(h.load1)}${load_sep}5m ${dash_fmt_load(h.load5)}${load_sep}15m ${dash_fmt_load(h.load15)}"
+    let load_role: DashRole = if h.load1 is .None && h.load5 is .None && h.load15 is .None { .Muted } else { .Plain }
+    let load_raw = " ${dash_cell("Load", 7)} ${load_text}"
+    if display_width(load_raw) <= width {
+        dash_push_line(mut out, load_raw, width, body_limit, load_role)
+    } else {
+        dash_push_line(mut out, " ${dash_cell("Load", 7)} 1m ${dash_fmt_load(h.load1)}", width, body_limit, load_role)
+        dash_push_line(mut out, " ${dash_cell("Load", 7)} 5m ${dash_fmt_load(h.load5)}", width, body_limit, load_role)
+        dash_push_line(mut out, " ${dash_cell("Load", 7)} 15m ${dash_fmt_load(h.load15)}", width, body_limit, load_role)
+    }
+
+    let cpu_status = snap.cpu.status
+    let cpu_usable = cpu_status == .Ok || cpu_status == .Stale
+    let cpu_pct: Option<f64> = if cpu_usable { snap.cpu.usage_percent } else { .None }
+    if cpu_status == .Stale {
+        let ph = dash_phone_phase(cpu_status, snap.cpu.captured_ns, now)
+        let text = match cpu_pct {
+            .Some(v) => "${ph}${dash_phone_sep(opts.palette)}last ${dash_fmt_pct(.Some(v))}",
+            .None => ph.clone(),
+        }
+        dash_push_line(mut out, dash_phone_simple_row(" ", "CPU", text, width), width, body_limit, .Stale)
+    } else if cpu_status != .Ok {
+        dash_push_line(
+            mut out,
+            dash_phone_simple_row(" ", "CPU", dash_phone_phase(cpu_status, snap.cpu.captured_ns, now), width),
+            width,
+            body_limit,
+            .Muted
+        )
+    } else {
+        match cpu_pct {
+            .Some(v) => {
+                let sev = dash_sev_high(v, opts.thresholds.cpu_warning, opts.thresholds.cpu_critical)
+                let sev_part = if sev == .Ok { "" } else { " ${dash_sev_name(sev)}" }
+                let pct_text = dash_fmt_pct(.Some(v))
+                let bar = dash_bar_plain(v, bar_w, opts.palette)
+                let head = " ${dash_cell("CPU", 7)} ${dash_pad_left(pct_text, 5)}${sev_part} ${bar}"
+                let cpu_window = history.cpu_percent.window("cpu:aggregate", now, view_ns)
+                let spark = dash_sparkline(cpu_window, 8, opts.palette, .Some(100.0))
+                let full = "${head} ${spark}"
+                let role = dash_phone_sev_role(sev)
+                if display_width(full) <= width {
+                    dash_push_line(mut out, full, width, body_limit, role)
+                } else {
+                    dash_push_line(mut out, head, width, body_limit, role)
+                    if out.len() < body_limit {
+                        let prefix = "  trend ${dash_window_label(view_ns)}: "
+                        let avail = if width > display_width(prefix) {
+                            width - display_width(prefix)
+                        } else {
+                            1u64
+                        }
+                        let trend = dash_phone_trend_fit(cpu_window, avail, opts.palette, .Some(100.0))
+                        dash_push_line(mut out, "${prefix}${trend}", width, body_limit, .Muted)
+                    }
+                }
+            },
+            .None => {
+                dash_push_line(mut out, dash_phone_simple_row(" ", "CPU", "n/a", width), width, body_limit, .Muted)
+            },
+        }
+    }
+
+    let m = snap.memory
+    let mem_usable = m.status == .Ok || m.status == .Stale
+    let mem_used_pct: Option<f64> = if mem_usable { memory_used_percent(m) } else { .None }
+    let mem_avail_pct: Option<f64> = if mem_usable {
+        match (m.total_bytes, m.available_bytes) {
+            (.Some(total), .Some(available)) if total > 0 => {
+                let pct = (available.to_f64() * 100.0) / total.to_f64()
+                .Some(std.num.clamp(pct, 0.0, 100.0))
+            },
+            _ => .None,
+        }
+    } else {
+        .None
+    }
+    let mem_sev: Severity = match mem_avail_pct {
+        .Some(v) => dash_sev_low(
+            v,
+            opts.thresholds.memory_available_warning,
+            opts.thresholds.memory_available_critical
+        ),
+        .None => .Ok,
+    }
+    if m.status == .Stale {
+        let ph = dash_phone_phase(m.status, m.captured_ns, now)
+        let text = match mem_used_pct {
+            .Some(v) => "${ph}${dash_phone_sep(opts.palette)}last ${dash_fmt_pct(.Some(v))}",
+            .None => ph.clone(),
+        }
+        dash_push_line(mut out, dash_phone_simple_row(" ", "RAM", text, width), width, body_limit, .Stale)
+    } else if m.status != .Ok {
+        dash_push_line(
+            mut out,
+            dash_phone_simple_row(" ", "RAM", dash_phone_phase(m.status, m.captured_ns, now), width),
+            width,
+            body_limit,
+            .Muted
+        )
+    } else {
+        match mem_used_pct {
+            .Some(v) => {
+                let details = match (memory_used_bytes(m), m.total_bytes) {
+                    (.Some(used), .Some(total)) => dash_phone_used_total(used, total),
+                    (.Some(used), .None) => dash_phone_mem(used),
+                    _ => "n/a",
+                }
+                let sev_part = if mem_sev == .Ok { "" } else { " ${dash_sev_name(mem_sev)}" }
+                let pct_text = dash_fmt_pct(.Some(v))
+                let bar = dash_bar_plain(v, bar_w, opts.palette)
+                let head = " ${dash_cell("RAM", 7)} ${dash_pad_left(pct_text, 5)}${sev_part} ${bar}"
+                let full = "${head} ${details}"
+                let role: DashRole = if mem_sev == .Ok { .Plain } else { dash_phone_sev_role(mem_sev) }
+                if display_width(full) <= width {
+                    dash_push_line(mut out, full, width, body_limit, role)
+                } else {
+                    dash_push_line(mut out, head, width, body_limit, role)
+                    dash_push_line(mut out, "  ${details}", width, body_limit, if mem_sev == .Ok { .Muted } else { role })
+                }
+            },
+            .None => {
+                dash_push_line(
+                    mut out,
+                    dash_phone_simple_row(" ", "RAM", "n/a capacity", width),
+                    width,
+                    body_limit,
+                    .Muted
+                )
+            },
+        }
+    }
+
+    let swap_text = dash_phone_swap_text(h, opts.palette)
+    let swap_role: DashRole = if swap_text == "unavailable" { .Muted } else { .Plain }
+    dash_push_line(
+        mut out,
+        dash_phone_simple_row(" ", "Swap", swap_text, width),
+        width,
+        body_limit,
+        swap_role
+    )
+
+    if out.len() < body_limit {
+        out.push(dash_blank())
+    }
+    let core_marker = dash_focus_mark(state, 1)
+    let core_count = h.per_core.len()
+    let core_heading = if cpu_status == .Ok {
+        "${core_marker}Per-core usage (${core_count})"
+    } else {
+        "${core_marker}Per-core usage (${core_count})  ${dash_phone_phase(cpu_status, snap.cpu.captured_ns, now)}"
+    }
+    let core_role: DashRole = if cpu_status == .Stale {
+        .Stale
+    } else if cpu_status != .Ok {
+        .Muted
+    } else if state.focus == 1 {
+        .Focus
+    } else {
+        .Heading
+    }
+    dash_push_line(mut out, core_heading, width, body_limit, core_role)
+    if !cpu_usable {
+        if out.len() < body_limit {
+            dash_push_line(mut out, "  no current per-core sample", width, body_limit, .Muted)
+        }
+    } else if h.per_core.is_empty() {
+        dash_push_line(mut out, "  (per-core data unavailable)", width, body_limit, .Muted)
+    } else {
+        let core_w = 4u64
+        let ci = 0u64
+        while ci < h.per_core.len() {
+            let nw = display_width(sanitize(h.per_core[ci].name))
+            if nw > core_w && nw <= 10 {
+                core_w = nw
+            }
+            ci += 1
+        }
+        let i = 0u64
+        while i < h.per_core.len() {
+            if out.len() + 1 > body_limit {
+                let remaining = h.per_core.len() - i
+                if out.len() < body_limit {
+                    dash_push_line(mut out, "  ... ${remaining} more cores", width, body_limit, .Muted)
+                }
+                break
+            }
+            let core = h.per_core[i]
+            let name = short_name(sanitize(core.name), core_w)
+            let pct_text = dash_fmt_pct(core.usage_percent)
+            let stale_core = cpu_status == .Stale
+            if core.usage_percent is .Some(v) {
+                let bar = dash_bar_plain(v, bar_w, opts.palette)
+                let line = "  ${dash_cell(name, core_w)} ${dash_pad_left(pct_text, 5)} ${bar}"
+                dash_push_line(
+                    mut out,
+                    line,
+                    width,
+                    body_limit,
+                    if stale_core { .Stale } else { .Plain }
+                )
+            } else {
+                let line = "  ${dash_cell(name, core_w)} ${dash_pad_left(pct_text, 5)}"
+                dash_push_line(mut out, line, width, body_limit, if stale_core { .Stale } else { .Muted })
+            }
+            i += 1
+        }
+    }
+    if out.len() < content_cap {
+        out.push(dash_phone_rule(width, opts.palette))
+    }
+    out
+}

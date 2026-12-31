@@ -1,0 +1,455 @@
+/// Ownership: shared history, sparkline/trend formatting, list and text helpers.
+namespace main
+
+priv fn dash_window_ns(history: LiveHistory, opts: DashboardOpts, state: NavigationState) -> u64 {
+    let retention = history.cpu_percent.config.retention_ns
+    if state.history_window_ns > 0 {
+        if retention > 0 {
+            std.num.min(state.history_window_ns, retention)
+        } else {
+            state.history_window_ns
+        }
+    } else if opts.window_ns > 0 {
+        opts.window_ns
+    } else {
+        retention
+    }
+}
+
+priv fn dash_window_label(ns: u64) -> str {
+    if ns == HISTORY_1M_NS.to_u64() {
+        "1m"
+    } else if ns == HISTORY_5M_NS.to_u64() {
+        "5m"
+    } else if ns == HISTORY_15M_NS.to_u64() {
+        "15m"
+    } else {
+        dash_fmt_ns_short(ns)
+    }
+}
+
+priv fn dash_spark_char(level: u64, unicode: bool) -> str {
+    if unicode {
+        match level {
+            0 => "▁",
+            1 => "▂",
+            2 => "▃",
+            3 => "▄",
+            4 => "▅",
+            5 => "▆",
+            6 => "▇",
+            _ => "█",
+        }
+    } else {
+        match level {
+            0 => "_",
+            1 => ".",
+            2 => "-",
+            3 => "=",
+            4 => "+",
+            5 => "*",
+            6 => "#",
+            _ => "@",
+        }
+    }
+}
+
+/// Bucket a history window into a sparkline. Missing samples and empty bins
+/// remain explicit gap markers; partial windows include samples only as far as
+/// they exist.
+priv fn dash_sparkline(
+    window: HistoryWindow<f64>,
+    width: u64,
+    palette: Palette,
+    fixed_max: Option<f64>
+) -> str {
+    if width == 0 {
+        return ""
+    }
+    let unicode = palette != .Ascii
+    let values: Vec<Option<f64>> = []
+    let i0 = 0u64
+    while i0 < width {
+        values.push(.None)
+        i0 += 1
+    }
+    let start = window.window_start_ns
+    let end = window.window_end_ns
+    let span = if end > start { end - start } else { 0 }
+    for sample in window.samples {
+        if sample.at_ns >= start && sample.at_ns <= end {
+            let idx = if span > 0 {
+                ((sample.at_ns - start) * width) / span
+            } else {
+                0
+            }
+            let clamped = std.num.min(idx, width - 1)
+            values[clamped] = sample.value
+        }
+    }
+
+    let max_v = 1.0
+    if fixed_max is .Some(fixed) && std.f64.is_finite(fixed) && fixed > 0.0 {
+        max_v = fixed
+    } else {
+        for v in values {
+            if v is .Some(x) && std.f64.is_finite(x) && x > max_v {
+                max_v = x
+            }
+        }
+    }
+
+    let out = ""
+    let gap = if unicode { "·" } else { "?" }
+    for v in values {
+        match v {
+            .Some(x) if std.f64.is_finite(x) => {
+                let norm = std.num.clamp(x, 0.0, max_v)
+                let level = (norm / max_v * 7.0 + 0.5).to_u64()
+                out.push(dash_spark_char(std.num.min(level, 7), unicode))
+            },
+            _ => out.push(gap),
+        }
+    }
+    out
+}
+
+priv fn dash_trend_text(
+    window: HistoryWindow<f64>,
+    width: u64,
+    palette: Palette,
+    fixed_max: Option<f64>
+) -> str {
+    let spark = dash_sparkline(window, width, palette, fixed_max)
+    let out = spark
+    let gaps = window.gaps.len()
+    if window.present_count == 0 {
+        out.push(" (no data)")
+    } else if window.partial && gaps > 0 {
+        out.push(" (partial, gaps ${gaps})")
+    } else if window.partial {
+        out.push(" (partial)")
+    } else if gaps > 0 {
+        out.push(" (gaps ${gaps})")
+    }
+    out
+}
+
+priv fn dash_trend_fixed(
+    history_window: HistoryWindow<f64>,
+    width: u64,
+    palette: Palette
+) -> str {
+    dash_trend_text(history_window, width, palette, .Some(100.0))
+}
+
+priv fn dash_trend_auto(
+    history_window: HistoryWindow<f64>,
+    width: u64,
+    palette: Palette
+) -> str {
+    dash_trend_text(history_window, width, palette, .None)
+}
+
+priv fn dash_focus_mark(state: NavigationState, panel: u64) -> str {
+    if state.focus == panel { ">" } else { " " }
+}
+
+priv fn dash_append_limited(
+    mut out: Vec<str>,
+    rows: Vec<str>,
+    cap: u64,
+    width: u64
+) {
+    if cap == 0 {
+        return
+    }
+    if rows.len() <= cap {
+        for row in rows {
+            out.push(truncate_cells(row, width))
+        }
+        return
+    }
+    if cap == 1 {
+        out.push(truncate_cells("... ${rows.len()} rows omitted", width))
+        return
+    }
+    let show = cap - 1
+    let i = 0u64
+    while i < show && i < rows.len() {
+        out.push(truncate_cells(rows[i], width))
+        i += 1
+    }
+    out.push(truncate_cells("... ${rows.len() - show} more", width))
+}
+
+priv fn dash_lower(s: str) -> str {
+    let out = ""
+    let i = 0u64
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        let c = d.c
+        if c >= 65 && c <= 90 {
+            std.text.push_scalar(mut out, c + 32)
+        } else {
+            std.text.push_scalar(mut out, c)
+        }
+        i += d.len
+    }
+    out
+}
+
+priv fn dash_container_state(status: str) -> str {
+    let s = dash_lower(sanitize(status))
+    if s.is_empty() {
+        "unknown"
+    } else if s.contains("restarting") {
+        "restarting"
+    } else if s.contains("exited") || s.contains("stopped") {
+        "exited"
+    } else if s == "running" || s.starts_with("running") || s.starts_with("up ") || s.contains(" up ") || s == "up" {
+        "running"
+    } else if s.contains("paused") {
+        "paused"
+    } else if s.contains("dead") {
+        "dead"
+    } else if s.contains("created") {
+        "created"
+    } else if s.contains("removing") {
+        "removing"
+    } else {
+        "unknown"
+    }
+}
+
+/// Explicit health only: absent health markers are "none", never unhealthy.
+/// Empty/unavailable status text stays "unknown".
+priv fn dash_container_health(status: str) -> str {
+    let s = dash_lower(sanitize(status))
+    if s.trim().is_empty() {
+        "unknown"
+    } else if s.contains("unhealthy") {
+        "unhealthy"
+    } else if s.contains("health: starting") || s.contains("(starting)") {
+        "starting"
+    } else if s.contains("healthy") {
+        "healthy"
+    } else {
+        "none"
+    }
+}
+
+priv fn dash_health_from_status(status: str) -> ContainerHealth {
+    let h = dash_container_health(status)
+    if h == "unhealthy" {
+        .Unhealthy
+    } else if h == "healthy" {
+        .Healthy
+    } else if h == "starting" {
+        .Starting
+    } else if h == "none" {
+        .None
+    } else {
+        .Unknown
+    }
+}
+
+priv fn dash_item_state(item: ContainerItem) -> str {
+    let explicit = dash_lower(sanitize(item.state))
+    if explicit.is_empty() {
+        dash_container_state(item.status)
+    } else {
+        dash_container_state(item.state)
+    }
+}
+
+priv fn dash_item_health(item: ContainerItem) -> str {
+    match item.health {
+        .Unknown => "unknown",
+        .None => "none",
+        .Healthy => "healthy",
+        .Starting => "starting",
+        .Unhealthy => "unhealthy",
+    }
+}
+
+priv fn dash_hex_digit(n: u64) -> str {
+    match n {
+        0 => "0",
+        1 => "1",
+        2 => "2",
+        3 => "3",
+        4 => "4",
+        5 => "5",
+        6 => "6",
+        7 => "7",
+        8 => "8",
+        9 => "9",
+        10 => "a",
+        11 => "b",
+        12 => "c",
+        13 => "d",
+        14 => "e",
+        _ => "f",
+    }
+}
+
+/// Stable bounded short tag derived from the full sanitized name, used only
+/// when truncation collides and no container ID is available. It is not a
+/// Docker container ID.
+priv fn dash_name_tag(name: str) -> str {
+    let h = 5381u64
+    let i = 0u64
+    while i < name.len() {
+        h = ((h * 33) + name.byte(i).to_u64()) % 65_536
+        i += 1
+    }
+    let out = "~"
+    out.push(dash_hex_digit((h / 4096) % 16))
+    out.push(dash_hex_digit((h / 256) % 16))
+    out.push(dash_hex_digit((h / 16) % 16))
+    out.push(dash_hex_digit(h % 16))
+    out
+}
+
+priv fn dash_short_id(id: str) -> str {
+    let clean = sanitize(id)
+    if clean.trim().is_empty() {
+        "n/a"
+    } else {
+        prefix_cells(clean, 12)
+    }
+}
+
+/// Identity tag used only when visible name labels collide: prefer stable ID
+/// evidence, falling back to the bounded name hash when no ID was reported.
+priv fn dash_container_tag(item: ContainerItem, fallback_name: str) -> str {
+    let clean = sanitize(item.id)
+    if clean.trim().is_empty() {
+        return dash_name_tag(fallback_name)
+    }
+    if display_width(clean) <= 9 {
+        return "~${clean}"
+    }
+    let head = prefix_cells(clean, 6)
+    let tail = suffix_cells(clean, 3)
+    "~${head}..${tail}"
+}
+
+priv fn dash_container_labels(containers: Vec<ContainerItem>, width: u64) -> Vec<str> {
+    let raw: Vec<str> = []
+    let ids: Vec<str> = []
+    let labels: Vec<str> = []
+    for c in containers {
+        let clean = sanitize(c.name)
+        raw.push(clean.clone())
+        ids.push(sanitize(c.id))
+        labels.push(short_name(clean, width))
+    }
+    let out: Vec<str> = []
+    let i = 0u64
+    while i < labels.len() {
+        let current = labels[i].clone()
+        let collide = false
+        let j = 0u64
+        while j < labels.len() {
+            if j != i && labels[j] == current && (raw[j] != raw[i] || ids[j] != ids[i]) {
+                collide = true
+                break
+            }
+            j += 1
+        }
+        if collide {
+            let tag = dash_container_tag(containers[i], raw[i])
+            let tag_w = display_width(tag)
+            let budget = if width > tag_w { width - tag_w } else { 0 }
+            let out_label = prefix_cells(raw[i], budget)
+            out_label.push(tag)
+            out.push(truncate_cells(out_label, width))
+        } else {
+            out.push(current)
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn dash_docker_counts(containers: Vec<ContainerItem>) -> (u64, u64, u64, u64, u64) {
+    let running = 0u64
+    let exited = 0u64
+    let restarting = 0u64
+    let healthy = 0u64
+    let unhealthy = 0u64
+    for c in containers {
+        let st = dash_item_state(c)
+        let he = dash_item_health(c)
+        if st == "running" { running += 1 }
+        if st == "exited" { exited += 1 }
+        if st == "restarting" { restarting += 1 }
+        if he == "healthy" { healthy += 1 }
+        if he == "unhealthy" { unhealthy += 1 }
+    }
+    (running, exited, restarting, healthy, unhealthy)
+}
+
+priv fn dash_wrap_cells(value: str, width: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let clean = sanitize(value)
+    if clean.is_empty() {
+        out.push("")
+        return out
+    }
+    let w = std.num.max(width, 1)
+    let i = 0u64
+    while i < clean.len() {
+        let chunk = ""
+        let used = 0u64
+        while i < clean.len() {
+            let d = std.text.decode_char(clean, i)
+            let cw = char_cells(d.c)
+            if !chunk.is_empty() && used + cw > w {
+                break
+            }
+            std.text.push_scalar(mut chunk, d.c)
+            used += cw
+            i += d.len
+            if used >= w {
+                break
+            }
+        }
+        out.push(chunk)
+    }
+    out
+}
+
+priv fn dash_push_line(mut out: Vec<DashLine>, line: str, width: u64, cap: u64, role: DashRole) {
+    if out.len() < cap {
+        out.push(dash_line(truncate_cells(line, width), role))
+    }
+}
+
+priv fn dash_push_wrapped(
+    mut out: Vec<DashLine>,
+    prefix: str,
+    value: str,
+    width: u64,
+    cap: u64,
+    role: DashRole
+) {
+    let p = sanitize(prefix)
+    let pw = display_width(p)
+    let avail = if width > pw { width - pw } else { 1 }
+    let chunks = dash_wrap_cells(value, avail)
+    let i = 0u64
+    while i < chunks.len() && out.len() < cap {
+        let line = ""
+        if i == 0 {
+            line.push(p)
+        } else {
+            line.push(std.text.repeat(" ", std.num.min(pw, width)))
+        }
+        line.push(chunks[i])
+        out.push(dash_line(truncate_cells(line, width), role))
+        i += 1
+    }
+}

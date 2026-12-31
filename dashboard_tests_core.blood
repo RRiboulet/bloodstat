@@ -1,0 +1,556 @@
+/// Ownership: dashboard view, trend, filtering, control and palette tests.
+namespace main
+
+test "dashboard renders all six views responsively without wrapping" {
+    let live = dash_test_live()
+    let history = dash_test_history(live)
+    let views: Vec<View> = [
+        .Overview, .Processes, .Docker, .Network, .Storage, .System,
+    ]
+    for view in views {
+        for size in [(120u64, 30u64), (80u64, 24u64), (40u64, 16u64), (32u64, 12u64)] {
+            let state = NavigationState.new()
+            state.view = view
+            let lines = render_dashboard(
+                live,
+                history,
+                state,
+                dash_test_opts(.Ascii, size.0, size.1, 60_000_000_000)
+            )
+            dash_test_assert_frame(lines, size.0, size.1, true)
+        }
+    }
+
+    let state = NavigationState.new()
+    let overview = render_dashboard(
+        live,
+        history,
+        state,
+        dash_test_opts(.Ascii, 80, 24, 300_000_000_000)
+    )
+    let text = ""
+    for line in overview {
+        text.push(line)
+        text.push("\n")
+    }
+    assert text.contains("Host lab-host")
+    assert text.contains("CPU")
+    assert text.contains("Mem")
+    assert text.contains("Disk /")
+    assert text.contains("Net")
+    assert text.contains("Docker")
+    assert text.contains("DISK_USAGE_HIGH")
+    assert text.contains("CRIT")
+    assert text.contains("Attention: 2 finding")
+    assert text.contains("Top processes")
+
+    let wide = render_dashboard(
+        live,
+        history,
+        NavigationState.new(),
+        dash_test_opts(.Ascii, 120, 30, 300_000_000_000)
+    )
+    let wide_text = ""
+    for line in wide {
+        wide_text.push(line)
+        wide_text.push("\n")
+    }
+    assert wide_text.contains("|")
+    assert wide_text.contains("CPU")
+    assert wide_text.contains("Mem")
+    assert wide_text.contains("Containers")
+
+    let narrow = render_dashboard(
+        live,
+        history,
+        NavigationState.new(),
+        dash_test_opts(.Ascii, 40, 16, 300_000_000_000)
+    )
+    let narrow_text = ""
+    for line in narrow {
+        narrow_text.push(line)
+        narrow_text.push("\n")
+    }
+    assert narrow_text.contains("CPU")
+    assert narrow_text.contains("Mem")
+    assert narrow_text.contains("Disk /")
+    assert narrow_text.contains("Docker")
+    assert narrow_text.contains("Attention")
+}
+
+test "dashboard preserves trends partial windows and selected history window" {
+    let live = dash_test_live()
+    let history = LiveHistory.new(default_config())
+    let first = live.clone()
+    history.record(first)
+    let second = live.clone()
+    second.snapshot.captured_ns = 4_000_000_000
+    second.host.captured_ns = 4_000_000_000
+    second.network.captured_ns = 4_000_000_000
+    history.record(second)
+    // A missing sample makes a gap explicit in the history window.
+    history.cpu_percent.mark_missing("cpu:aggregate", 6_000_000_000)
+    live.snapshot.captured_ns = 6_000_000_000
+
+    let overview = render_dashboard(
+        live,
+        history,
+        NavigationState.new(),
+        dash_test_opts(.Ascii, 80, 24, 60_000_000_000)
+    )
+    let overview_text = ""
+    for line in overview {
+        overview_text.push(line)
+        overview_text.push("\n")
+    }
+    assert overview_text.contains("w 1m")
+    assert overview_text.contains("Trends")
+    assert overview_text.contains("partial")
+    assert overview_text.contains("gap")
+
+    let network = NavigationState.new()
+    network.view = .Network
+    let net_lines = render_dashboard(
+        live,
+        history,
+        network,
+        dash_test_opts(.Ascii, 100, 24, 900_000_000_000)
+    )
+    let net_text = ""
+    for line in net_lines {
+        net_text.push(line)
+        net_text.push("\n")
+    }
+    assert net_text.contains("w 15m")
+    assert net_text.contains("aggregate (excludes loopback)")
+    assert net_text.contains("eth0")
+    assert net_text.contains("trend")
+    assert net_text.contains("partial")
+
+    let system = NavigationState.new()
+    system.view = .System
+    let system_lines = render_dashboard(
+        live,
+        history,
+        system,
+        dash_test_opts(.Ascii, 120, 24, 300_000_000_000)
+    )
+    let system_text = ""
+    for line in system_lines {
+        system_text.push(line)
+        system_text.push("\n")
+    }
+    assert system_text.contains("w 5m")
+    assert system_text.contains("kernel 6.8.0")
+    assert system_text.contains("x86_64")
+    assert system_text.contains("Load 1m 1.50")
+    assert system_text.contains("cpu0")
+    assert system_text.contains("cpu1")
+    assert system_text.contains("Swap none")
+    assert system_text.contains("trend")
+}
+
+test "dashboard docker distinguishes prefixes states freshness and hostile text" {
+    let live = dash_test_live()
+    let history = dash_test_history(live)
+    let state = NavigationState.new()
+    state.view = .Docker
+    let lines = render_dashboard(
+        live,
+        history,
+        state,
+        dash_test_opts(.Ascii, 120, 24, 300_000_000_000)
+    )
+    let text = ""
+    for line in lines {
+        text.push(line)
+        text.push("\n")
+    }
+    assert text.contains("production-api-service-alpha-0001")
+    assert text.contains("production-api-service-alpha-0002")
+    assert text.contains("healthy")
+    assert text.contains("unhealthy")
+    assert text.contains("running")
+    assert text.contains("n/a")
+    assert text.contains("age")
+    assert display_width("production-api-service-alpha-0001") <= 120
+
+    // Two names with identical visible prefix/suffix get stable distinct tags.
+    let tricky: Vec<ContainerItem> = [
+        ContainerItem.new(ContainerFields {
+            id: "",
+            name: "abcdefghijkAAAA0123456789",
+            state: "running",
+            status: "Up 1 minute",
+        }),
+        ContainerItem.new(ContainerFields {
+            id: "",
+            name: "abcdefghijkBBBB0123456789",
+            state: "restarting",
+            status: "Restarting (1) 2 seconds ago",
+        }),
+    ]
+    let labels = dash_container_labels(tricky, 24)
+    assert labels.len() == 2
+    assert labels[0] != labels[1]
+    assert display_width(labels[0]) <= 24
+    assert display_width(labels[1]) <= 24
+
+    let empty_live = dash_test_live()
+    empty_live.snapshot.docker = DockerSource {
+        status: .Ok,
+        captured_ns: .Some(2_000_000_000),
+        containers: [],
+    }
+    let empty = render_dashboard(
+        empty_live,
+        history,
+        state,
+        dash_test_opts(.Ascii, 80, 24, 300_000_000_000)
+    )
+    let empty_text = ""
+    for line in empty {
+        empty_text.push(line)
+        empty_text.push("\n")
+    }
+    assert empty_text.contains("0 containers (successfully observed empty)")
+    assert !empty_text.contains("unavailable")
+
+    let disabled_live = dash_test_live()
+    disabled_live.snapshot.docker = DockerSource { status: .Disabled, captured_ns: .None, containers: [] }
+    let disabled = render_dashboard(
+        disabled_live,
+        history,
+        state,
+        dash_test_opts(.Ascii, 80, 24, 300_000_000_000)
+    )
+    let disabled_text = ""
+    for line in disabled {
+        disabled_text.push(line)
+        disabled_text.push("\n")
+    }
+    assert disabled_text.contains("disabled (docker=off)")
+
+    let unavailable_live = dash_test_live()
+    unavailable_live.snapshot.docker = DockerSource { status: .Unavailable, captured_ns: .None, containers: [] }
+    let unavailable = render_dashboard(
+        unavailable_live,
+        history,
+        state,
+        dash_test_opts(.Ascii, 80, 24, 300_000_000_000)
+    )
+    let unavailable_text = ""
+    for line in unavailable {
+        unavailable_text.push(line)
+        unavailable_text.push("\n")
+    }
+    assert unavailable_text.contains("unavailable")
+
+    let stale_live = dash_test_live()
+    stale_live.snapshot.docker.status = .Stale
+    stale_live.snapshot.docker.captured_ns = .Some(1_000_000_000)
+    let stale = render_dashboard(
+        stale_live,
+        history,
+        state,
+        dash_test_opts(.Ascii, 80, 24, 300_000_000_000)
+    )
+    let stale_text = ""
+    for line in stale {
+        stale_text.push(line)
+        stale_text.push("\n")
+    }
+    assert stale_text.contains("stale age 1.0s")
+    assert stale_text.contains("last successful sample")
+
+    let e = std.text.from_scalar(27)
+    let hostile: Vec<ContainerEntry> = [
+        ContainerEntry {
+            name: "bad${e}[31m${e}]0;title${std.text.from_scalar(7)}name",
+            status: "Up 1m ${e}[2J",
+        },
+    ]
+    let hostile_live = dash_test_live()
+    hostile_live.snapshot.docker = DockerSource {
+        status: .Ok,
+        captured_ns: .Some(2_000_000_000),
+        containers: hostile,
+    }
+    let hostile_lines = render_dashboard(
+        hostile_live,
+        history,
+        state,
+        dash_test_opts(.Ascii, 80, 24, 300_000_000_000)
+    )
+    for line in hostile_lines {
+        assert !line.contains(e)
+        assert display_width(line) <= 80
+    }
+}
+
+test "dashboard process view filters sorts selects and inspects by identity" {
+    let live = dash_test_live()
+    let history = dash_test_history(live)
+    let rows = dashboard_process_rows(live)
+    assert rows.len() == 2
+    assert rows[0].start_time_ticks == 777 && rows[0].user == .Some("ubuntu")
+
+    let state = NavigationState.new()
+    state.view = .Processes
+    state.process_filter = "data"
+    state.sort_key = .Rss
+    let lines = render_dashboard(
+        live,
+        history,
+        state,
+        dash_test_opts(.Ascii, 80, 24, 300_000_000_000)
+    )
+    let text = ""
+    for line in lines {
+        text.push(line)
+        text.push("\n")
+    }
+    assert text.contains("filter=\"data\"")
+    assert text.contains("database")
+    assert !text.contains("python3")
+    assert text.contains("sort rss")
+
+    let inspected = NavigationState.new()
+    inspected.view = .Processes
+    inspected.selected_process = .Some(ProcessIdentity { pid: 42, start_time_ticks: 777 })
+    inspected.inspected_process = .Some(ProcessIdentity { pid: 42, start_time_ticks: 777 })
+    let detail = render_dashboard(
+        live,
+        history,
+        inspected,
+        dash_test_opts(.Ascii, 80, 24, 300_000_000_000)
+    )
+    let detail_text = ""
+    for line in detail {
+        detail_text.push(line)
+        detail_text.push("\n")
+    }
+    assert detail_text.contains("Process 42")
+    assert detail_text.contains("python3")
+    assert detail_text.contains("start ticks 777")
+    assert detail_text.contains("ubuntu")
+    assert detail_text.contains("1.0GiB")
+    assert detail_text.contains("CPU trend")
+    assert detail_text.contains("RSS trend")
+    // Detail occupies the full screen rather than a side panel.
+    assert !detail_text.contains("Top processes")
+
+    // Same PID with a reused start time is a disappearance, never a retarget.
+    let reused = dash_test_live()
+    reused.processes = ProcessMetrics {
+        captured_ns: .Some(2_000_000_000),
+        status: .Ok,
+        reason: .None,
+        records: [
+            ProcessRecord {
+                pid: 42,
+                start_time_ticks: 999,
+                name: "replacement",
+                uid: .Some(1000),
+                user: .Some("ubuntu"),
+                rss_bytes: .Some(4096),
+                cpu_percent: .Some(1.0),
+            },
+        ],
+    }
+    reused.snapshot.processes = ProcessSource {
+        status: .Ok,
+        captured_ns: .Some(2_000_000_000),
+        entries: [],
+    }
+    let gone = render_dashboard(
+        reused,
+        history,
+        inspected,
+        dash_test_opts(.Ascii, 80, 24, 300_000_000_000)
+    )
+    let gone_text = ""
+    for line in gone {
+        gone_text.push(line)
+        gone_text.push("\n")
+    }
+    assert gone_text.contains("no longer present")
+    assert !gone_text.contains("replacement")
+}
+
+test "dashboard network storage system fields and source states are explicit" {
+    let live = dash_test_live()
+    let history = dash_test_history(live)
+    let network_state = NavigationState.new()
+    network_state.view = .Network
+    let net = render_dashboard(
+        live,
+        history,
+        network_state,
+        dash_test_opts(.Ascii, 100, 24, 300_000_000_000)
+    )
+    let net_text = ""
+    for line in net {
+        net_text.push(line)
+        net_text.push("\n")
+    }
+    assert net_text.contains("Network aggregate (excludes loopback)")
+    assert net_text.contains("2.0KiB/s")
+    assert net_text.contains("eth0")
+    assert net_text.contains("(loopback)")
+    assert net_text.contains("w 5m")
+
+    let storage_state = NavigationState.new()
+    storage_state.view = .Storage
+    let storage = render_dashboard(
+        live,
+        history,
+        storage_state,
+        dash_test_opts(.Ascii, 100, 24, 300_000_000_000)
+    )
+    let storage_text = ""
+    for line in storage {
+        storage_text.push(line)
+        storage_text.push("\n")
+    }
+    assert storage_text.contains("Mounts (2)")
+    assert storage_text.contains("/data")
+    assert storage_text.contains("90.0%")
+    assert storage_text.contains("WARN")
+    assert storage_text.contains("sda")
+    assert storage_text.contains("2.0KiB/s")
+    assert storage_text.contains("1.0KiB/s")
+    assert storage_text.contains("root pressure trend")
+
+    // Missing mount source and unavailable devices are explicit, not empty.
+    let unavailable = dash_test_live()
+    unavailable.storage.mounts_status = .Unavailable
+    unavailable.storage.mounts = []
+    unavailable.storage.devices_status = .Unavailable
+    unavailable.storage.devices = []
+    unavailable.storage.mounts_reason = .Some("df_failed")
+    let missing = render_dashboard(
+        unavailable,
+        history,
+        storage_state,
+        dash_test_opts(.Ascii, 80, 24, 300_000_000_000)
+    )
+    let missing_text = ""
+    for line in missing {
+        missing_text.push(line)
+        missing_text.push("\n")
+    }
+    assert missing_text.contains("unavailable")
+    assert missing_text.contains("df_failed")
+
+    let system_state = NavigationState.new()
+    system_state.view = .System
+    let system = render_dashboard(
+        live,
+        history,
+        system_state,
+        dash_test_opts(.Ascii, 80, 24, 300_000_000_000)
+    )
+    let system_text = ""
+    for line in system {
+        system_text.push(line)
+        system_text.push("\n")
+    }
+    assert system_text.contains("lab-host")
+    assert system_text.contains("6.8.0")
+    assert system_text.contains("x86_64")
+    assert system_text.contains("up 1h 2m 5s")
+    assert system_text.contains("Load 1m 1.50  5m 1.00  15m 0.50")
+    assert system_text.contains("cpu0")
+    assert system_text.contains("88.0%")
+    assert system_text.contains("Swap none")
+    assert system_text.contains("RAM 75.0%")
+}
+
+test "dashboard controls help pause search and palettes remain readable" {
+    let live = dash_test_live()
+    let history = dash_test_history(live)
+    let state = NavigationState.new()
+    state.paused = true
+    state.search_mode = true
+    state.search_buffer = "db"
+    let lines = render_dashboard(
+        live,
+        history,
+        state,
+        dash_test_opts(.Ascii, 80, 24, 300_000_000_000)
+    )
+    let text = ""
+    for line in lines {
+        text.push(line)
+        text.push("\n")
+    }
+    assert text.contains("PAUSED")
+    assert text.contains("/db_")
+    assert text.contains("Enter accept")
+    assert text.contains("Esc cancel")
+
+    let help = NavigationState.new()
+    help.help_visible = true
+    help.view = .Processes
+    let help_lines = render_dashboard(
+        live,
+        history,
+        help,
+        dash_test_opts(.Ascii, 40, 16, 300_000_000_000)
+    )
+    let help_text = ""
+    for line in help_lines {
+        help_text.push(line)
+        help_text.push("\n")
+    }
+    assert help_text.contains("Help - Processes")
+    assert help_text.contains("Enter")
+    assert help_text.contains("1-6")
+
+    let truecolor = render_dashboard(
+        live,
+        history,
+        NavigationState.new(),
+        dash_test_opts(.TrueColor, 80, 24, 300_000_000_000)
+    )
+    let tc_text = ""
+    for line in truecolor {
+        tc_text.push(line)
+        tc_text.push("\n")
+    }
+    assert tc_text.contains("38;2;220;31;58")
+    assert tc_text.contains("CRIT")
+    assert tc_text.contains("WARN")
+
+    let mono = render_dashboard(
+        live,
+        history,
+        NavigationState.new(),
+        dash_test_opts(.Mono, 80, 24, 300_000_000_000)
+    )
+    let mono_text = ""
+    for line in mono {
+        mono_text.push(line)
+        mono_text.push("\n")
+    }
+    assert !mono_text.contains("38;")
+    assert mono_text.contains("CRIT")
+    assert mono_text.contains("WARN")
+
+    // Height-only changes reduce rows but keep header and navigation footer.
+    for height in [24u64, 16, 12, 6, 3, 2, 1] {
+        let frame = render_dashboard(
+            live,
+            history,
+            NavigationState.new(),
+            dash_test_opts(.Ascii, 80, height, 300_000_000_000)
+        )
+        dash_test_assert_frame(frame, 80, height, true)
+        if height >= 2 {
+            assert frame.len() == height || frame.len() > 0
+            let footer = frame[frame.len() - 1]
+            assert footer.contains("1-6")
+        }
+    }
+}

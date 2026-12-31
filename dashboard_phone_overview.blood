@@ -1,0 +1,563 @@
+/// Ownership: phone Overview warning mapping, resource rows and composition.
+namespace main
+
+priv fn dash_phone_severity_word(d: Diagnostic) -> str {
+    match d.severity {
+        .Critical => "Critical",
+        .Warning => "Warning",
+        .Info => "Info",
+    }
+}
+
+priv fn dash_phone_collector_source(resource: str) -> str {
+    let clean = sanitize(resource)
+    if clean.starts_with("collector:") && clean.len() > 10 {
+        return clean[10..clean.len()].clone()
+    }
+    clean
+}
+
+priv fn dash_phone_collector_name(resource: str) -> str {
+    let src = dash_phone_collector_source(resource)
+    if src == "cpu" || src == "cpu:aggregate" { return "CPU" }
+    if src == "memory" || src == "memory:available" { return "Memory" }
+    if src == "disk" || src == "disk:/" { return "Disk" }
+    if src == "processes" || src == "process" { return "Processes" }
+    if src == "docker" { return "Docker" }
+    if src == "storage" || src == "storage:devices" || src == "storage:mounts" { return "Storage" }
+    if src == "network" || src == "network:aggregate" || src == "network:interfaces" { return "Network" }
+    if src == "load" || src == "load:1m" { return "Load" }
+    if src == "host" || src == "system" { return "System" }
+    "Collector"
+}
+
+priv fn dash_phone_collector_path(resource: str) -> str {
+    let src = dash_phone_collector_source(resource)
+    if src == "cpu" || src == "cpu:aggregate" || src == "memory" || src == "memory:available" ||
+        src == "load" || src == "load:1m" || src == "host" || src == "system" {
+        return "6 System"
+    }
+    if src == "disk" || src == "disk:/" || src == "storage" || src == "storage:devices" ||
+        src == "storage:mounts" {
+        return "5 Storage"
+    }
+    if src == "processes" || src == "process" { return "2 Processes" }
+    if src == "docker" { return "3 Docker" }
+    if src == "network" || src == "network:aggregate" || src == "network:interfaces" { return "4 Network" }
+    ""
+}
+
+priv fn dash_phone_finding_resource(code: RuleCode, resource: str) -> str {
+    let clean = sanitize(resource)
+    if clean.starts_with("container:") {
+        if clean.len() <= 10 { return "Container" }
+        let payload = clean[10..clean.len()].clone()
+        if payload.trim().is_empty() { return "Container" }
+        return prefix_cells(payload, 12)
+    }
+    if clean.starts_with("collector:") { return dash_phone_collector_name(clean) }
+    if clean == "disk:/" { return "Disk" }
+    if clean == "cpu:aggregate" { return "CPU" }
+    if clean == "memory:available" { return "Memory" }
+    if clean == "docker" { return "Docker" }
+    if clean == "storage:devices" || clean == "storage:mounts" { return "Storage" }
+    if clean == "load:1m" { return "Load" }
+    if clean == "network:aggregate" || clean == "network:interfaces" { return "Network" }
+    if clean == "processes" { return "Processes" }
+    if clean.is_empty() { return "resource" }
+    if code == .CollectorFailure { return dash_phone_collector_name(clean) }
+    clean
+}
+
+priv fn dash_phone_finding_reason(code: RuleCode) -> str {
+    match code {
+        .DiskUsageHigh => "full",
+        .CpuUsageHigh => "high",
+        .MemoryAvailableLow => "low",
+        .LoadPerCoreHigh => "high",
+        .ContainerUnhealthy => "unhealthy",
+        .ContainerRestartLoop => "restarting",
+        .CollectorFailure => "failing",
+    }
+}
+
+priv fn dash_phone_finding_path(code: RuleCode, resource: str) -> str {
+    match code {
+        .DiskUsageHigh => "5 Storage",
+        .CpuUsageHigh => "2 Processes",
+        .MemoryAvailableLow => "6 System",
+        .LoadPerCoreHigh => "6 System",
+        .ContainerUnhealthy => "3 Docker",
+        .ContainerRestartLoop => "3 Docker",
+        .CollectorFailure => dash_phone_collector_path(resource),
+    }
+}
+
+priv fn dash_phone_warning(diags: Vec<Diagnostic>, palette: Palette, width: u64) -> Option<DashLine> {
+    if diags.is_empty() {
+        return .None
+    }
+    // D1 priority: critical before warning, then stable resource id and rule rank.
+    let sorted: Vec<Diagnostic> = diags.clone()
+    sorted.sort_by { a, b =>
+        match a.severity.rank().cmp(b.severity.rank()) {
+            .Equal => match a.resource.cmp(b.resource) {
+                .Equal => a.code.rank().cmp(b.code.rank()),
+                o => o,
+            },
+            o => o,
+        }
+    }
+    let top = sorted[0]
+    let sev = dash_phone_severity_word(top)
+    let res = dash_phone_finding_resource(top.code, top.resource)
+    let unit = dash_attention_unit(top.unit)
+    let value = "${dash_fmt_value(top.observed_value)}${unit}"
+    let limit = "${dash_phone_num_trim(top.threshold)}${unit}"
+    let reason = dash_phone_finding_reason(top.code)
+    let path = dash_phone_finding_path(top.code, top.resource)
+    let sep = dash_phone_sep(palette)
+    let stale_age = if top.fresh {
+        ""
+    } else {
+        match top.age_ns {
+            .Some(age) => "${sep}stale ${dash_fmt_ns_short(age)}",
+            .None => "${sep}stale",
+        }
+    }
+    let stale_plain = if top.fresh { "" } else { "${sep}stale" }
+    let compact_stale_age = if top.fresh {
+        ""
+    } else {
+        match top.age_ns {
+            .Some(age) => " stale ${dash_fmt_ns_short(age)}",
+            .None => " stale",
+        }
+    }
+    let compact_stale = if top.fresh { "" } else { " stale" }
+    let dash_sep = dash_phone_dash_sep(palette)
+    let path_suffix = if path.is_empty() { "" } else { "${dash_sep}${path}" }
+    let is_container = top.code == .ContainerUnhealthy || top.code == .ContainerRestartLoop
+    let res_label = if is_container { "Container ${res}" } else { res.clone() }
+    let head = "${sev}: ${res_label} ${value} ${reason}"
+    let bare = "${sev}: ${res_label} ${value}"
+    let core = "${sev}: ${res_label} ${reason}"
+    let short_core = "${sev}: ${res} ${reason}"
+    let candidates: Vec<str> = if is_container {
+        [
+            "${head} (limit ${limit})${path_suffix}${stale_age}",
+            "${head}${path_suffix}${stale_age}",
+            "${core}${path_suffix}${stale_age}",
+            "${short_core}${path_suffix}${stale_age}",
+            "${short_core}${stale_age}",
+            "${short_core}${path_suffix}${stale_plain}",
+            "${short_core}${stale_plain}",
+            "${short_core}${compact_stale_age}",
+            "${short_core}${compact_stale}",
+        ]
+    } else {
+        [
+            "${head} (limit ${limit})${path_suffix}${stale_age}",
+            "${head}${path_suffix}${stale_age}",
+            "${bare}${path_suffix}${stale_age}",
+            "${head}${stale_age}",
+            "${bare}${stale_age}",
+            "${bare}${stale_plain}",
+        ]
+    }
+    for cand in candidates {
+        if display_width(cand) <= width {
+            return .Some(dash_line(cand.clone(), dash_attention_role(top)))
+        }
+    }
+    .Some(dash_line(truncate_cells(candidates[0].clone(), width), dash_attention_role(top)))
+}
+
+priv fn dash_phone_simple_row(marker: str, label: str, text: str, width: u64) -> str {
+    truncate_cells("${marker}${dash_cell(label, 7)} ${text}", width)
+}
+
+priv fn dash_phone_pick_row(marker: str, label: str, candidates: Vec<str>, width: u64) -> str {
+    for cand in candidates {
+        let raw = "${marker}${dash_cell(label, 7)} ${cand}"
+        if display_width(raw) <= width {
+            return raw
+        }
+    }
+    truncate_cells("${marker}${dash_cell(label, 7)} ${candidates[0]}", width)
+}
+
+priv fn dash_phone_metric_row(
+    marker: str,
+    label: str,
+    pct: Option<f64>,
+    bar_width: u64,
+    details: str,
+    palette: Palette,
+    width: u64
+) -> str {
+    let .Some(v) = pct else {
+        return dash_phone_simple_row(marker, label, "n/a", width)
+    }
+    let p = dash_fmt_pct(.Some(v))
+    let bar = dash_bar_plain(v, bar_width, palette)
+    let p_cell = dash_pad_right(p, 5)
+    let fixed_w = 1 + 7 + 1 + display_width(p_cell) + 1 + display_width(bar)
+    let detail_w = if width > fixed_w + 1 { width - fixed_w - 1 } else { 0u64 }
+    if detail_w > 0 && !details.is_empty() {
+        let detail = truncate_cells(details, detail_w)
+        return truncate_cells("${marker}${dash_cell(label, 7)} ${p_cell} ${bar} ${detail}", width)
+    }
+    truncate_cells("${marker}${dash_cell(label, 7)} ${p_cell} ${bar}", width)
+}
+
+priv fn dash_phone_cpu_row(
+    live: LiveSnapshot,
+    history: LiveHistory,
+    state: NavigationState,
+    opts: DashboardOpts,
+    view_ns: u64,
+    width: u64
+) -> DashLine {
+    let snap = live.snapshot
+    let status = snap.cpu.status
+    let usable = status == .Ok || status == .Stale
+    let pct: Option<f64> = if usable { snap.cpu.usage_percent } else { .None }
+    let sev: Severity = match pct {
+        .Some(v) => dash_sev_high(v, opts.thresholds.cpu_warning, opts.thresholds.cpu_critical),
+        .None => .Ok,
+    }
+    let marker = dash_focus_mark(state, 0)
+    let role = dash_role_for_metric(state, 0, status, sev, pct is .None)
+    if status == .Stale {
+        let ph = dash_phone_phase(status, snap.cpu.captured_ns, snap.captured_ns)
+        let text = match pct {
+            .Some(v) => "${ph}${dash_phone_sep(opts.palette)}last ${dash_fmt_pct(.Some(v))}",
+            .None => ph.clone(),
+        }
+        return dash_line(dash_phone_simple_row(marker, "CPU", text, width), role)
+    }
+    if status != .Ok {
+        let ph = dash_phone_phase(status, snap.cpu.captured_ns, snap.captured_ns)
+        return dash_line(dash_phone_simple_row(marker, "CPU", ph, width), .Muted)
+    }
+    let .Some(v) = pct else {
+        return dash_line(dash_phone_simple_row(marker, "CPU", "n/a", width), role)
+    }
+    let bar = dash_bar_plain(v, dash_phone_bar_width(width), opts.palette)
+    let p = dash_fmt_pct(.Some(v))
+    let p_cell = dash_pad_right(p, 5)
+    let fixed_w = 1 + 7 + 1 + display_width(p_cell) + 1 + display_width(bar)
+    let spark_w = 8u64
+    if width >= fixed_w + 1 + spark_w {
+        let window = history.cpu_percent.window("cpu:aggregate", snap.captured_ns, view_ns)
+        let spark = dash_sparkline(window, spark_w, opts.palette, .Some(100.0))
+        return dash_line(
+            truncate_cells("${marker}${dash_cell("CPU", 7)} ${p_cell} ${bar} ${spark}", width),
+            role
+        )
+    }
+    dash_line(truncate_cells("${marker}${dash_cell("CPU", 7)} ${p_cell} ${bar}", width), role)
+}
+
+priv fn dash_phone_memory_row(
+    live: LiveSnapshot,
+    state: NavigationState,
+    opts: DashboardOpts,
+    width: u64
+) -> DashLine {
+    let m = live.snapshot.memory
+    let now = live.snapshot.captured_ns
+    let usable = m.status == .Ok || m.status == .Stale
+    let avail_pct: Option<f64> = if usable { host_memory_available_percent(live.host) } else { .None }
+    let used_pct: Option<f64> = if usable { memory_used_percent(m) } else { .None }
+    let sev: Severity = match avail_pct {
+        .Some(v) => dash_sev_low(
+            v,
+            opts.thresholds.memory_available_warning,
+            opts.thresholds.memory_available_critical
+        ),
+        .None => .Ok,
+    }
+    let marker = dash_focus_mark(state, 1)
+    let role = dash_role_for_metric(state, 1, m.status, sev, used_pct is .None)
+    if m.status == .Stale {
+        let ph = dash_phone_phase(m.status, m.captured_ns, now)
+        let text = match used_pct {
+            .Some(v) => "${ph}${dash_phone_sep(opts.palette)}last ${dash_fmt_pct(.Some(v))}",
+            .None => ph.clone(),
+        }
+        return dash_line(dash_phone_simple_row(marker, "Memory", text, width), role)
+    }
+    if m.status != .Ok {
+        let ph = dash_phone_phase(m.status, m.captured_ns, now)
+        return dash_line(dash_phone_simple_row(marker, "Memory", ph, width), .Muted)
+    }
+    let details = match (memory_used_bytes(m), m.total_bytes) {
+        (.Some(used), .Some(total)) => dash_phone_used_total(used, total),
+        (.Some(used), .None) => dash_fmt_bytes(used),
+        _ => "n/a",
+    }
+    let line = dash_phone_metric_row(
+        marker,
+        "Memory",
+        used_pct,
+        dash_phone_bar_width(width),
+        details,
+        opts.palette,
+        width
+    )
+    dash_line(line, role)
+}
+
+priv fn dash_phone_disk_row(
+    live: LiveSnapshot,
+    state: NavigationState,
+    opts: DashboardOpts,
+    width: u64
+) -> DashLine {
+    let d = live.snapshot.root
+    let now = live.snapshot.captured_ns
+    let usable = d.status == .Ok || d.status == .Stale
+    let disk_pct: Option<f64> = if usable { disk_used_percent(d) } else { .None }
+    let sev: Severity = match disk_pct {
+        .Some(v) => dash_sev_high(v, opts.thresholds.disk_warning, opts.thresholds.disk_critical),
+        .None => .Ok,
+    }
+    let marker = dash_focus_mark(state, 2)
+    let role = dash_role_for_metric(state, 2, d.status, sev, disk_pct is .None)
+    if d.status == .Stale {
+        let ph = dash_phone_phase(d.status, d.captured_ns, now)
+        let text = match disk_pct {
+            .Some(v) => "${ph}${dash_phone_sep(opts.palette)}last ${dash_fmt_pct(.Some(v))}",
+            .None => ph.clone(),
+        }
+        return dash_line(dash_phone_simple_row(marker, "Disk /", text, width), role)
+    }
+    if d.status != .Ok {
+        let ph = dash_phone_phase(d.status, d.captured_ns, now)
+        return dash_line(dash_phone_simple_row(marker, "Disk /", ph, width), .Muted)
+    }
+    let details = match (d.used_bytes, d.total_bytes) {
+        (.Some(used), .Some(total)) => dash_phone_used_total(used, total),
+        (.Some(used), .None) => match d.available_bytes {
+            .Some(avail) => dash_phone_used_total(used, used + avail),
+            .None => dash_fmt_bytes(used),
+        },
+        _ => "n/a",
+    }
+    let line = dash_phone_metric_row(
+        marker,
+        "Disk /",
+        disk_pct,
+        dash_phone_bar_width(width),
+        details,
+        opts.palette,
+        width
+    )
+    dash_line(line, role)
+}
+
+priv fn dash_phone_network_row(live: LiveSnapshot, state: NavigationState, palette: Palette, width: u64) -> DashLine {
+    let n = live.network
+    let marker = dash_focus_mark(state, 3)
+    let missing = n.aggregate_rx_bytes_per_second is .None && n.aggregate_tx_bytes_per_second is .None
+    if missing {
+        return dash_line(dash_phone_simple_row(marker, "Network", "unavailable", width), .Muted)
+    }
+    let text = "${dash_phone_down(palette)} ${dash_phone_rate(n.aggregate_rx_bytes_per_second)}  ${dash_phone_up(palette)} ${dash_phone_rate(n.aggregate_tx_bytes_per_second)}"
+    let role: DashRole = if state.focus == 3 { .Focus } else { .Plain }
+    dash_line(dash_phone_simple_row(marker, "Network", text, width), role)
+}
+
+priv fn dash_phone_docker_counts(containers: Vec<ContainerItem>) -> (u64, u64, u64) {
+    let running = 0u64
+    let stopped = 0u64
+    let other = 0u64
+    for c in containers {
+        let st = dash_item_state(c)
+        if st == "running" {
+            running += 1
+        } else if st == "exited" {
+            stopped += 1
+        } else {
+            other += 1
+        }
+    }
+    (running, stopped, other)
+}
+
+priv fn dash_phone_docker_row(
+    live: LiveSnapshot,
+    containers: Vec<ContainerItem>,
+    state: NavigationState,
+    palette: Palette,
+    width: u64
+) -> DashLine {
+    let d = live.snapshot.docker
+    let now = live.snapshot.captured_ns
+    let marker = dash_focus_mark(state, 4)
+    let role: DashRole = if d.status == .Stale {
+        .Stale
+    } else if d.status != .Ok {
+        .Muted
+    } else if state.focus == 4 {
+        .Focus
+    } else {
+        .Plain
+    }
+    if d.status == .Disabled {
+        return dash_line(dash_phone_simple_row(marker, "Docker", "disabled", width), .Muted)
+    }
+    if d.status == .Collecting {
+        return dash_line(dash_phone_simple_row(marker, "Docker", "collecting", width), .Muted)
+    }
+    if d.status == .Unavailable {
+        return dash_line(dash_phone_simple_row(marker, "Docker", "unavailable", width), .Muted)
+    }
+    let (running, stopped, other) = dash_phone_docker_counts(containers)
+    let sep = dash_phone_sep(palette)
+    let other_dot = if other > 0 { "${sep}${other} other" } else { "" }
+    let other_comma = if other > 0 { ", ${other} other" } else { "" }
+    let candidates: Vec<str> = []
+    if d.status == .Stale {
+        let ph = dash_phone_phase(d.status, d.captured_ns, now)
+        candidates.push("${ph}${sep}last ${running} running, ${stopped} stopped${other_comma}")
+        candidates.push("${ph}${sep}${running} running, ${stopped} stopped${other_comma}")
+        candidates.push("${ph}${sep}last ${running} run, ${stopped} stop${other_comma}")
+        candidates.push("${ph}${sep}${running} run, ${stopped} stop${other_comma}")
+        candidates.push(ph)
+    } else {
+        candidates.push("${running} running${sep}${stopped} stopped${other_dot}")
+        candidates.push("${running} running, ${stopped} stopped${other_comma}")
+        candidates.push("${running} run, ${stopped} stop${other_comma}")
+        candidates.push("${running} run${sep}${stopped} stop")
+    }
+    dash_line(dash_phone_pick_row(marker, "Docker", candidates, width), role)
+}
+
+priv fn dash_phone_process_block(
+    live: LiveSnapshot,
+    state: NavigationState,
+    width: u64
+) -> Vec<DashLine> {
+    let out: Vec<DashLine> = []
+    let procs_snap = live.snapshot.processes
+    let status = procs_snap.status
+    let now = live.snapshot.captured_ns
+    let cpu_w = 7u64
+    let mem_w = 10u64
+    let name_w = if width > cpu_w + mem_w + 2 { width - cpu_w - mem_w - 2 } else { 8u64 }
+    let heading_text = if status == .Ok {
+        "Top processes"
+    } else {
+        let ph = dash_phone_phase(status, procs_snap.captured_ns, now)
+        let full = "Top processes ${ph}"
+        if display_width(full) <= name_w {
+            full
+        } else {
+            let short = "Top procs ${ph}"
+            if display_width(short) <= name_w {
+                short
+            } else {
+                "Top processes"
+            }
+        }
+    }
+    let heading = "${dash_cell(heading_text, name_w)} ${dash_pad_left("CPU", cpu_w)} ${dash_pad_left("MEM", mem_w)}"
+    let heading_role: DashRole = if status == .Stale {
+        .Stale
+    } else if status != .Ok {
+        .Muted
+    } else {
+        .Heading
+    }
+    out.push(dash_line(truncate_cells(heading, width), heading_role))
+    let usable = status == .Ok || status == .Stale
+    let vis: Vec<ProcessItem> = if usable {
+        NavigationState.new().visible_processes(dashboard_process_rows(live))
+    } else {
+        []
+    }
+    let i = 0u64
+    while i < 4 {
+        if status == .Ok && vis.is_empty() && i == 0 {
+            out.push(dash_line(truncate_cells("  (none)", width), .Plain))
+        } else if usable && i < vis.len() {
+            let item = vis[i]
+            let name = short_name(item.name, name_w)
+            let cpu = dash_fmt_pct(item.cpu_percent)
+            let mem = match item.rss_bytes {
+                .Some(v) => dash_phone_mem(v),
+                .None => "n/a",
+            }
+            let line = "${dash_cell(name, name_w)} ${dash_pad_left(cpu, cpu_w)} ${dash_pad_left(mem, mem_w)}"
+            let selected = state.selected_process is .Some(id) && id == item.identity()
+            let role: DashRole = if selected { .Selected } else { .Plain }
+            out.push(dash_line(truncate_cells(line, width), role))
+        } else {
+            out.push(dash_blank())
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn dash_render_overview_phone(
+    live: LiveSnapshot,
+    history: LiveHistory,
+    state: NavigationState,
+    opts: DashboardOpts,
+    containers: Vec<ContainerItem>,
+    view_ns: u64,
+    width: u64,
+    content_cap: u64
+) -> Vec<DashLine> {
+    let out: Vec<DashLine> = []
+    if content_cap == 0 {
+        return out
+    }
+    let target = if content_cap > 1 { content_cap - 1 } else { content_cap }
+    let warning_line = match dash_phone_warning(live.diagnostics.diagnostics.clone(), opts.palette, width) {
+        .Some(w) => w,
+        .None => dash_blank(),
+    }
+    let cpu_line = dash_phone_cpu_row(live, history, state, opts, view_ns, width)
+    let mem_line = dash_phone_memory_row(live, state, opts, width)
+    let disk_line = dash_phone_disk_row(live, state, opts, width)
+    let net_line = dash_phone_network_row(live, state, opts.palette, width)
+    let docker_line = dash_phone_docker_row(live, containers, state, opts.palette, width)
+    let rule_line = dash_phone_rule(width, opts.palette)
+    let proc_lines = dash_phone_process_block(live, state, width)
+
+    let core_len = 13u64
+    let extra = if target > core_len { target - core_len } else { 0u64 }
+    let b_top = if extra >= 1 { 1u64 } else { 0u64 }
+    let rem1 = extra - b_top
+    let b_disk = if rem1 >= 1 { 1u64 } else { 0u64 }
+    let rem2 = rem1 - b_disk
+    let b_docker = if rem2 >= 1 { 1u64 } else { 0u64 }
+    let rem3 = rem2 - b_docker
+    let b_bottom = rem3
+
+    if b_top > 0 { out.push(dash_blank()) }
+    out.push(warning_line.clone())
+    out.push(cpu_line.clone())
+    out.push(mem_line.clone())
+    out.push(disk_line.clone())
+    if b_disk > 0 { out.push(dash_blank()) }
+    out.push(net_line.clone())
+    out.push(docker_line.clone())
+    if b_docker > 0 { out.push(dash_blank()) }
+    out.push(rule_line.clone())
+    for line in proc_lines {
+        out.push(line.clone())
+    }
+    let bi = 0u64
+    while bi < b_bottom {
+        out.push(dash_blank())
+        bi += 1
+    }
+    out.push(rule_line.clone())
+    out
+}
