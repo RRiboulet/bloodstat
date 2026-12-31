@@ -1,0 +1,436 @@
+/// Ownership: container health and restart diagnostic rules plus identity helpers.
+namespace main
+
+priv fn parse_health_status(status: str) -> ContainerHealth {
+    if status.contains("(unhealthy)") {
+        return .Unhealthy
+    }
+    if status.contains("(healthy)") {
+        return .Healthy
+    }
+    if status.contains("(health: starting)") {
+        return .Starting
+    }
+    ContainerHealth.None
+}
+
+priv fn container_resource(obs: ContainerInput) -> str {
+    let out = "container:"
+    if obs.id.len() > 0 {
+        out.push(obs.id)
+    } else {
+        out.push(obs.name)
+    }
+    out
+}
+
+priv fn vec_has_name(items: Vec<str>, name: str) -> bool {
+    for item in items {
+        if item == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn earliest_restart(events: Vec<u64>) -> u64 {
+    if events.len() == 0 {
+        return 0
+    }
+    let best = events[0]
+    for e in events {
+        if e < best {
+            best = e
+        }
+    }
+    best
+}
+
+priv fn evaluate_container_health(
+    mut rules: Map<str, RuleState>,
+    mut diagnostics: Vec<Diagnostic>,
+    mut coverage: Vec<CoverageEntry>,
+    obs: ContainerInput,
+    now_ns: u64,
+    max_age_ns: u64
+) {
+    let code = RuleCode.ContainerUnhealthy
+    let resource = container_resource(obs)
+    if !source_is_fresh(obs.status, obs.captured_ns, now_ns, max_age_ns) {
+        let status = rule_status_from_source(obs.status, obs.captured_ns, now_ns, max_age_ns)
+        let reason = reason_from_source(obs.status, obs.captured_ns, now_ns, max_age_ns)
+        let st = take_rule(mut rules, code, resource)
+        if !st.active_warning {
+            st.warning_since_ns = .None
+        }
+        if !st.active_critical {
+            st.critical_since_ns = .None
+        }
+        st.recovery_warning = 0
+        st.recovery_critical = 0
+        if st.active_critical {
+            push_stale_diagnostic(mut diagnostics, code, resource, .Critical, st, now_ns)
+        } else if st.active_warning {
+            push_stale_diagnostic(mut diagnostics, code, resource, .Warning, st, now_ns)
+        }
+        push_coverage(mut coverage, code, resource, status, false, st.last_observed_window_ns, UNHEALTHY_PERSISTENT_NS, reason)
+        put_rule(mut rules, code, resource, move st)
+        return
+    }
+
+    let t = obs.captured_ns ?? now_ns
+    let st = take_rule(mut rules, code, resource)
+    if obs.health == .Unhealthy {
+        st.recovery_warning = 0
+        st.recovery_critical = 0
+        if !st.active_warning {
+            st.active_warning = true
+            st.warning_since_ns = .Some(t)
+            if !st.first_observed_set {
+                st.first_observed_ns = t
+                st.first_observed_set = true
+            }
+        }
+        if st.critical_since_ns is .None {
+            st.critical_since_ns = .Some(if st.first_observed_set { st.first_observed_ns } else { t })
+        }
+        let since = st.critical_since_ns ?? t
+        if !st.active_critical && elapsed_since(t, since) >= UNHEALTHY_PERSISTENT_NS {
+            st.active_critical = true
+        }
+        if !st.first_observed_set {
+            st.first_observed_ns = t
+            st.first_observed_set = true
+        }
+    } else if obs.health == .Healthy || obs.health == ContainerHealth.None {
+        if st.active_warning || st.active_critical {
+            st.recovery_warning += 1
+            st.recovery_critical += 1
+            if st.recovery_warning >= RECOVERY_SAMPLES {
+                st.active_warning = false
+                st.warning_since_ns = .None
+                st.recovery_warning = 0
+            }
+            if st.recovery_critical >= RECOVERY_SAMPLES {
+                st.active_critical = false
+                st.critical_since_ns = .None
+                st.recovery_critical = 0
+            }
+            if !st.active_warning && !st.active_critical {
+                st.first_observed_set = false
+            }
+        } else {
+            st.recovery_warning = 0
+            st.recovery_critical = 0
+            st.warning_since_ns = .None
+            st.critical_since_ns = .None
+        }
+    } else if obs.health == .Starting {
+        // Starting is not explicitly unhealthy, but it does not prove recovery.
+        if !st.active_warning && !st.active_critical {
+            st.warning_since_ns = .None
+            st.critical_since_ns = .None
+        }
+        push_coverage(mut coverage, code, resource, .Waiting, true, 0, UNHEALTHY_PERSISTENT_NS, "health_starting")
+        put_rule(mut rules, code, resource, move st)
+        return
+    } else {
+        // Unknown health data cannot trigger or prove recovery.
+        st.recovery_warning = 0
+        st.recovery_critical = 0
+        if st.active_critical {
+            push_stale_diagnostic(mut diagnostics, code, resource, .Critical, st, now_ns)
+        } else if st.active_warning {
+            push_stale_diagnostic(mut diagnostics, code, resource, .Warning, st, now_ns)
+        }
+        push_coverage(mut coverage, code, resource, .Unavailable, false, 0, UNHEALTHY_PERSISTENT_NS, "health_unavailable")
+        put_rule(mut rules, code, resource, move st)
+        return
+    }
+
+    st.last_fresh_at_ns = t
+    if st.active_critical {
+        let since = st.critical_since_ns ?? t
+        let elapsed = elapsed_since(t, since)
+        let first_observed = if st.first_observed_set { st.first_observed_ns } else { t }
+        let seconds = elapsed.to_f64() / 1_000_000_000.0
+        st.last_value = seconds
+        st.last_threshold = UNHEALTHY_PERSISTENT_NS.to_f64() / 1_000_000_000.0
+        st.last_unit = "seconds"
+        st.last_window_ns = UNHEALTHY_PERSISTENT_NS
+        st.last_observed_window_ns = elapsed
+        st.last_observed_at_ns = t
+        st.last_state_detail = "unhealthy"
+        diagnostics.push(Diagnostic {
+            code: code,
+            severity: .Critical,
+            resource: resource.clone(),
+            observed_value: seconds,
+            threshold: UNHEALTHY_PERSISTENT_NS.to_f64() / 1_000_000_000.0,
+            unit: "seconds",
+            window_ns: UNHEALTHY_PERSISTENT_NS,
+            observed_window_ns: elapsed,
+            first_observed_ns: first_observed,
+            observed_at_ns: .Some(t),
+            fresh: true,
+            age_ns: .None,
+            state_detail: "unhealthy",
+            suggestion: suggestion_for(code),
+        })
+        push_coverage(mut coverage, code, resource, .Evaluated, true, elapsed, UNHEALTHY_PERSISTENT_NS, "alert_critical")
+    } else if st.active_warning {
+        let first_observed = if st.first_observed_set { st.first_observed_ns } else { t }
+        st.last_value = 1.0
+        st.last_threshold = 1.0
+        st.last_unit = "state"
+        st.last_window_ns = 0
+        st.last_observed_window_ns = 0
+        st.last_observed_at_ns = t
+        st.last_state_detail = "unhealthy"
+        diagnostics.push(Diagnostic {
+            code: code,
+            severity: .Warning,
+            resource: resource.clone(),
+            observed_value: 1.0,
+            threshold: 1.0,
+            unit: "state",
+            window_ns: 0,
+            observed_window_ns: 0,
+            first_observed_ns: first_observed,
+            observed_at_ns: .Some(t),
+            fresh: true,
+            age_ns: .None,
+            state_detail: "unhealthy",
+            suggestion: suggestion_for(code),
+        })
+        push_coverage(mut coverage, code, resource, .Evaluated, true, elapsed_since(t, first_observed), UNHEALTHY_PERSISTENT_NS, "alert_warning")
+    } else {
+        push_coverage(mut coverage, code, resource, .Evaluated, true, 0, UNHEALTHY_PERSISTENT_NS, "ok")
+    }
+    put_rule(mut rules, code, resource, move st)
+}
+
+priv fn evaluate_container_restarts(
+    mut rules: Map<str, RuleState>,
+    mut diagnostics: Vec<Diagnostic>,
+    mut coverage: Vec<CoverageEntry>,
+    obs: ContainerInput,
+    now_ns: u64,
+    max_age_ns: u64
+) {
+    let code = RuleCode.ContainerRestartLoop
+    let resource = container_resource(obs)
+    let .Some(restart_count) = obs.restart_count else {
+        let st = take_rule(mut rules, code, resource)
+        if st.active_critical {
+            push_stale_diagnostic(mut diagnostics, code, resource, .Critical, st, now_ns)
+        } else if st.active_warning {
+            push_stale_diagnostic(mut diagnostics, code, resource, .Warning, st, now_ns)
+        }
+        push_coverage(mut coverage, code, resource, .Unavailable, false, 0, RESTART_WINDOW_NS, "restart_count_unavailable")
+        put_rule(mut rules, code, resource, move st)
+        return
+    }
+    if !source_is_fresh(obs.status, obs.captured_ns, now_ns, max_age_ns) {
+        let status = rule_status_from_source(obs.status, obs.captured_ns, now_ns, max_age_ns)
+        let reason = reason_from_source(obs.status, obs.captured_ns, now_ns, max_age_ns)
+        let st = take_rule(mut rules, code, resource)
+        st.recovery_warning = 0
+        st.recovery_critical = 0
+        if st.active_critical {
+            push_stale_diagnostic(mut diagnostics, code, resource, .Critical, st, now_ns)
+        } else if st.active_warning {
+            push_stale_diagnostic(mut diagnostics, code, resource, .Warning, st, now_ns)
+        }
+        push_coverage(mut coverage, code, resource, status, false, st.last_observed_window_ns, RESTART_WINDOW_NS, reason)
+        put_rule(mut rules, code, resource, move st)
+        return
+    }
+
+    let t = obs.captured_ns ?? now_ns
+    let st = take_rule(mut rules, code, resource)
+
+    let kept: Vec<u64> = []
+    for event_ns in st.restart_events {
+        if event_ns <= t && elapsed_since(t, event_ns) <= RESTART_WINDOW_NS {
+            kept.push(event_ns)
+        }
+    }
+    st.restart_events = kept
+
+    let had_baseline = st.restart_last_count is .Some(_)
+    let counter_reset = false
+    match st.restart_last_count {
+        .Some(prev) => {
+            if restart_count > prev {
+                let delta = restart_count - prev
+                let pushes = std.num.min(delta, MAX_RESTART_EVENTS)
+                let k = 0u64
+                while k < pushes {
+                    st.restart_events.push(t)
+                    k += 1
+                }
+            } else if restart_count < prev {
+                counter_reset = true
+                st.restart_events.clear()
+            }
+            st.restart_last_count = .Some(restart_count)
+        },
+        .None => {
+            st.restart_last_count = .Some(restart_count)
+        },
+    }
+
+    let event_count = st.restart_events.len()
+    if event_count >= RESTART_WARNING_COUNT {
+        if !st.active_warning {
+            st.active_warning = true
+            st.warning_since_ns = .Some(t)
+            if !st.first_observed_set {
+                st.first_observed_ns = earliest_restart(st.restart_events)
+                st.first_observed_set = true
+            }
+        }
+        st.recovery_warning = 0
+    } else if st.active_warning {
+        st.recovery_warning += 1
+        if st.recovery_warning >= RECOVERY_SAMPLES {
+            st.active_warning = false
+            st.warning_since_ns = .None
+            st.recovery_warning = 0
+        }
+    } else {
+        st.recovery_warning = 0
+    }
+
+    if event_count >= RESTART_CRITICAL_COUNT {
+        if !st.active_critical {
+            st.active_critical = true
+            st.critical_since_ns = .Some(t)
+            if !st.first_observed_set {
+                st.first_observed_ns = earliest_restart(st.restart_events)
+                st.first_observed_set = true
+            }
+        }
+        st.recovery_critical = 0
+    } else if st.active_critical {
+        st.recovery_critical += 1
+        if st.recovery_critical >= RECOVERY_SAMPLES {
+            st.active_critical = false
+            st.critical_since_ns = .None
+            st.recovery_critical = 0
+        }
+    } else {
+        st.recovery_critical = 0
+    }
+
+    if !st.active_warning && !st.active_critical {
+        st.first_observed_set = false
+    }
+
+    st.last_fresh_at_ns = t
+    if st.active_critical || st.active_warning {
+        let severity: DiagnosticSeverity = if st.active_critical { .Critical } else { .Warning }
+        let threshold = if st.active_critical {
+            RESTART_CRITICAL_COUNT.to_f64()
+        } else {
+            RESTART_WARNING_COUNT.to_f64()
+        }
+        let first_event = earliest_restart(st.restart_events)
+        let observed_window = if st.restart_events.len() > 0 { elapsed_since(t, first_event) } else { 0 }
+        let first_observed = if st.first_observed_set { st.first_observed_ns } else { first_event }
+        st.last_value = event_count.to_f64()
+        st.last_threshold = threshold
+        st.last_unit = "restarts"
+        st.last_window_ns = RESTART_WINDOW_NS
+        st.last_observed_window_ns = observed_window
+        st.last_observed_at_ns = t
+        st.last_state_detail = ""
+        diagnostics.push(Diagnostic {
+            code: code,
+            severity: severity,
+            resource: resource.clone(),
+            observed_value: event_count.to_f64(),
+            threshold: threshold,
+            unit: "restarts",
+            window_ns: RESTART_WINDOW_NS,
+            observed_window_ns: observed_window,
+            first_observed_ns: first_observed,
+            observed_at_ns: .Some(t),
+            fresh: true,
+            age_ns: .None,
+            state_detail: "",
+            suggestion: suggestion_for(code),
+        })
+        push_coverage(mut coverage, code, resource, .Evaluated, true, observed_window, RESTART_WINDOW_NS, "alert")
+    } else if !had_baseline {
+        push_coverage(mut coverage, code, resource, .Waiting, true, 0, RESTART_WINDOW_NS, "restart_baseline")
+    } else if counter_reset {
+        push_coverage(mut coverage, code, resource, .Evaluated, true, 0, RESTART_WINDOW_NS, "restart_counter_reset")
+    } else {
+        push_coverage(mut coverage, code, resource, .Evaluated, true, 0, RESTART_WINDOW_NS, "ok")
+    }
+    put_rule(mut rules, code, resource, move st)
+}
+
+priv fn evaluate_containers(
+    mut rules: Map<str, RuleState>,
+    mut diagnostics: Vec<Diagnostic>,
+    mut coverage: Vec<CoverageEntry>,
+    snapshot: Snapshot,
+    config: Config,
+    inputs: Vec<ContainerInput>,
+    now_ns: u64,
+    max_age_ns: u64
+) {
+    if config.docker is .Off || snapshot.docker.status == .Disabled {
+        // Disabled Docker runs no command and has no container findings.
+        for sc in snapshot.docker.containers {
+            let resource = "container:${sc.name}"
+            push_coverage(mut coverage, .ContainerUnhealthy, resource, .Disabled, false, 0, UNHEALTHY_PERSISTENT_NS, "source_disabled")
+            push_coverage(mut coverage, .ContainerRestartLoop, resource, .Disabled, false, 0, RESTART_WINDOW_NS, "source_disabled")
+        }
+        return
+    }
+
+    let observations: Vec<ContainerInput> = []
+    let consumed: Vec<str> = []
+    for sc in snapshot.docker.containers {
+        let obs = ContainerInput {
+            id: "",
+            name: sc.name.clone(),
+            health: parse_health_status(sc.status),
+            restart_count: .None,
+            status: snapshot.docker.status,
+            captured_ns: snapshot.docker.captured_ns,
+        }
+        for ec in inputs {
+            if ec.name == sc.name || (ec.id.len() > 0 && ec.id == sc.name) {
+                if ec.health != .Unknown {
+                    obs.health = ec.health
+                }
+                if ec.restart_count is .Some(_) {
+                    obs.restart_count = ec.restart_count
+                }
+                if ec.id.len() > 0 {
+                    obs.id = ec.id.clone()
+                }
+                obs.status = ec.status
+                obs.captured_ns = ec.captured_ns
+                consumed.push(sc.name.clone())
+                break
+            }
+        }
+        observations.push(obs)
+    }
+    for ec in inputs {
+        if !vec_has_name(consumed, ec.name) {
+            observations.push(ec.clone())
+        }
+    }
+
+    for obs in observations {
+        evaluate_container_health(mut rules, mut diagnostics, mut coverage, obs, now_ns, max_age_ns)
+        evaluate_container_restarts(mut rules, mut diagnostics, mut coverage, obs, now_ns, max_age_ns)
+    }
+}

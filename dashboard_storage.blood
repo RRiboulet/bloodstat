@@ -1,0 +1,508 @@
+/// Ownership: desktop and phone Storage views and capacity details.
+namespace main
+
+priv fn dash_has_str(items: Vec<str>, needle: str) -> bool {
+    for item in items {
+        if item == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn dash_render_storage(
+    live: LiveSnapshot,
+    history: LiveHistory,
+    state: NavigationState,
+    opts: DashboardOpts,
+    view_ns: u64,
+    width: u64,
+    content_cap: u64
+) -> Vec<str> {
+    let out: Vec<str> = []
+    if content_cap == 0 {
+        return out
+    }
+    let s = live.storage
+    let now = live.snapshot.captured_ns
+    let mounts_status = dash_freshness(s.mounts_status, s.mounts_captured_ns, now)
+    let devices_status = dash_freshness(s.devices_status, s.devices_captured_ns, now)
+    out.push(truncate_cells(
+        "${dash_focus_mark(state, 0)}Storage mounts: ${mounts_status}  devices: ${devices_status}",
+        width
+    ))
+    if s.mounts_reason is .Some(reason) {
+        out.push(truncate_cells("  mounts reason: ${sanitize(reason)}", width))
+    }
+    if s.devices_reason is .Some(reason) {
+        out.push(truncate_cells("  devices reason: ${sanitize(reason)}", width))
+    }
+    let root_trend = dash_trend_fixed(
+        history.disk_percent.window("disk:/", now, view_ns),
+        if width >= 80 { 12 } else { 8 },
+        opts.palette
+    )
+    if out.len() < content_cap {
+        out.push(truncate_cells(
+            "  root pressure trend (${dash_window_label(view_ns)}): ${root_trend}",
+            width
+        ))
+    }
+    if out.len() >= content_cap {
+        return out
+    }
+    out.push(truncate_cells("${dash_focus_mark(state, 0)}Mounts (${s.mounts.len()})", width))
+    if out.len() >= content_cap {
+        return out
+    }
+    if s.mounts_status != .Ok && s.mounts_status != .Stale {
+        out.push(truncate_cells("  ${dash_status(s.mounts_status)}", width))
+    } else if s.mounts.is_empty() {
+        out.push(truncate_cells("  (no mounted filesystems observed)", width))
+    } else {
+        let rows: Vec<str> = []
+        for mount in s.mounts {
+            let point = sanitize(mount.mount_point)
+            let fs = sanitize(mount.fs_type)
+            let source = sanitize(mount.source)
+            if mount.status != .Ok {
+                rows.push("  ${point} ${dash_status(mount.status)} [${fs}] ${source}")
+            } else {
+                let pct = storage_pressure_percent(mount)
+                let sev: Severity = match pct {
+                    .Some(v) => dash_sev_high(v, opts.thresholds.disk_warning, opts.thresholds.disk_critical),
+                    .None => .Ok,
+                }
+                if width >= 80 {
+                    rows.push("  ${point} ${dash_fmt_pct(pct)} ${dash_sev_name(sev)} used ${dash_fmt_opt_bytes(mount.used_bytes)} free ${dash_fmt_opt_bytes(mount.available_bytes)} of ${dash_fmt_opt_bytes(mount.total_bytes)} [${fs}] ${source}")
+                } else {
+                    rows.push("  ${point} ${dash_fmt_pct(pct)} ${dash_sev_name(sev)} free ${dash_fmt_opt_bytes(mount.available_bytes)}/${dash_fmt_opt_bytes(mount.total_bytes)}")
+                }
+            }
+        }
+        let remaining = content_cap - out.len()
+        let reserve_devices = if content_cap >= 8 { 2u64 } else { 0u64 }
+        let mount_cap = if remaining > reserve_devices { remaining - reserve_devices } else { remaining }
+        dash_append_limited(mut out, rows, mount_cap, width)
+    }
+    if out.len() >= content_cap {
+        return out
+    }
+    out.push(truncate_cells("${dash_focus_mark(state, 1)}Devices (${s.devices.len()})", width))
+    if out.len() >= content_cap {
+        return out
+    }
+    if s.devices_status != .Ok && s.devices_status != .Stale {
+        out.push(truncate_cells("  ${dash_status(s.devices_status)}", width))
+    } else if s.devices.is_empty() {
+        out.push(truncate_cells("  (no block devices observed)", width))
+    } else {
+        let rows: Vec<str> = []
+        for device in s.devices {
+            if width >= 40 {
+                rows.push("  ${sanitize(device.name)} read ${dash_fmt_rate(device.read_bytes_per_second)} write ${dash_fmt_rate(device.write_bytes_per_second)}")
+            } else {
+                rows.push("  ${sanitize(device.name)} r ${dash_fmt_rate_short(device.read_bytes_per_second)} w ${dash_fmt_rate_short(device.write_bytes_per_second)}")
+            }
+        }
+        let remaining = content_cap - out.len()
+        dash_append_limited(mut out, rows, remaining, width)
+    }
+    out
+}
+
+/// Compact pressure row: marker + 7-cell label + percentage + severity label
+/// (only when non-OK) + compact bar. Percentage uses padding, never truncation,
+/// so 100.0% is never clipped.
+priv fn dash_phone_pressure_head(
+    marker: str,
+    label: str,
+    label_w: u64,
+    pct: f64,
+    sev: Severity,
+    bar_width: u64,
+    palette: Palette
+) -> str {
+    let sev_part = if sev == .Ok { "" } else { " ${dash_sev_name(sev)}" }
+    let pct_text = dash_fmt_pct(.Some(pct))
+    let bar = dash_bar_plain(pct, bar_width, palette)
+    "${marker}${dash_cell(label, label_w)} ${dash_pad_left(pct_text, 5)}${sev_part} ${bar}"
+}
+
+priv fn dash_phone_used_bytes_text(used: Option<u64>, total: Option<u64>) -> str {
+    match (used, total) {
+        (.Some(u), .Some(t)) => dash_phone_used_total(u, t),
+        (.Some(u), .None) => dash_phone_mem(u),
+        _ => "n/a",
+    }
+}
+
+priv fn dash_phone_free_bytes_text(available: Option<u64>) -> str {
+    match available {
+        .Some(a) => dash_phone_mem(a),
+        .None => "n/a",
+    }
+}
+
+priv fn dash_phone_push_capacity_detail(
+    mut out: Vec<DashLine>,
+    used_text: str,
+    free_text: str,
+    palette: Palette,
+    width: u64,
+    cap: u64,
+    role: DashRole
+) {
+    let full = "  used ${used_text}${dash_phone_sep(palette)}free ${free_text}"
+    if display_width(full) <= width {
+        dash_push_line(mut out, full, width, cap, role)
+    } else {
+        dash_push_line(mut out, "  used ${used_text}", width, cap, role)
+        dash_push_line(mut out, "  free ${free_text}", width, cap, role)
+    }
+}
+
+priv fn dash_render_storage_phone(
+    live: LiveSnapshot,
+    history: LiveHistory,
+    state: NavigationState,
+    opts: DashboardOpts,
+    view_ns: u64,
+    width: u64,
+    content_cap: u64
+) -> Vec<DashLine> {
+    let out: Vec<DashLine> = []
+    if content_cap == 0 {
+        return out
+    }
+    let s = live.storage
+    let now = live.snapshot.captured_ns
+    let window = dash_window_label(view_ns)
+    let body_limit = if content_cap >= 2 { content_cap - 1 } else { content_cap }
+    let bar_w = dash_phone_bar_width(width)
+    out.push(dash_phone_rule(width, opts.palette))
+
+    let head_marker = dash_focus_mark(state, 0)
+    let head_role: DashRole = if state.focus == 0 { .Focus } else { .Heading }
+    dash_push_line(mut out, "${head_marker}Storage", width, body_limit, head_role)
+
+    let m_ph = dash_phone_phase(s.mounts_status, s.mounts_captured_ns, now)
+    let d_ph = dash_phone_phase(s.devices_status, s.devices_captured_ns, now)
+    let status_role: DashRole = if s.mounts_status == .Stale || s.devices_status == .Stale {
+        .Stale
+    } else {
+        .Muted
+    }
+    let status_full = "  mounts ${m_ph}${dash_phone_sep(opts.palette)}devices ${d_ph}"
+    if display_width(status_full) <= width {
+        dash_push_line(mut out, status_full, width, body_limit, status_role)
+    } else {
+        dash_push_line(mut out, "  mounts ${m_ph}", width, body_limit, status_role)
+        dash_push_line(mut out, "  devices ${d_ph}", width, body_limit, status_role)
+    }
+    if s.mounts_reason is .Some(reason) {
+        dash_push_line(mut out, "  mounts: ${sanitize(reason)}", width, body_limit, .Muted)
+    }
+    if s.devices_reason is .Some(reason) {
+        dash_push_line(mut out, "  devices: ${sanitize(reason)}", width, body_limit, .Muted)
+    }
+    if out.len() < body_limit {
+        out.push(dash_blank())
+    }
+
+    let mounts_usable = s.mounts_status == .Ok || s.mounts_status == .Stale
+    let root_idx: Option<u64> = .None
+    let ri = 0u64
+    while ri < s.mounts.len() {
+        if s.mounts[ri].mount_point == "/" {
+            root_idx = .Some(ri)
+            break
+        }
+        ri += 1
+    }
+    match root_idx {
+        .Some(idx) => {
+            let rm = s.mounts[idx]
+            let root_state = if !mounts_usable { s.mounts_status } else { rm.status }
+            if root_state != .Ok && root_state != .Stale {
+                let phase = dash_phone_phase(root_state, s.mounts_captured_ns, now)
+                dash_push_line(
+                    mut out,
+                    dash_phone_simple_row(" ", "Root", phase, width),
+                    width,
+                    body_limit,
+                    dash_source_state_role(root_state)
+                )
+            } else {
+                let stale_root = root_state == .Stale || s.mounts_status == .Stale
+                let pct = storage_pressure_percent(rm)
+                match pct {
+                    .Some(v) => {
+                        let sev = dash_sev_high(v, opts.thresholds.disk_warning, opts.thresholds.disk_critical)
+                        let role: DashRole = if stale_root { .Stale } else { dash_phone_sev_role(sev) }
+                        dash_push_line(
+                            mut out,
+                            dash_phone_pressure_head(" ", "Root", 7, v, sev, bar_w, opts.palette),
+                            width,
+                            body_limit,
+                            role
+                        )
+                        let used_text = dash_phone_used_bytes_text(rm.used_bytes, rm.total_bytes)
+                        let free_text = dash_phone_free_bytes_text(rm.available_bytes)
+                        dash_phone_push_capacity_detail(
+                            mut out,
+                            used_text,
+                            free_text,
+                            opts.palette,
+                            width,
+                            body_limit,
+                            if stale_root { .Stale } else { .Muted }
+                        )
+                        if out.len() < body_limit {
+                            let prefix = "  root trend ${window}: "
+                            let avail = if width > display_width(prefix) {
+                                width - display_width(prefix)
+                            } else {
+                                1u64
+                            }
+                            let trend = dash_phone_trend_fit(
+                                history.disk_percent.window("disk:/", now, view_ns),
+                                avail,
+                                opts.palette,
+                                .Some(100.0)
+                            )
+                            dash_push_line(
+                                mut out,
+                                "${prefix}${trend}",
+                                width,
+                                body_limit,
+                                if stale_root { .Stale } else { .Muted }
+                            )
+                        }
+                    },
+                    .None => {
+                        dash_push_line(
+                            mut out,
+                            dash_phone_simple_row(" ", "Root", "n/a capacity", width),
+                            width,
+                            body_limit,
+                            if stale_root { .Stale } else { .Muted }
+                        )
+                        let used_text = dash_phone_used_bytes_text(rm.used_bytes, rm.total_bytes)
+                        let free_text = dash_phone_free_bytes_text(rm.available_bytes)
+                        dash_phone_push_capacity_detail(
+                            mut out,
+                            used_text,
+                            free_text,
+                            opts.palette,
+                            width,
+                            body_limit,
+                            if stale_root { .Stale } else { .Muted }
+                        )
+                    },
+                }
+            }
+        },
+        .None => {
+            let phase = dash_phone_phase(s.mounts_status, s.mounts_captured_ns, now)
+            dash_push_line(
+                mut out,
+                dash_phone_simple_row(" ", "Root", phase, width),
+                width,
+                body_limit,
+                dash_source_state_role(s.mounts_status)
+            )
+        },
+    }
+    if out.len() < body_limit {
+        out.push(dash_blank())
+    }
+
+    dash_push_line(mut out, "Mounts (${s.mounts.len()})", width, body_limit, .Heading)
+    if !mounts_usable {
+        let phase = dash_phone_phase(s.mounts_status, s.mounts_captured_ns, now)
+        dash_push_line(
+            mut out,
+            "  ${phase}: no current mount sample",
+            width,
+            body_limit,
+            dash_source_state_role(s.mounts_status)
+        )
+    } else if s.mounts.is_empty() {
+        dash_push_line(mut out, "  (no mounted filesystems observed)", width, body_limit, .Muted)
+    } else {
+        let label_w = 7u64
+        let li = 0u64
+        while li < s.mounts.len() {
+            let point_raw = sanitize(s.mounts[li].mount_point)
+            let pw = display_width(point_raw)
+            if pw > label_w && pw <= 12 {
+                label_w = pw
+            }
+            li += 1
+        }
+        let i = 0u64
+        while i < s.mounts.len() {
+            let mount = s.mounts[i]
+            let point_raw = sanitize(mount.mount_point)
+            let point = short_name(point_raw, label_w)
+            let usable_mount = mount.status == .Ok || mount.status == .Stale
+            let detail_need = if usable_mount {
+                let used_text = dash_phone_used_bytes_text(mount.used_bytes, mount.total_bytes)
+                let free_text = dash_phone_free_bytes_text(mount.available_bytes)
+                let detail_full = "  used ${used_text}${dash_phone_sep(opts.palette)}free ${free_text}"
+                if display_width(detail_full) <= width { 2u64 } else { 3u64 }
+            } else {
+                1u64
+            }
+            let sep = if i > 0 { 1u64 } else { 0u64 }
+            if out.len() + sep + detail_need > body_limit {
+                let remaining = s.mounts.len() - i
+                if out.len() < body_limit {
+                    dash_push_line(mut out, "  ... ${remaining} more mounts", width, body_limit, .Muted)
+                }
+                break
+            }
+            if i > 0 {
+                out.push(dash_blank())
+            }
+            let stale_mount = s.mounts_status == .Stale || mount.status == .Stale
+            if !usable_mount {
+                let phase = dash_phone_phase(mount.status, s.mounts_captured_ns, now)
+                dash_push_line(
+                    mut out,
+                    " ${dash_cell(point, label_w)} ${phase}",
+                    width,
+                    body_limit,
+                    dash_source_state_role(mount.status)
+                )
+            } else {
+                let pct = storage_pressure_percent(mount)
+                match pct {
+                    .Some(v) => {
+                        let sev = dash_sev_high(v, opts.thresholds.disk_warning, opts.thresholds.disk_critical)
+                        let role: DashRole = if stale_mount { .Stale } else { dash_phone_sev_role(sev) }
+                        dash_push_line(
+                            mut out,
+                            dash_phone_pressure_head(" ", point, label_w, v, sev, bar_w, opts.palette),
+                            width,
+                            body_limit,
+                            role
+                        )
+                        let used_text = dash_phone_used_bytes_text(mount.used_bytes, mount.total_bytes)
+                        let free_text = dash_phone_free_bytes_text(mount.available_bytes)
+                        dash_phone_push_capacity_detail(
+                            mut out,
+                            used_text,
+                            free_text,
+                            opts.palette,
+                            width,
+                            body_limit,
+                            if stale_mount { .Stale } else { .Muted }
+                        )
+                    },
+                    .None => {
+                        dash_push_line(
+                            mut out,
+                            dash_phone_simple_row(" ", point, "n/a capacity", width),
+                            width,
+                            body_limit,
+                            if stale_mount { .Stale } else { .Muted }
+                        )
+                        let used_text = dash_phone_used_bytes_text(mount.used_bytes, mount.total_bytes)
+                        let free_text = dash_phone_free_bytes_text(mount.available_bytes)
+                        dash_phone_push_capacity_detail(
+                            mut out,
+                            used_text,
+                            free_text,
+                            opts.palette,
+                            width,
+                            body_limit,
+                            if stale_mount { .Stale } else { .Muted }
+                        )
+                    },
+                }
+            }
+            i += 1
+        }
+    }
+    if out.len() < body_limit {
+        out.push(dash_blank())
+    }
+
+    let devices_usable = s.devices_status == .Ok || s.devices_status == .Stale
+    let devices_marker = dash_focus_mark(state, 1)
+    let devices_role: DashRole = if s.devices_status == .Stale {
+        .Stale
+    } else if s.devices_status != .Ok {
+        .Muted
+    } else if state.focus == 1 {
+        .Focus
+    } else {
+        .Heading
+    }
+    dash_push_line(
+        mut out,
+        "${devices_marker}Devices (${s.devices.len()})",
+        width,
+        body_limit,
+        devices_role
+    )
+    if !devices_usable {
+        let phase = dash_phone_phase(s.devices_status, s.devices_captured_ns, now)
+        dash_push_line(
+            mut out,
+            "  ${phase}: no current device sample",
+            width,
+            body_limit,
+            dash_source_state_role(s.devices_status)
+        )
+    } else if s.devices.is_empty() {
+        dash_push_line(mut out, "  (no block devices observed)", width, body_limit, .Muted)
+    } else {
+        let stale_devices = s.devices_status == .Stale
+        let i = 0u64
+        while i < s.devices.len() {
+            let device = s.devices[i]
+            let read_text = dash_phone_rate(device.read_bytes_per_second)
+            let write_text = dash_phone_rate(device.write_bytes_per_second)
+            let one_line = "    read ${read_text}${dash_phone_sep(opts.palette)}write ${write_text}"
+            let detail_lines = if display_width(one_line) <= width { 1u64 } else { 2u64 }
+            let sep = if i > 0 { 1u64 } else { 0u64 }
+            let need = 1 + detail_lines
+            if out.len() + sep + need > body_limit {
+                let remaining = s.devices.len() - i
+                if out.len() < body_limit {
+                    dash_push_line(mut out, "  ... ${remaining} more devices", width, body_limit, .Muted)
+                }
+                break
+            }
+            if i > 0 {
+                out.push(dash_blank())
+            }
+            let name_avail = if width > 2 { std.num.min(width - 2, 24) } else { 1u64 }
+            let name = short_name(sanitize(device.name), name_avail)
+            let row_role: DashRole = if stale_devices { .Stale } else { .Plain }
+            let meta_role: DashRole = if stale_devices { .Stale } else { .Muted }
+            let rate_missing = device.read_bytes_per_second is .None || device.write_bytes_per_second is .None
+            dash_push_line(mut out, "  ${name}", width, body_limit, row_role)
+            if detail_lines == 1 {
+                dash_push_line(
+                    mut out,
+                    one_line,
+                    width,
+                    body_limit,
+                    if rate_missing { meta_role } else { meta_role }
+                )
+            } else {
+                dash_push_line(mut out, "    read ${read_text}", width, body_limit, meta_role)
+                dash_push_line(mut out, "    write ${write_text}", width, body_limit, meta_role)
+            }
+            i += 1
+        }
+    }
+    if out.len() < content_cap {
+        out.push(dash_phone_rule(width, opts.palette))
+    }
+    out
+}

@@ -4,12 +4,13 @@ A small, read-only Linux terminal dashboard written in native Blood 0.0.26.
 It answers what is under pressure, what evidence supports it, and how recent
 that evidence is.
 
-This repository currently contains the **v0.1.0 candidate** on
-`feature/v0.1.0`. It implements the interactive dashboard and machine-readable
-JSON interface, but it is not yet a shipped release: V1/V2/V3 release evidence
-is still pending (see [Release status](#release-status)). For the target
-behavior and acceptance gates, read the [v0.1.0 specification](docs/specs/v0.1.0.md);
-the [roadmap](docs/roadmap.md) lists later work.
+This repository currently contains an in-progress **v0.1.0 candidate** on
+`feature/mobile-blood-dashboard`. It implements the interactive dashboard and
+machine-readable JSON interface, but it is not yet a shipped release:
+V1/V2/V3 release evidence is still pending (see
+[Release status](#release-status)). For the target behavior and acceptance
+gates, read the [v0.1.0 specification](docs/specs/v0.1.0.md); the
+[roadmap](docs/roadmap.md) lists later work.
 
 ## Build and install
 
@@ -30,6 +31,9 @@ install -m 0755 ./bloodstat ~/.local/bin/bloodstat
 
 The build output `./bloodstat` is ignored and must not be committed.
 `BLOOD_CPU=generic` lowers the CPU baseline at build time if needed.
+
+Quick launch: run `./bloodstat` (or installed `bloodstat`) on a usable TTY for
+the live dashboard; no service or configuration file is required.
 
 ## Usage
 
@@ -60,13 +64,31 @@ Options:
 | `--docker <auto\|off>` | Docker collection mode (default `auto`); `off` runs no Docker command |
 | `--limit <n>` | Positive row limit for `processes` |
 
-Interactive keys: `1`–`6` select Overview, Processes, Docker, Network, Storage
-and System; Tab/Shift+Tab cycle focus; arrows or `j`/`k` move; `g`/`G`
-first/last; Enter inspects; Esc returns or clears a filter; `/` searches; `s`
-changes sort; `r` reverses; `p` pauses/resumes; `w` cycles the history window;
-`?` shows contextual help; `q` quits. Ctrl-C, catchable termination signals,
-SSH hangup and output failure stop collectors, cancel any in-flight Docker
-helper, restore the terminal and exit promptly.
+Quick controls: the compact phone footer shows `1-6 views`, `? help` and
+`q quit` (and `Esc back` during inspection); wider layouts add applicable
+focus, open/inspect, pause, window and search hints, and search shows
+`Enter accept` / `Esc cancel`. `1`–`6` select Overview, Processes, Docker,
+Network, Storage and System; Tab/Shift+Tab cycle focus; arrows or `j`/`k`
+move; `g`/`G` first/last; Enter opens Overview panels or inspects selections;
+Esc returns or clears a filter; `/` searches; `s` changes sort; `r` reverses;
+`p` pauses/resumes; `w` cycles the history window (current value shown in
+help); `?` shows contextual help; `q` quits. Ctrl-C, catchable termination
+signals, SSH hangup and output failure stop collectors, cancel any in-flight
+Docker helper, restore the terminal and exit promptly.
+
+Responsive phone layout: at 48×26, all six views use a single-column compact
+layout with a minimal header/footer, compact bars and labelled inline states;
+the same compact shell applies across 40–48 columns and 24+ rows. Long
+Processes and Docker lists page by rendered row capacity without skipped
+entries, while help, pause/resume and inspection remain available; all rows
+stay within the 26-row viewport with no horizontal scrolling. Below 40
+columns, a compact text fallback is used.
+
+Color fallback: interactive rendering selects truecolor, ANSI 256 or ANSI 16
+from `COLORTERM`/`TERM`; `NO_COLOR` selects the plain ASCII palette, and
+non-TTY output or `TERM=dumb` stays plain. ASCII styling emits no escape
+sequences and `NO_COLOR` emits no color SGR. Severity and state always include
+text labels, never color alone.
 
 ## Configuration
 

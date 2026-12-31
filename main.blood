@@ -610,9 +610,10 @@ priv fn nav_esc() -> str {
     std.text.from_scalar(27)
 }
 
-priv fn nav_page_rows(term_rows: u16) -> u64 {
-    let r = term_rows.to_u64()
-    if r > 2 { r - 2 } else { 1 }
+priv fn nav_page_rows(state: NavigationState, live: LiveSnapshot, size: TerminalSize) -> u64 {
+    let width = if size.cols == 0 { 1 } else { size.cols.to_u64() }
+    let height = if size.rows == 0 { 1 } else { size.rows.to_u64() }
+    dashboard_page_capacity(state, live, width, height)
 }
 
 /// Prefix a screen line with an absolute cursor position. dashboard.blood
@@ -716,8 +717,9 @@ priv fn run_interactive_loop(
     let size0 = Terminal.size(term)
     let rows0 = nav_rows(displayed)
     let containers0 = dashboard_container_items(displayed)
-    NavigationState.set_page_size(mut state, rows0, nav_page_rows(size0.rows))
-    NavigationState.set_docker_page_size(mut state, containers0, nav_page_rows(size0.rows))
+    let page0 = nav_page_rows(state, displayed, size0)
+    NavigationState.set_page_size(mut state, rows0, page0)
+    NavigationState.set_docker_page_size(mut state, containers0, page0)
     NavigationState.refresh_with_containers(mut state, rows0, containers0)
     if !draw_interactive(term, state, displayed, collector.history, cfg, palette, shown_frame) {
         return 1
@@ -772,7 +774,7 @@ priv fn run_interactive_loop(
                             let rows = nav_rows(displayed)
                             let containers = dashboard_container_items(displayed)
                             let size = Terminal.size(term)
-                            let page = nav_page_rows(size.rows)
+                            let page = nav_page_rows(state, displayed, size)
                             NavigationState.set_page_size(mut state, rows, page)
                             NavigationState.set_docker_page_size(mut state, containers, page)
                             NavigationState.refresh_with_containers(mut state, rows, containers)
@@ -797,7 +799,7 @@ priv fn run_interactive_loop(
                 let rows = nav_rows(displayed)
                 let containers = dashboard_container_items(displayed)
                 let size = Terminal.size(term)
-                let page = nav_page_rows(size.rows)
+                let page = nav_page_rows(state, displayed, size)
                 NavigationState.set_page_size(mut state, rows, page)
                 NavigationState.set_docker_page_size(mut state, containers, page)
                 NavigationState.refresh_with_containers(mut state, rows, containers)
@@ -807,7 +809,7 @@ priv fn run_interactive_loop(
             },
             .Key(key) => {
                 let size = Terminal.size(term)
-                let page = nav_page_rows(size.rows)
+                let page = nav_page_rows(state, displayed, size)
                 let rows = nav_rows(displayed)
                 let containers = dashboard_container_items(displayed)
                 NavigationState.set_page_size(mut state, rows, page)
@@ -824,13 +826,16 @@ priv fn run_interactive_loop(
                     .Quit => return 0,
                     .Interrupt => return 130,
                     .Changed => {
+                        let current_page = nav_page_rows(state, displayed, size)
+                        NavigationState.set_page_size(mut state, rows, current_page)
+                        NavigationState.set_docker_page_size(mut state, containers, current_page)
                         if was_paused && !state.paused {
                             displayed = latest.clone()
                             shown_frame = frame
                             let fresh_rows = nav_rows(displayed)
                             let fresh_containers = dashboard_container_items(displayed)
-                            NavigationState.set_page_size(mut state, fresh_rows, page)
-                            NavigationState.set_docker_page_size(mut state, fresh_containers, page)
+                            NavigationState.set_page_size(mut state, fresh_rows, current_page)
+                            NavigationState.set_docker_page_size(mut state, fresh_containers, current_page)
                             NavigationState.refresh_with_containers(mut state, fresh_rows, fresh_containers)
                         }
                         if !draw_interactive(term, state, displayed, collector.history, cfg, palette, shown_frame) {

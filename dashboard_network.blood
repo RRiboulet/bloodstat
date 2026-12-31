@@ -1,0 +1,277 @@
+/// Ownership: desktop and phone Network views.
+namespace main
+
+priv fn dash_render_network(
+    live: LiveSnapshot,
+    history: LiveHistory,
+    state: NavigationState,
+    opts: DashboardOpts,
+    view_ns: u64,
+    width: u64,
+    content_cap: u64
+) -> Vec<str> {
+    let out: Vec<str> = []
+    if content_cap == 0 {
+        return out
+    }
+    let n = live.network
+    let palette = opts.palette
+    let now = live.snapshot.captured_ns
+    let window = dash_window_label(view_ns)
+    let net_status = if n.interfaces.is_empty()
+        && n.aggregate_rx_bytes_per_second.is_none()
+        && n.aggregate_tx_bytes_per_second.is_none()
+    {
+        "no current interface sample"
+    } else {
+        dash_freshness(.Ok, .Some(n.captured_ns), now)
+    }
+    out.push(truncate_cells(
+        "${dash_focus_mark(state, 0)}Network aggregate (excludes loopback)  ${net_status}",
+        width
+    ))
+    out.push(truncate_cells(
+        "  rx ${dash_fmt_rate(n.aggregate_rx_bytes_per_second)}  tx ${dash_fmt_rate(n.aggregate_tx_bytes_per_second)}",
+        width
+    ))
+    let agg_rx = dash_trend_auto(
+        history.network_rx_bps.window("network:rx", now, view_ns),
+        if width >= 80 { 12 } else { 8 },
+        palette
+    )
+    let agg_tx = dash_trend_auto(
+        history.network_tx_bps.window("network:tx", now, view_ns),
+        if width >= 80 { 12 } else { 8 },
+        palette
+    )
+    if out.len() < content_cap {
+        if width >= 80 {
+            out.push(truncate_cells("  trend ${window}: rx ${agg_rx}  tx ${agg_tx}", width))
+        } else {
+            out.push(truncate_cells("  rx trend ${window}: ${agg_rx}", width))
+            if out.len() < content_cap {
+                out.push(truncate_cells("  tx trend ${window}: ${agg_tx}", width))
+            }
+        }
+    }
+    if out.len() >= content_cap {
+        return out
+    }
+    out.push(truncate_cells("${dash_focus_mark(state, 1)}Interfaces (${n.interfaces.len()})", width))
+    if out.len() >= content_cap {
+        return out
+    }
+    if n.interfaces.is_empty() {
+        out.push(truncate_cells("  (no interfaces observed)", width))
+    }
+    let rows: Vec<str> = []
+    for iface in n.interfaces {
+        let name = sanitize(iface.name)
+        let scope = if iface.is_loopback { " (loopback)" } else { "" }
+        let rx_trend = dash_trend_auto(
+            history.interface_rx_bps.window(iface.name, now, view_ns),
+            8,
+            palette
+        )
+        let tx_trend = dash_trend_auto(
+            history.interface_tx_bps.window(iface.name, now, view_ns),
+            8,
+            palette
+        )
+        if width >= 80 {
+            rows.push("  ${dash_cell(name, 12)}${scope} rx ${dash_fmt_rate(iface.rx_bytes_per_second)} tx ${dash_fmt_rate(iface.tx_bytes_per_second)} trend rx ${rx_trend} tx ${tx_trend}")
+        } else if width >= 40 {
+            rows.push("  ${name}${scope} rx ${dash_fmt_rate(iface.rx_bytes_per_second)} tx ${dash_fmt_rate(iface.tx_bytes_per_second)}")
+            rows.push("    trend rx ${rx_trend} tx ${tx_trend}")
+        } else {
+            rows.push("  ${name} r ${dash_fmt_rate_short(iface.rx_bytes_per_second)} t ${dash_fmt_rate_short(iface.tx_bytes_per_second)}")
+        }
+    }
+    let current_names: Vec<str> = []
+    for iface in n.interfaces {
+        current_names.push(iface.name.clone())
+    }
+    for key in history.interface_rx_bps.keys() {
+        let present = dash_has_str(current_names, key)
+        if !present {
+            rows.push("  (absent now) ${sanitize(key)} — history retained by interface name")
+        }
+    }
+    let remaining = content_cap - out.len()
+    dash_append_limited(mut out, rows, remaining, width)
+    out
+}
+
+priv fn dash_render_network_phone(
+    live: LiveSnapshot,
+    history: LiveHistory,
+    state: NavigationState,
+    opts: DashboardOpts,
+    view_ns: u64,
+    width: u64,
+    content_cap: u64
+) -> Vec<DashLine> {
+    let out: Vec<DashLine> = []
+    if content_cap == 0 {
+        return out
+    }
+    let n = live.network
+    let now = live.snapshot.captured_ns
+    let window = dash_window_label(view_ns)
+    let body_limit = if content_cap >= 2 { content_cap - 1 } else { content_cap }
+    out.push(dash_phone_rule(width, opts.palette))
+
+    let agg_rx = n.aggregate_rx_bytes_per_second
+    let agg_tx = n.aggregate_tx_bytes_per_second
+    let agg_missing = agg_rx is .None && agg_tx is .None
+    let no_data = agg_missing && n.interfaces.is_empty()
+    let marker0 = dash_focus_mark(state, 0)
+    let head_text = if no_data {
+        "unavailable (no interface sample)"
+    } else if agg_missing {
+        "aggregate unavailable"
+    } else {
+        "aggregate (excl loopback)"
+    }
+    let head_role: DashRole = if no_data || agg_missing {
+        .Muted
+    } else if state.focus == 0 {
+        .Focus
+    } else {
+        .Heading
+    }
+    dash_push_line(
+        mut out,
+        dash_phone_simple_row(marker0, "Network", head_text, width),
+        width,
+        body_limit,
+        head_role
+    )
+    if !no_data {
+        let rates_role: DashRole = if agg_missing { .Muted } else { .Plain }
+        dash_push_line(
+            mut out,
+            "  ${dash_phone_rate_pair(agg_rx, agg_tx, opts.palette)}",
+            width,
+            body_limit,
+            rates_role
+        )
+        if out.len() < body_limit {
+            let prefix = "  rx trend ${window}: "
+            let avail = if width > display_width(prefix) { width - display_width(prefix) } else { 1u64 }
+            let tr = dash_phone_trend_fit(
+                history.network_rx_bps.window("network:rx", now, view_ns),
+                avail,
+                opts.palette,
+                .None
+            )
+            dash_push_line(mut out, "${prefix}${tr}", width, body_limit, .Muted)
+        }
+        if out.len() < body_limit {
+            let prefix = "  tx trend ${window}: "
+            let avail = if width > display_width(prefix) { width - display_width(prefix) } else { 1u64 }
+            let tr = dash_phone_trend_fit(
+                history.network_tx_bps.window("network:tx", now, view_ns),
+                avail,
+                opts.palette,
+                .None
+            )
+            dash_push_line(mut out, "${prefix}${tr}", width, body_limit, .Muted)
+        }
+    }
+    if out.len() < body_limit {
+        out.push(dash_blank())
+    }
+    let iface_marker = dash_focus_mark(state, 1)
+    let iface_role: DashRole = if state.focus == 1 { .Focus } else { .Heading }
+    dash_push_line(
+        mut out,
+        "${iface_marker}Interfaces (${n.interfaces.len()})",
+        width,
+        body_limit,
+        iface_role
+    )
+    if n.interfaces.is_empty() {
+        dash_push_line(mut out, "  (no interfaces observed)", width, body_limit, .Muted)
+    } else {
+        let i = 0u64
+        while i < n.interfaces.len() {
+            let iface = n.interfaces[i]
+            let loop_note = if iface.is_loopback { "${dash_phone_sep(opts.palette)}loopback" } else { "" }
+            let name_avail = if width > 2 + display_width(loop_note) {
+                width - 2 - display_width(loop_note)
+            } else {
+                1u64
+            }
+            let name = short_name(sanitize(iface.name), name_avail)
+            let sep = if i > 0 { 1u64 } else { 0u64 }
+            if out.len() + sep + 4 > body_limit {
+                let remaining = n.interfaces.len() - i
+                if out.len() < body_limit {
+                    dash_push_line(mut out, "  ... ${remaining} more interfaces", width, body_limit, .Muted)
+                }
+                break
+            }
+            if i > 0 {
+                out.push(dash_blank())
+            }
+            dash_push_line(mut out, "  ${name}${loop_note}", width, body_limit, .Plain)
+            let rate_missing = iface.rx_bytes_per_second is .None || iface.tx_bytes_per_second is .None
+            dash_push_line(
+                mut out,
+                "    ${dash_phone_rate_pair(iface.rx_bytes_per_second, iface.tx_bytes_per_second, opts.palette)}",
+                width,
+                body_limit,
+                if rate_missing { .Muted } else { .Plain }
+            )
+            let rx_prefix = "    rx "
+            let rx_avail = if width > display_width(rx_prefix) {
+                width - display_width(rx_prefix)
+            } else {
+                1u64
+            }
+            let rx_trend = dash_phone_trend_fit(
+                history.interface_rx_bps.window(iface.name, now, view_ns),
+                rx_avail,
+                opts.palette,
+                .None
+            )
+            dash_push_line(mut out, "${rx_prefix}${rx_trend}", width, body_limit, .Muted)
+            let tx_prefix = "    tx "
+            let tx_avail = if width > display_width(tx_prefix) {
+                width - display_width(tx_prefix)
+            } else {
+                1u64
+            }
+            let tx_trend = dash_phone_trend_fit(
+                history.interface_tx_bps.window(iface.name, now, view_ns),
+                tx_avail,
+                opts.palette,
+                .None
+            )
+            dash_push_line(mut out, "${tx_prefix}${tx_trend}", width, body_limit, .Muted)
+            i += 1
+        }
+        if out.len() < body_limit {
+            let current_names: Vec<str> = []
+            for iface in n.interfaces {
+                current_names.push(iface.name.clone())
+            }
+            for key in history.interface_rx_bps.keys() {
+                if out.len() >= body_limit {
+                    break
+                }
+                let present = dash_has_str(current_names.clone(), key.clone())
+                if !present {
+                    let max_name = if width > 16 { width - 16 } else { 1u64 }
+                    let short = short_name(sanitize(key), max_name)
+                    dash_push_line(mut out, "  absent now: ${short}", width, body_limit, .Muted)
+                }
+            }
+        }
+    }
+    if out.len() < content_cap {
+        out.push(dash_phone_rule(width, opts.palette))
+    }
+    out
+}

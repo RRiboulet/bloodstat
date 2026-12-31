@@ -1,0 +1,252 @@
+/// Ownership: collector failure-streak diagnostic rule and observation assembly.
+namespace main
+
+priv fn add_collector_obs(
+    mut obs: Vec<CollectorObs>,
+    source: str,
+    status: SourceStatus,
+    enabled: bool,
+    optional_absent: bool,
+    failures: Option<u64>,
+    captured_ns: Option<u64>
+) {
+    obs.push(CollectorObs {
+        source: source.clone(),
+        status: status,
+        enabled: enabled,
+        optional_absent: optional_absent,
+        failures: failures,
+        captured_ns: captured_ns,
+    })
+}
+
+priv struct CollectorObs {
+    pub source: str
+    pub status: SourceStatus
+    pub enabled: bool
+    pub optional_absent: bool
+    pub failures: Option<u64>
+    pub captured_ns: Option<u64>
+}
+
+priv fn eval_collector_obs(
+    mut rules: Map<str, RuleState>,
+    mut diagnostics: Vec<Diagnostic>,
+    mut coverage: Vec<CoverageEntry>,
+    obs: CollectorObs,
+    config: Config,
+    now_ns: u64,
+    max_age_ns: u64
+) {
+    let code = RuleCode.CollectorFailure
+    let resource = "collector:${obs.source}"
+    if obs.status == .Disabled || !obs.enabled || (obs.source == "docker" && config.docker is .Off) {
+        let st = take_rule(mut rules, code, resource)
+        st.active_warning = false
+        st.active_critical = false
+        st.collector_failure_count = 0
+        st.recovery_warning = 0
+        st.first_observed_set = false
+        push_coverage(mut coverage, code, resource, .Disabled, false, 0, 0, "source_disabled")
+        put_rule(mut rules, code, resource, move st)
+        return
+    }
+    if obs.optional_absent || (obs.source == "docker" && config.docker is .Auto && obs.status == .Unavailable) {
+        let st = take_rule(mut rules, code, resource)
+        st.active_warning = false
+        st.active_critical = false
+        st.collector_failure_count = 0
+        st.recovery_warning = 0
+        st.first_observed_set = false
+        push_coverage(mut coverage, code, resource, .OptionalAbsent, false, 0, 0, "optional_docker_absent")
+        put_rule(mut rules, code, resource, move st)
+        return
+    }
+    if obs.status == .Collecting {
+        let st = take_rule(mut rules, code, resource)
+        push_coverage(mut coverage, code, resource, .Waiting, false, 0, 0, "collecting")
+        put_rule(mut rules, code, resource, move st)
+        return
+    }
+    let captured = obs.captured_ns ?? now_ns
+    let fresh_success = source_is_fresh(obs.status, .Some(captured), now_ns, max_age_ns)
+    if fresh_success {
+        let st = take_rule(mut rules, code, resource)
+        st.collector_failure_count = 0
+        if st.active_warning {
+            st.recovery_warning += 1
+            if st.recovery_warning >= RECOVERY_SAMPLES {
+                st.active_warning = false
+                st.recovery_warning = 0
+                st.first_observed_set = false
+                st.warning_since_ns = .None
+            } else {
+                // Retain evidence while requiring the second fresh recovery sample.
+                st.last_fresh_at_ns = now_ns
+                let first_observed = if st.first_observed_set { st.first_observed_ns } else { now_ns }
+                diagnostics.push(Diagnostic {
+                    code: code,
+                    severity: .Warning,
+                    resource: resource.clone(),
+                    observed_value: st.last_value,
+                    threshold: COLLECTOR_FAILURE_THRESHOLD.to_f64(),
+                    unit: "consecutive_failures",
+                    window_ns: 0,
+                    observed_window_ns: 0,
+                    first_observed_ns: first_observed,
+                    observed_at_ns: .Some(now_ns),
+                    fresh: true,
+                    age_ns: .None,
+                    state_detail: "recovering",
+                    suggestion: suggestion_for(code),
+                })
+            }
+        } else {
+            st.recovery_warning = 0
+            st.warning_since_ns = .None
+            st.first_observed_set = false
+        }
+        if st.active_warning {
+            push_coverage(mut coverage, code, resource, .Evaluated, true, 0, 0, "recovering")
+        } else {
+            push_coverage(mut coverage, code, resource, .Evaluated, true, 0, 0, "ok")
+        }
+        put_rule(mut rules, code, resource, move st)
+        return
+    }
+
+    // Failure observation: unavailable, stale, or an overdue Ok sample.
+    let st = take_rule(mut rules, code, resource)
+    let failures = match obs.failures {
+        .Some(n) => {
+            if n > 0 {
+                n
+            } else {
+                st.collector_failure_count + 1
+            }
+        },
+        .None => st.collector_failure_count + 1,
+    }
+    st.collector_failure_count = failures
+    if failures >= COLLECTOR_FAILURE_THRESHOLD {
+        if !st.active_warning {
+            st.active_warning = true
+            st.warning_since_ns = .Some(now_ns)
+            st.first_observed_ns = now_ns
+            st.first_observed_set = true
+        }
+        st.recovery_warning = 0
+        let first_observed = if st.first_observed_set { st.first_observed_ns } else { now_ns }
+        st.last_value = failures.to_f64()
+        st.last_threshold = COLLECTOR_FAILURE_THRESHOLD.to_f64()
+        st.last_unit = "consecutive_failures"
+        st.last_window_ns = 0
+        st.last_observed_window_ns = 0
+        st.last_observed_at_ns = now_ns
+        st.last_state_detail = ""
+        st.last_fresh_at_ns = now_ns
+        diagnostics.push(Diagnostic {
+            code: code,
+            severity: .Warning,
+            resource: resource.clone(),
+            observed_value: failures.to_f64(),
+            threshold: COLLECTOR_FAILURE_THRESHOLD.to_f64(),
+            unit: "consecutive_failures",
+            window_ns: 0,
+            observed_window_ns: 0,
+            first_observed_ns: first_observed,
+            observed_at_ns: .Some(now_ns),
+            fresh: true,
+            age_ns: .None,
+            state_detail: "",
+            suggestion: suggestion_for(code),
+        })
+        push_coverage(mut coverage, code, resource, .Evaluated, true, 0, 0, "alert")
+    } else {
+        let status = if obs.status == .Stale || (obs.status == .Ok && !fresh_success) {
+            RuleStatus.Stale
+        } else {
+            RuleStatus.Waiting
+        }
+        let fresh = status == .Waiting
+        push_coverage(mut coverage, code, resource, status, fresh, 0, 0, "failure_streak_short")
+    }
+    put_rule(mut rules, code, resource, move st)
+}
+
+priv fn evaluate_collectors(
+    mut rules: Map<str, RuleState>,
+    mut diagnostics: Vec<Diagnostic>,
+    mut coverage: Vec<CoverageEntry>,
+    snapshot: Snapshot,
+    config: Config,
+    inputs: Vec<CollectorInput>,
+    now_ns: u64,
+    max_age_ns: u64
+) {
+    let obs: Vec<CollectorObs> = []
+    let consumed: Vec<str> = []
+
+    // Built-in snapshot sources. External records override matching names.
+    let snapshot_sources: Vec<str> = ["cpu", "memory", "disk", "processes", "docker"]
+    for name in snapshot_sources {
+        let status = if name == "cpu" {
+            snapshot.cpu.status
+        } else if name == "memory" {
+            snapshot.memory.status
+        } else if name == "disk" {
+            snapshot.root.status
+        } else if name == "processes" {
+            snapshot.processes.status
+        } else {
+            snapshot.docker.status
+        }
+        let captured = if name == "cpu" {
+            snapshot.cpu.captured_ns
+        } else if name == "memory" {
+            snapshot.memory.captured_ns
+        } else if name == "disk" {
+            snapshot.root.captured_ns
+        } else if name == "processes" {
+            snapshot.processes.captured_ns
+        } else {
+            snapshot.docker.captured_ns
+        }
+        let overridden = for ec in inputs {
+            if ec.source == name {
+                add_collector_obs(
+                    mut obs,
+                    ec.source,
+                    ec.status,
+                    ec.enabled,
+                    ec.optional_absent,
+                    .Some(ec.consecutive_failures),
+                    ec.captured_ns
+                )
+                consumed.push(ec.source.clone())
+                break true
+            }
+        } else {
+            false
+        }
+        if !overridden {
+            add_collector_obs(mut obs, name, status, true, false, .None, captured)
+        }
+    }
+    for ec in inputs {
+        if !vec_has_name(consumed, ec.source) {
+            add_collector_obs(
+                mut obs,
+                ec.source,
+                ec.status,
+                ec.enabled,
+                ec.optional_absent,
+                .Some(ec.consecutive_failures),
+                ec.captured_ns
+            )
+        }
+    }
+    for o in obs {
+        eval_collector_obs(mut rules, mut diagnostics, mut coverage, o, config, now_ns, max_age_ns)
+    }
+}

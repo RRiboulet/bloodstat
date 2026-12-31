@@ -1,0 +1,554 @@
+/// Ownership: phone Overview, shell, warning and ASCII palette tests.
+namespace main
+
+test "dashboard phone 48x26 overview is sparse single column within bounds" {
+    let live = dash_test_live()
+    let empty: Vec<Diagnostic> = []
+    live.diagnostics = DiagnosticReport { diagnostics: empty, coverage: live.diagnostics.coverage.clone() }
+    let history = dash_test_history(live)
+    for size in [(48u64, 26u64), (44u64, 26u64), (40u64, 24u64)] {
+        let lines = render_dashboard(live, history, NavigationState.new(), dash_test_opts(.Ascii, size.0, size.1, 300_000_000_000))
+        dash_test_assert_frame(lines.clone(), size.0, size.1, true)
+        assert lines.len() <= size.1 - 1
+        let text = dash_test_text(lines.clone())
+        assert lines[0].starts_with("bloodstat")
+        assert lines[0].contains("lab-host | 1h 2m 5s")
+        assert !lines[0].contains("[1 Overview]")
+        assert !lines[0].contains("LIVE")
+        assert !lines[0].contains("frame")
+        assert !lines[0].contains("win ")
+        assert text.split("lab-host").len() - 1 == 1
+        assert text.contains("CPU")
+        assert text.contains("Memory")
+        assert text.contains("Disk /")
+        assert text.contains("Network v")
+        assert text.contains("Docker")
+        assert text.contains("Top processes")
+        assert text.contains("CPU") && text.contains("MEM")
+        assert text.contains("database")
+        assert text.contains("python3")
+        assert text.contains("1.0 GiB")
+        assert text.contains("2.0 MiB")
+        assert text.contains("1-6 views  ? help  q quit")
+        assert !text.contains("Attention")
+        assert !text.contains("Coverage")
+        assert !text.contains("omitted")
+        assert !text.contains("Warning:")
+        assert !text.contains("fresh")
+        assert !text.contains("•")
+    }
+    let primary = render_dashboard(live, history, NavigationState.new(), dash_test_opts(.Ascii, 48, 26, 300_000_000_000))
+    assert primary.len() == 25
+    assert primary[primary.len() - 1].contains("1-6 views  ? help  q quit")
+    // The 48-column primary bar is compact (10 cells) and much shorter than the
+    // 20-cell desktop bar.
+    assert dash_test_text(primary).contains("[######----]")
+}
+
+test "dashboard phone overview shows one plain language warning contributor and stale age" {
+    let live = dash_test_live()
+    let history = dash_test_history(live)
+    let disk_total = 100u64 * 1_073_741_824
+    let disk_used = 92u64 * 1_073_741_824
+    live.snapshot.root = DiskSource {
+        status: .Ok,
+        captured_ns: .Some(2_000_000_000),
+        total_bytes: .Some(disk_total),
+        used_bytes: .Some(disk_used),
+        available_bytes: .Some(disk_total - disk_used),
+    }
+    let diags: Vec<Diagnostic> = [
+        dash_test_diag(.DiskUsageHigh, .Warning, "disk:/", 92.0, 80.0, true, .Some(3_000_000_000)),
+        dash_test_diag(.CpuUsageHigh, .Info, "cpu:aggregate", 95.0, 90.0, true, .Some(1_000_000_000)),
+    ]
+    live.diagnostics = DiagnosticReport { diagnostics: diags, coverage: live.diagnostics.coverage.clone() }
+    let docker_containers = live.snapshot.docker.containers.clone()
+    live.snapshot.docker = DockerSource {
+        status: .Stale,
+        captured_ns: .Some(1_000_000_000),
+        containers: docker_containers,
+    }
+    let lines = render_dashboard(live, history, NavigationState.new(), dash_test_opts(.Ascii, 48, 26, 300_000_000_000))
+    dash_test_assert_frame(lines.clone(), 48, 26, true)
+    let text = dash_test_text(lines.clone())
+    assert lines.len() == 25
+    assert text.contains("Warning: Disk 92.0% full (limit 80%) - 5 Storage")
+    assert text.split("Warning:").len() - 1 == 1
+    assert !text.contains("Critical:")
+    assert !text.contains("Attention")
+    assert !text.contains("Coverage")
+    assert !text.contains("omitted")
+    assert text.contains("92.0%")
+    assert text.contains("92.0/100.0 GiB")
+    assert text.contains("stale 1.0s")
+    assert text.contains("2 running, 0 stopped")
+    // The reserved warning slot keeps the resource rows at the same row whether
+    // there are zero, one or many diagnostics.
+    let healthy = live.clone()
+    let empty: Vec<Diagnostic> = []
+    healthy.diagnostics = DiagnosticReport { diagnostics: empty, coverage: healthy.diagnostics.coverage.clone() }
+    let healthy_lines = render_dashboard(healthy, history, NavigationState.new(), dash_test_opts(.Ascii, 48, 26, 300_000_000_000))
+    assert healthy_lines.len() == lines.len()
+    let .Some(warn_cpu) = dash_test_line_index(healthy_lines, "CPU") else { assert false }
+    let .Some(finding_cpu) = dash_test_line_index(lines, "CPU") else { assert false }
+    assert warn_cpu == finding_cpu
+}
+
+test "dashboard phone warning maps collector failures to human names and routes" {
+    let base = dash_test_live()
+    let history = dash_test_history(base)
+    let empty_cov: Vec<CoverageEntry> = []
+    let resources: Vec<str> = [
+        "collector:disk",
+        "collector:cpu",
+        "collector:memory",
+        "collector:processes",
+        "collector:docker",
+        "collector:network",
+        "storage:devices",
+    ]
+    let labels: Vec<str> = [
+        "Warning: Disk",
+        "Warning: CPU",
+        "Warning: Memory",
+        "Warning: Processes",
+        "Warning: Docker",
+        "Warning: Network",
+        "Warning: Storage",
+    ]
+    let paths: Vec<str> = [
+        "5 Storage",
+        "6 System",
+        "6 System",
+        "2 Processes",
+        "3 Docker",
+        "4 Network",
+        "5 Storage",
+    ]
+    let ci = 0u64
+    while ci < resources.len() {
+        base.diagnostics = DiagnosticReport {
+            diagnostics: [dash_test_diag(.CollectorFailure, .Warning, resources[ci].clone(), 3.0, 3.0, true, .Some(1_000_000_000))],
+            coverage: empty_cov.clone(),
+        }
+        let lines = render_dashboard(base, history, NavigationState.new(), dash_test_opts(.Ascii, 48, 26, 300_000_000_000))
+        dash_test_assert_frame(lines.clone(), 48, 26, true)
+        let text = dash_test_text(lines)
+        assert !text.contains("collector:")
+        assert text.contains(labels[ci])
+        assert text.contains(" - ${paths[ci]}")
+        ci += 1
+    }
+    base.diagnostics = DiagnosticReport {
+        diagnostics: [dash_test_diag(.CollectorFailure, .Warning, "collector:custom-source", 3.0, 3.0, true, .Some(1_000_000_000))],
+        coverage: empty_cov,
+    }
+    let unknown_text = dash_test_text(render_dashboard(base, history, NavigationState.new(), dash_test_opts(.Ascii, 48, 26, 300_000_000_000)))
+    assert unknown_text.contains("Warning: Collector")
+    assert !unknown_text.contains("collector:")
+    assert !unknown_text.contains(" - ")
+}
+
+test "dashboard phone warning priority follows documented D1 order" {
+    let base = dash_test_live()
+    let history = dash_test_history(base)
+    let empty_cov: Vec<CoverageEntry> = []
+    let warning = dash_test_diag(.CollectorFailure, .Warning, "collector:docker", 3.0, 3.0, true, .Some(1_000_000_000))
+    let critical = dash_test_diag(.MemoryAvailableLow, .Critical, "memory:available", 5.0, 5.0, true, .Some(1_000_000_000))
+    let critical_first: Vec<Diagnostic> = [critical.clone(), warning.clone()]
+    let warning_first: Vec<Diagnostic> = [warning.clone(), critical.clone()]
+    for diags in [critical_first, warning_first] {
+        base.diagnostics = DiagnosticReport { diagnostics: diags.clone(), coverage: empty_cov.clone() }
+        let text = dash_test_text(render_dashboard(base, history, NavigationState.new(), dash_test_opts(.Ascii, 48, 26, 300_000_000_000)))
+        assert text.contains("Critical: Memory")
+        assert !text.contains("Warning: Docker")
+    }
+    let cpu_warning = dash_test_diag(.CpuUsageHigh, .Warning, "cpu:aggregate", 93.0, 90.0, true, .Some(1_000_000_000))
+    let disk_warning = dash_test_diag(.DiskUsageHigh, .Warning, "disk:/", 92.0, 80.0, true, .Some(1_000_000_000))
+    let cpu_first: Vec<Diagnostic> = [cpu_warning.clone(), disk_warning.clone()]
+    let disk_first: Vec<Diagnostic> = [disk_warning.clone(), cpu_warning.clone()]
+    for diags in [cpu_first, disk_first] {
+        base.diagnostics = DiagnosticReport { diagnostics: diags.clone(), coverage: empty_cov.clone() }
+        let text = dash_test_text(render_dashboard(base, history, NavigationState.new(), dash_test_opts(.Ascii, 48, 26, 300_000_000_000)))
+        assert text.contains("Warning: CPU")
+        assert !text.contains("Warning: Disk")
+    }
+}
+
+test "dashboard phone overview inline states zeros missing and keyboard states" {
+    let empty: Vec<Diagnostic> = []
+    let live = dash_test_live()
+    let history = dash_test_history(live)
+    live.diagnostics = DiagnosticReport { diagnostics: empty.clone(), coverage: live.diagnostics.coverage.clone() }
+    live.snapshot.cpu = CpuSource { status: .Stale, captured_ns: .Some(0), usage_percent: .Some(42.0), cores: .Some(4) }
+    live.snapshot.memory.status = .Unavailable
+    live.snapshot.root.status = .Disabled
+    live.network.aggregate_rx_bytes_per_second = .Some(0.0)
+    live.network.aggregate_tx_bytes_per_second = .Some(0.0)
+    live.snapshot.docker = DockerSource { status: .Ok, captured_ns: .Some(2_000_000_000), containers: [] }
+    let lines = render_dashboard(live, history, NavigationState.new(), dash_test_opts(.Ascii, 48, 26, 300_000_000_000))
+    dash_test_assert_frame(lines.clone(), 48, 26, true)
+    let text = dash_test_text(lines.clone())
+    assert text.contains("stale 2.0s | last 42.0%")
+    assert text.contains("Memory  unavailable")
+    assert text.contains("Disk /  disabled")
+    assert text.contains("v 0 B/s  ^ 0 B/s")
+    assert text.contains("0 running | 0 stopped")
+    assert !text.contains("Attention")
+
+    let missing = dash_test_live()
+    missing.diagnostics = DiagnosticReport { diagnostics: empty.clone(), coverage: missing.diagnostics.coverage.clone() }
+    missing.snapshot.cpu = CpuSource { status: .Ok, captured_ns: .Some(2_000_000_000), usage_percent: .None, cores: .Some(4) }
+    missing.snapshot.docker = DockerSource { status: .Disabled, captured_ns: .None, containers: [] }
+    let missing_lines = render_dashboard(missing, history, NavigationState.new(), dash_test_opts(.Ascii, 48, 26, 300_000_000_000))
+    dash_test_assert_frame(missing_lines.clone(), 48, 26, true)
+    let missing_text = dash_test_text(missing_lines.clone())
+    assert missing_text.contains(">CPU     n/a")
+    assert missing_text.contains("Docker  disabled")
+    assert !missing_text.contains("0 running")
+    let collecting = dash_test_live()
+    collecting.diagnostics = DiagnosticReport { diagnostics: empty.clone(), coverage: collecting.diagnostics.coverage.clone() }
+    collecting.snapshot.docker = DockerSource { status: .Collecting, captured_ns: .None, containers: [] }
+    let collecting_text = dash_test_text(render_dashboard(collecting, history, NavigationState.new(), dash_test_opts(.Ascii, 48, 26, 300_000_000_000)))
+    assert collecting_text.contains("Docker  collecting")
+    assert !collecting_text.contains("0 running")
+
+    let healthy = dash_test_live()
+    healthy.diagnostics = DiagnosticReport { diagnostics: empty.clone(), coverage: healthy.diagnostics.coverage.clone() }
+    let paused = NavigationState.new()
+    paused.paused = true
+    paused.focus = 2
+    let paused_lines = render_dashboard(healthy, history, paused, dash_test_opts(.Ascii, 48, 26, 300_000_000_000))
+    dash_test_assert_frame(paused_lines.clone(), 48, 26, true)
+    assert paused_lines[0].contains("bloodstat") && paused_lines[0].contains("PAUSED")
+    assert !paused_lines[0].contains("LIVE")
+    let paused_text = dash_test_text(paused_lines.clone())
+    assert paused_text.contains(">Disk /")
+    assert paused_text.contains("1-6 views  ? help  q quit")
+    assert !paused_text.contains("p:on")
+    assert !paused_text.contains("w 5m")
+    assert !paused_text.contains("Enter open")
+
+    let search = NavigationState.new()
+    search.search_mode = true
+    search.search_buffer = "prod"
+    let search_lines = render_dashboard(healthy, history, search, dash_test_opts(.Ascii, 48, 26, 300_000_000_000))
+    dash_test_assert_frame(search_lines.clone(), 48, 26, true)
+    let search_footer = search_lines[search_lines.len() - 1]
+    assert search_footer.contains("/prod_")
+    assert search_footer.contains("Enter accept")
+    assert search_footer.contains("Esc cancel")
+    assert !search_footer.contains("q quit")
+
+    let help = NavigationState.new()
+    help.help_visible = true
+    let help_lines = render_dashboard(healthy, history, help, dash_test_opts(.Ascii, 48, 26, 300_000_000_000))
+    dash_test_assert_frame(help_lines.clone(), 48, 26, true)
+    let help_footer = help_lines[help_lines.len() - 1]
+    assert help_footer.contains("Esc")
+    assert help_footer.contains("q quit")
+    assert dash_test_text(help_lines).contains("current 5m")
+
+    let palettes: Vec<Palette> = [.TrueColor, .Ansi256, .Ansi16, .Mono, .Ascii]
+    for palette in palettes {
+        let lines = render_dashboard(healthy, history, NavigationState.new(), dash_test_opts(palette, 48, 26, 300_000_000_000))
+        dash_test_assert_frame(lines, 48, 26, palette == .Ascii)
+    }
+}
+
+test "dashboard shared phone shell covers all six views with blood dividers" {
+    let live = dash_test_live()
+    let empty: Vec<Diagnostic> = []
+    live.diagnostics = DiagnosticReport { diagnostics: empty, coverage: live.diagnostics.coverage.clone() }
+    let history = dash_test_history(live)
+    let views: Vec<View> = [.Overview, .Processes, .Docker, .Network, .Storage, .System]
+    for view in views {
+        for size in [(40u64, 24u64), (44u64, 26u64), (48u64, 26u64)] {
+            let state = NavigationState.new()
+            state.view = view
+            let lines = render_dashboard(live, history, state, dash_test_opts(.Ascii, size.0, size.1, 300_000_000_000))
+            dash_test_assert_frame(lines.clone(), size.0, size.1, true)
+            let text = dash_test_text(lines.clone())
+            let rule = std.text.repeat("-", size.0)
+            let has_rule = false
+            for line in lines.clone() {
+                if line == rule { has_rule = true }
+            }
+            assert has_rule
+            assert lines[0].starts_with("bloodstat")
+            if view == .Overview {
+                assert lines[0].contains("lab-host |")
+                assert !text.contains("[1 Overview]")
+            } else {
+                assert lines[0].contains("[${View.number(view)} ${View.title(view)}]")
+            }
+            let footer = lines[lines.len() - 1]
+            assert footer.contains("1-6 views  ? help  q quit")
+            assert !footer.contains("p:")
+            assert !footer.contains("w 5m")
+            assert !footer.contains("Enter open")
+            let paused = NavigationState.new()
+            paused.view = view
+            paused.paused = true
+            let paused_lines = render_dashboard(live, history, paused, dash_test_opts(.Ascii, size.0, size.1, 300_000_000_000))
+            dash_test_assert_frame(paused_lines.clone(), size.0, size.1, true)
+            assert paused_lines[0].contains("PAUSED")
+            assert !paused_lines[0].contains("LIVE")
+            let search = NavigationState.new()
+            search.view = view
+            search.search_mode = true
+            search.search_buffer = "db"
+            let search_lines = render_dashboard(live, history, search, dash_test_opts(.Ascii, size.0, size.1, 300_000_000_000))
+            dash_test_assert_frame(search_lines.clone(), size.0, size.1, true)
+            let sf = search_lines[search_lines.len() - 1]
+            assert sf.contains("/db_")
+            assert sf.contains("Enter accept")
+            assert sf.contains("Esc cancel")
+            assert !sf.contains("q quit")
+            let help = NavigationState.new()
+            help.view = view
+            help.help_visible = true
+            let help_lines = render_dashboard(live, history, help, dash_test_opts(.Ascii, size.0, size.1, 300_000_000_000))
+            dash_test_assert_frame(help_lines.clone(), size.0, size.1, true)
+            let hf = help_lines[help_lines.len() - 1]
+            assert hf.contains("Esc") && hf.contains("q quit")
+            assert dash_test_text(help_lines).contains("current 5m")
+            let mono = render_dashboard(live, history, NavigationState.new(), dash_test_opts(.Mono, size.0, size.1, 300_000_000_000))
+            assert !dash_test_text(mono).contains("38;")
+        }
+    }
+    let tc = render_dashboard(live, history, NavigationState.new(), dash_test_opts(.TrueColor, 48, 26, 300_000_000_000))
+    let tc_text = dash_test_text(tc.clone())
+    assert tc_text.contains("1;38;2;220;31;58")
+    assert tc_text.contains("2;38;2;255;66;88")
+    let mut_rule_styled = false
+    for line in tc {
+        if line.contains("255;66;88") && line.contains("──") { mut_rule_styled = true }
+    }
+    assert mut_rule_styled
+    let a256 = dash_test_text(render_dashboard(live, history, NavigationState.new(), dash_test_opts(.Ansi256, 48, 26, 300_000_000_000)))
+    assert a256.contains("1;38;5;161")
+    assert a256.contains("38;5;203")
+    let a16 = dash_test_text(render_dashboard(live, history, NavigationState.new(), dash_test_opts(.Ansi16, 48, 26, 300_000_000_000)))
+    assert a16.contains("1;91")
+    assert a16.contains("91")
+}
+
+test "dashboard phone compact 100 percent values are never truncated" {
+    let live = dash_test_live()
+    let history = dash_test_history(live)
+    let empty: Vec<Diagnostic> = []
+    live.diagnostics = DiagnosticReport { diagnostics: empty, coverage: live.diagnostics.coverage.clone() }
+    live.snapshot.cpu = CpuSource { status: .Ok, captured_ns: .Some(2_000_000_000), usage_percent: .Some(100.0), cores: .Some(4) }
+    live.snapshot.memory = MemorySource { status: .Ok, captured_ns: .Some(2_000_000_000), total_bytes: .Some(8_000_000_000), available_bytes: .Some(0) }
+    live.snapshot.root = DiskSource { status: .Ok, captured_ns: .Some(2_000_000_000), total_bytes: .Some(100_000_000_000), used_bytes: .Some(100_000_000_000), available_bytes: .Some(0) }
+    live.storage.mounts[0].total_bytes = .Some(100_000_000_000)
+    live.storage.mounts[0].used_bytes = .Some(100_000_000_000)
+    live.storage.mounts[0].available_bytes = .Some(0)
+    live.host.memory_available_bytes = .Some(0)
+    live.host.memory_used_bytes = .Some(8_000_000_000)
+    live.host.per_core = [HostCoreMetrics { name: "cpu0", usage_percent: .Some(100.0) }]
+    for width in [40u64, 44, 48] {
+        let lines = render_dashboard(live, history, NavigationState.new(), dash_test_opts(.Ascii, width, 26, 300_000_000_000))
+        dash_test_assert_frame(lines.clone(), width, 26, true)
+        let text = dash_test_text(lines.clone())
+        let cpu_ok = false
+        let memory_ok = false
+        let disk_ok = false
+        for line in lines.clone() {
+            if line.starts_with(">CPU") && line.contains("100.0%") { cpu_ok = true }
+            if line.contains("Memory") && line.contains("100.0%") { memory_ok = true }
+            if line.contains("Disk /") && line.contains("100.0%") { disk_ok = true }
+        }
+        assert cpu_ok && memory_ok && disk_ok
+        assert !text.contains("10...")
+    }
+    let storage_state = NavigationState.new()
+    storage_state.view = .Storage
+    let storage_lines = render_dashboard(live, history, storage_state, dash_test_opts(.Ascii, 48, 26, 300_000_000_000))
+    dash_test_assert_frame(storage_lines.clone(), 48, 26, true)
+    let storage_text = dash_test_text(storage_lines.clone())
+    assert storage_text.contains("100.0%")
+    assert !storage_text.contains("10...")
+    let system_state = NavigationState.new()
+    system_state.view = .System
+    let system_lines = render_dashboard(live, history, system_state, dash_test_opts(.Ascii, 48, 26, 300_000_000_000))
+    dash_test_assert_frame(system_lines.clone(), 48, 26, true)
+    let system_text = dash_test_text(system_lines.clone())
+    assert system_text.contains("100.0%")
+    assert !system_text.contains("10...")
+}
+
+test "dashboard phone container warnings keep short id reason and stale marker" {
+    let id = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let short = "0123456789ab"
+    let base = dash_test_live()
+    let history = dash_test_history(base)
+    let codes: Vec<RuleCode> = [.ContainerUnhealthy, .ContainerRestartLoop]
+    let reasons: Vec<str> = ["unhealthy", "restarting"]
+    let units: Vec<str> = ["state", "restarts"]
+    assert codes.len() == 2 && reasons.len() == 2 && units.len() == 2
+    let severities: Vec<DiagnosticSeverity> = [.Warning, .Critical]
+    let labels: Vec<str> = ["Warning:", "Critical:"]
+    assert severities.len() == 2 && labels.len() == 2
+    let ci = 0u64
+    while ci < codes.len() {
+        let si = 0u64
+        while si < severities.len() {
+            for width in [40u64, 48] {
+                let live = dash_test_live()
+                live.diagnostics = DiagnosticReport {
+                    diagnostics: [
+                        Diagnostic {
+                            code: codes[ci],
+                            severity: severities[si],
+                            resource: "container:${id}",
+                            observed_value: 1.0,
+                            threshold: 1.0,
+                            unit: units[ci].clone(),
+                            window_ns: 0,
+                            observed_window_ns: 0,
+                            first_observed_ns: 2_000_000_000,
+                            observed_at_ns: .Some(2_000_000_000),
+                            fresh: false,
+                            age_ns: .Some(3_000_000_000),
+                            state_detail: reasons[ci].clone(),
+                            suggestion: "",
+                        },
+                    ],
+                    coverage: [],
+                }
+                let lines = render_dashboard(live, history, NavigationState.new(), dash_test_opts(.Ascii, width, 26, 300_000_000_000))
+                dash_test_assert_frame(lines.clone(), width, 26, true)
+                let text = dash_test_text(lines.clone())
+                assert text.contains(labels[si])
+                assert text.contains(short)
+                assert !text.contains(id)
+                assert !text.contains("container:")
+                assert text.contains(reasons[ci])
+                assert text.contains("stale")
+                if width == 48 {
+                    assert text.contains("stale 3.0s")
+                }
+            }
+            si += 1
+        }
+        ci += 1
+    }
+}
+
+test "dashboard phone ascii glyphs preserve user unicode and colored palettes" {
+    let base = dash_test_live()
+    base.snapshot.docker.status = .Stale
+    base.snapshot.docker.captured_ns = .Some(1_000_000_000)
+    base.snapshot.cpu = CpuSource { status: .Stale, captured_ns: .Some(0), usage_percent: .Some(42.0), cores: .Some(4) }
+    let history = dash_test_history(base)
+    let views: Vec<View> = [.Overview, .Processes, .Docker, .Network, .Storage, .System]
+    for view in views {
+        for size in [(40u64, 24u64), (48u64, 26u64)] {
+            let state = NavigationState.new()
+            state.view = view
+            let lines = render_dashboard(base, history, state, dash_test_opts(.Ascii, size.0, size.1, 300_000_000_000))
+            dash_test_assert_frame(lines.clone(), size.0, size.1, true)
+            dash_test_assert_ascii_bytes(lines)
+        }
+    }
+    let proc_inspect = NavigationState.new()
+    proc_inspect.view = .Processes
+    proc_inspect.selected_process = .Some(ProcessIdentity { pid: 42, start_time_ticks: 777 })
+    proc_inspect.inspected_process = .Some(ProcessIdentity { pid: 42, start_time_ticks: 777 })
+    dash_test_assert_ascii_bytes(render_dashboard(base, history, proc_inspect, dash_test_opts(.Ascii, 48, 26, 300_000_000_000)))
+    let containers = dashboard_container_items(base)
+    let container_inspect = NavigationState.new()
+    container_inspect.view = .Docker
+    container_inspect.selected_container = .Some(ContainerItem.key(containers[0]))
+    container_inspect.inspected_container = container_inspect.selected_container.clone()
+    dash_test_assert_ascii_bytes(render_dashboard(base, history, container_inspect, dash_test_opts(.Ascii, 48, 26, 300_000_000_000)))
+    let cw = dash_test_live()
+    cw.diagnostics = DiagnosticReport {
+        diagnostics: [
+            Diagnostic {
+                code: .ContainerUnhealthy,
+                severity: .Warning,
+                resource: "container:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                observed_value: 1.0,
+                threshold: 1.0,
+                unit: "state",
+                window_ns: 0,
+                observed_window_ns: 0,
+                first_observed_ns: 2_000_000_000,
+                observed_at_ns: .Some(2_000_000_000),
+                fresh: false,
+                age_ns: .Some(3_000_000_000),
+                state_detail: "unhealthy",
+                suggestion: "",
+            },
+        ],
+        coverage: [],
+    }
+    let cw_history = dash_test_history(cw)
+    for width in [40u64, 48] {
+        let lines = render_dashboard(cw, cw_history, NavigationState.new(), dash_test_opts(.Ascii, width, 26, 300_000_000_000))
+        dash_test_assert_frame(lines.clone(), width, 26, true)
+        dash_test_assert_ascii_bytes(lines)
+    }
+
+    // ASCII palette still preserves user-supplied Unicode data across views.
+    let unicode = dash_test_live()
+    unicode.host.hostname = .Some("hôte-界")
+    unicode.host.kernel = .Some("6.8é")
+    unicode.processes.records[0].name = "café"
+    unicode.snapshot.docker = DockerSource {
+        status: .Ok,
+        captured_ns: .Some(2_000_000_000),
+        containers: [ContainerEntry { name: "café", status: "Up 1 minute (healthy)" }],
+    }
+    unicode.network.interfaces = [
+        NetworkInterfaceMetrics { name: "ethé", is_loopback: false, rx_bytes_per_second: .Some(1024.0), tx_bytes_per_second: .Some(2048.0) },
+    ]
+    unicode.storage.mounts[1].mount_point = "/données"
+    let unicode_history = dash_test_history(unicode)
+    let view_tokens: Vec<str> = ["hôte-界", "café", "café", "ethé", "/données", "hôte-界"]
+    let vi = 0u64
+    while vi < views.len() {
+        let state = NavigationState.new()
+        state.view = views[vi]
+        let lines = render_dashboard(unicode, unicode_history, state, dash_test_opts(.Ascii, 48, 26, 300_000_000_000))
+        dash_test_assert_frame(lines.clone(), 48, 26, true)
+        let text = dash_test_text(lines.clone())
+        assert text.contains(view_tokens[vi])
+        if views[vi] == .System { assert text.contains("6.8é") }
+        vi += 1
+    }
+
+    // Colored and monochrome palettes keep the Unicode glyph set.
+    let colored = dash_test_live()
+    let colored_history = dash_test_history(colored)
+    let palettes: Vec<Palette> = [.TrueColor, .Ansi256, .Ansi16, .Mono]
+    for palette in palettes {
+        let state = NavigationState.new()
+        let lines = render_dashboard(colored, colored_history, state, dash_test_opts(palette, 48, 26, 300_000_000_000))
+        dash_test_assert_frame(lines.clone(), 48, 26, palette == .Ascii)
+        let text = dash_test_text(lines.clone())
+        assert text.contains("lab-host •")
+        assert text.contains("— 5 Storage")
+        assert text.contains("↓ 2.0 KiB/s")
+        assert text.contains("running ·")
+        assert text.contains("─")
+    }
+    let colored_views: Vec<View> = [.Overview, .Processes, .Docker, .Network, .Storage, .System]
+    let colored_glyphs: Vec<str> = ["•", "·", "·", "↓", "·", "•"]
+    let cvi = 0u64
+    while cvi < colored_views.len() {
+        let state = NavigationState.new()
+        state.view = colored_views[cvi]
+        let text = dash_test_text(render_dashboard(colored, colored_history, state, dash_test_opts(.TrueColor, 48, 26, 300_000_000_000)))
+        assert text.contains(colored_glyphs[cvi])
+        assert text.contains("─")
+        cvi += 1
+    }
+    let tc_state = NavigationState.new()
+    let tc_text = dash_test_text(render_dashboard(colored, colored_history, tc_state, dash_test_opts(.TrueColor, 48, 26, 300_000_000_000)))
+    assert tc_text.contains("1;38;2;220;31;58")
+    assert tc_text.contains("2;38;2;255;66;88")
+}

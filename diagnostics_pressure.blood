@@ -1,0 +1,367 @@
+/// Ownership: disk, memory, CPU, and load pressure diagnostic rules.
+namespace main
+
+priv fn evaluate_disk(
+    mut rules: Map<str, RuleState>,
+    mut diagnostics: Vec<Diagnostic>,
+    mut coverage: Vec<CoverageEntry>,
+    snapshot: Snapshot,
+    config: Config,
+    now_ns: u64,
+    max_age_ns: u64
+) {
+    let resource = "disk:/"
+    let code = RuleCode.DiskUsageHigh
+    if snapshot.root.status == .Disabled {
+        evaluate_numeric_unfresh(
+            mut rules,
+            mut diagnostics,
+            mut coverage,
+            code,
+            resource,
+            .Disabled,
+            false,
+            "source_disabled",
+            now_ns,
+            0,
+            "percent"
+        )
+        return
+    }
+    if !source_is_fresh(snapshot.root.status, snapshot.root.captured_ns, now_ns, max_age_ns) {
+        let status = rule_status_from_source(snapshot.root.status, snapshot.root.captured_ns, now_ns, max_age_ns)
+        let reason = reason_from_source(snapshot.root.status, snapshot.root.captured_ns, now_ns, max_age_ns)
+        evaluate_numeric_unfresh(
+            mut rules,
+            mut diagnostics,
+            mut coverage,
+            code,
+            resource,
+            status,
+            false,
+            reason,
+            now_ns,
+            0,
+            "percent"
+        )
+        return
+    }
+    let .Some(value) = disk_used_percent(snapshot.root) else {
+        evaluate_numeric_unfresh(
+            mut rules,
+            mut diagnostics,
+            mut coverage,
+            code,
+            resource,
+            .Unavailable,
+            false,
+            "metric_unavailable",
+            now_ns,
+            0,
+            "percent"
+        )
+        return
+    }
+    evaluate_numeric_fresh(
+        mut rules,
+        mut diagnostics,
+        mut coverage,
+        code,
+        resource,
+        value,
+        config.thresholds.disk_warning,
+        config.thresholds.disk_critical,
+        false,
+        0,
+        0,
+        PERCENT_HYSTERESIS,
+        now_ns,
+        "percent"
+    )
+}
+
+priv fn memory_available_percent(m: MemorySource) -> Option<f64> {
+    let .Some(total) = m.total_bytes else { return .None }
+    let .Some(available) = m.available_bytes else { return .None }
+    if total == 0 {
+        return .None
+    }
+    let avail = std.num.min(available, total)
+    .Some(std.num.clamp((avail.to_f64() * 100.0) / total.to_f64(), 0.0, 100.0))
+}
+
+priv fn evaluate_memory(
+    mut rules: Map<str, RuleState>,
+    mut diagnostics: Vec<Diagnostic>,
+    mut coverage: Vec<CoverageEntry>,
+    snapshot: Snapshot,
+    config: Config,
+    now_ns: u64,
+    max_age_ns: u64
+) {
+    let resource = "memory:available"
+    let code = RuleCode.MemoryAvailableLow
+    if snapshot.memory.status == .Disabled {
+        evaluate_numeric_unfresh(
+            mut rules,
+            mut diagnostics,
+            mut coverage,
+            code,
+            resource,
+            .Disabled,
+            false,
+            "source_disabled",
+            now_ns,
+            0,
+            "percent"
+        )
+        return
+    }
+    if !source_is_fresh(snapshot.memory.status, snapshot.memory.captured_ns, now_ns, max_age_ns) {
+        let status = rule_status_from_source(snapshot.memory.status, snapshot.memory.captured_ns, now_ns, max_age_ns)
+        let reason = reason_from_source(snapshot.memory.status, snapshot.memory.captured_ns, now_ns, max_age_ns)
+        evaluate_numeric_unfresh(
+            mut rules,
+            mut diagnostics,
+            mut coverage,
+            code,
+            resource,
+            status,
+            false,
+            reason,
+            now_ns,
+            0,
+            "percent"
+        )
+        return
+    }
+    let .Some(value) = memory_available_percent(snapshot.memory) else {
+        evaluate_numeric_unfresh(
+            mut rules,
+            mut diagnostics,
+            mut coverage,
+            code,
+            resource,
+            .Unavailable,
+            false,
+            "metric_unavailable",
+            now_ns,
+            0,
+            "percent"
+        )
+        return
+    }
+    evaluate_numeric_fresh(
+        mut rules,
+        mut diagnostics,
+        mut coverage,
+        code,
+        resource,
+        value,
+        config.thresholds.memory_available_warning,
+        config.thresholds.memory_available_critical,
+        true,
+        0,
+        0,
+        PERCENT_HYSTERESIS,
+        now_ns,
+        "percent"
+    )
+}
+
+priv fn evaluate_cpu(
+    mut rules: Map<str, RuleState>,
+    mut diagnostics: Vec<Diagnostic>,
+    mut coverage: Vec<CoverageEntry>,
+    snapshot: Snapshot,
+    config: Config,
+    now_ns: u64,
+    max_age_ns: u64
+) {
+    let resource = "cpu:aggregate"
+    let code = RuleCode.CpuUsageHigh
+    if snapshot.cpu.status == .Disabled {
+        evaluate_numeric_unfresh(
+            mut rules,
+            mut diagnostics,
+            mut coverage,
+            code,
+            resource,
+            .Disabled,
+            false,
+            "source_disabled",
+            now_ns,
+            CPU_WARNING_WINDOW_NS,
+            "percent"
+        )
+        return
+    }
+    if !source_is_fresh(snapshot.cpu.status, snapshot.cpu.captured_ns, now_ns, max_age_ns) {
+        let status = rule_status_from_source(snapshot.cpu.status, snapshot.cpu.captured_ns, now_ns, max_age_ns)
+        let reason = reason_from_source(snapshot.cpu.status, snapshot.cpu.captured_ns, now_ns, max_age_ns)
+        evaluate_numeric_unfresh(
+            mut rules,
+            mut diagnostics,
+            mut coverage,
+            code,
+            resource,
+            status,
+            false,
+            reason,
+            now_ns,
+            CPU_WARNING_WINDOW_NS,
+            "percent"
+        )
+        return
+    }
+    if snapshot.cpu.usage_percent.is_none() {
+        evaluate_numeric_unfresh(
+            mut rules,
+            mut diagnostics,
+            mut coverage,
+            code,
+            resource,
+            .Unavailable,
+            false,
+            "metric_unavailable",
+            now_ns,
+            CPU_WARNING_WINDOW_NS,
+            "percent"
+        )
+        return
+    }
+    let .Some(value) = snapshot.cpu.usage_percent else { return }
+    evaluate_numeric_fresh(
+        mut rules,
+        mut diagnostics,
+        mut coverage,
+        code,
+        resource,
+        value,
+        config.thresholds.cpu_warning,
+        config.thresholds.cpu_critical,
+        false,
+        CPU_WARNING_WINDOW_NS,
+        CPU_CRITICAL_WINDOW_NS,
+        PERCENT_HYSTERESIS,
+        now_ns,
+        "percent"
+    )
+}
+
+priv fn evaluate_load(
+    mut rules: Map<str, RuleState>,
+    mut diagnostics: Vec<Diagnostic>,
+    mut coverage: Vec<CoverageEntry>,
+    snapshot: Snapshot,
+    load: LoadInput,
+    now_ns: u64,
+    max_age_ns: u64
+) {
+    let resource = "load:1m"
+    let code = RuleCode.LoadPerCoreHigh
+    if load.status == .Disabled {
+        evaluate_numeric_unfresh(
+            mut rules,
+            mut diagnostics,
+            mut coverage,
+            code,
+            resource,
+            .Disabled,
+            false,
+            "source_disabled",
+            now_ns,
+            LOAD_WINDOW_NS,
+            "load_per_core"
+        )
+        return
+    }
+    if load.load1.is_none() {
+        let status = if load.status == .Collecting { RuleStatus.Waiting } else { RuleStatus.Unavailable }
+        let reason = if load.status == .Collecting { "collecting" } else { "metric_unavailable" }
+        evaluate_numeric_unfresh(
+            mut rules,
+            mut diagnostics,
+            mut coverage,
+            code,
+            resource,
+            status,
+            false,
+            reason,
+            now_ns,
+            LOAD_WINDOW_NS,
+            "load_per_core"
+        )
+        return
+    }
+    let captured = load.captured_ns ?? now_ns
+    if !source_is_fresh(load.status, .Some(captured), now_ns, max_age_ns) {
+        let status = rule_status_from_source(load.status, .Some(captured), now_ns, max_age_ns)
+        let reason = reason_from_source(load.status, .Some(captured), now_ns, max_age_ns)
+        evaluate_numeric_unfresh(
+            mut rules,
+            mut diagnostics,
+            mut coverage,
+            code,
+            resource,
+            status,
+            false,
+            reason,
+            now_ns,
+            LOAD_WINDOW_NS,
+            "load_per_core"
+        )
+        return
+    }
+    let .Some(load1) = load.load1 else { return }
+    let cores_opt = if load.cores is .Some(_) { load.cores } else { snapshot.cpu.cores }
+    let .Some(cores) = cores_opt else {
+        evaluate_numeric_unfresh(
+            mut rules,
+            mut diagnostics,
+            mut coverage,
+            code,
+            resource,
+            .Unavailable,
+            false,
+            "cores_unavailable",
+            now_ns,
+            LOAD_WINDOW_NS,
+            "load_per_core"
+        )
+        return
+    }
+    if cores == 0 {
+        evaluate_numeric_unfresh(
+            mut rules,
+            mut diagnostics,
+            mut coverage,
+            code,
+            resource,
+            .Unavailable,
+            false,
+            "cores_unavailable",
+            now_ns,
+            LOAD_WINDOW_NS,
+            "load_per_core"
+        )
+        return
+    }
+    let value = load1 / cores.to_f64()
+    evaluate_numeric_fresh(
+        mut rules,
+        mut diagnostics,
+        mut coverage,
+        code,
+        resource,
+        value,
+        LOAD_WARNING_PER_CORE,
+        LOAD_CRITICAL_PER_CORE,
+        false,
+        LOAD_WINDOW_NS,
+        LOAD_WINDOW_NS,
+        LOAD_HYSTERESIS,
+        now_ns,
+        "load_per_core"
+    )
+}
