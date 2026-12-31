@@ -106,6 +106,71 @@ priv fn dash_overview_proc_block(
     out
 }
 
+priv fn dash_proc_desktop_header(width: u64, stale: bool) -> str {
+    if width < 40 {
+        return if stale { "  PID LAST NAME" } else { "  PID NAME" }
+    }
+    if width < 60 {
+        return if stale {
+            "  PID USER CPU% RSS LAST NAME"
+        } else {
+            "  ${dash_pad_left("PID", 5)} ${dash_cell("USER", 6)} ${dash_pad_left("CPU%", 7)} ${dash_pad_left("RSS", 8)} NAME"
+        }
+    }
+    if width < 80 {
+        return if stale {
+            "  ${dash_pad_left("PID", 5)} ${dash_cell("USER", 6)} ${dash_pad_left("CPU%", 7)} ${dash_pad_left("RSS", 8)} ${dash_cell("LAST", 4)} NAME"
+        } else {
+            "  ${dash_pad_left("PID", 5)} ${dash_cell("USER", 6)} ${dash_pad_left("CPU%", 7)} ${dash_pad_left("RSS", 8)} NAME"
+        }
+    }
+    if stale {
+        return "  ${dash_pad_left("PID", 6)} ${dash_cell("USER", 10)} ${dash_pad_left("CPU%", 7)} ${dash_pad_left("RSS", 9)} ${dash_cell("LAST", 4)} NAME"
+    }
+    "  ${dash_pad_left("PID", 6)} ${dash_cell("USER", 10)} ${dash_pad_left("CPU%", 7)} ${dash_pad_left("RSS", 9)} NAME"
+}
+
+priv fn dash_proc_desktop_row(item: ProcessItem, selected: bool, width: u64, stale: bool) -> str {
+    let marker = if selected { ">" } else { " " }
+    let user = match item.user {
+        .Some(u) => sanitize(u),
+        .None => "-",
+    }
+    let cpu = dash_fmt_pct(item.cpu_percent)
+    let rss = match item.rss_bytes {
+        .Some(v) => dash_fmt_bytes(v),
+        .None => "n/a",
+    }
+    let name = sanitize(item.name)
+    if width < 40 {
+        let head = if stale {
+            "${marker} ${item.pid} last "
+        } else {
+            "${marker} ${item.pid} "
+        }
+        let used = display_width(head)
+        let name_w = if width > used { width - used } else { 1u64 }
+        return truncate_cells("${head}${short_name(name, name_w)}", width)
+    }
+    if stale && width < 60 {
+        // Narrow stale rows stay one line: keep every field and mark the
+        // retained metrics explicitly with `last` even without color.
+        let head = "${marker} ${item.pid} ${user} ${cpu} ${rss} last "
+        let used = display_width(head)
+        let name_w = if width > used { width - used } else { 1u64 }
+        return truncate_cells("${head}${short_name(name, name_w)}", width)
+    }
+    let last_cell = if stale { " ${dash_cell("last", 4)}" } else { "" }
+    let head = if width < 80 {
+        "${marker} ${dash_pad_left("${item.pid}", 5)} ${dash_cell(user, 6)} ${dash_pad_left(cpu, 7)} ${dash_pad_left(rss, 8)}${last_cell} "
+    } else {
+        "${marker} ${dash_pad_left("${item.pid}", 6)} ${dash_cell(user, 10)} ${dash_pad_left(cpu, 7)} ${dash_pad_left(rss, 9)}${last_cell} "
+    }
+    let used = display_width(head)
+    let name_w = if width > used { width - used } else { 1u64 }
+    truncate_cells("${head}${short_name(name, name_w)}", width)
+}
+
 priv fn dash_process_detail(
     live: LiveSnapshot,
     history: LiveHistory,
@@ -119,19 +184,27 @@ priv fn dash_process_detail(
     if content_cap == 0 {
         return out
     }
+    let measure = std.num.min(width, 160)
+    let body_end = dash_desktop_body_end(measure, content_cap)
+    dash_desktop_frame_open(mut out, measure, opts.palette, content_cap)
     let .Some(id) = state.inspected_process else {
-        dash_push_line(mut out, "No process inspected.", width, content_cap, .Muted)
+        dash_push_line(mut out, "No process inspected.", measure, body_end, .Muted)
+        dash_desktop_frame_close(mut out, measure, opts.palette, content_cap)
         return out
     }
     let rows = dashboard_process_rows(live)
     let item_opt = NavigationState.inspected_item(state, rows)
     if state.inspected_missing || item_opt is .None {
-        dash_push_line(mut out, "Process ${ProcessIdentity.describe(id)} is no longer present.", width, content_cap, .Warning)
-        dash_push_line(mut out, "Inspected identity disappeared; selection and filter are preserved.", width, content_cap, .Muted)
-        dash_push_line(mut out, "  Identity: PID ${id.pid}, start ticks ${id.start_time_ticks}", width, content_cap, .Muted)
+        dash_push_line(mut out, "Process ${ProcessIdentity.describe(id)} is no longer present.", measure, body_end, .Warning)
+        dash_push_line(mut out, "Inspected identity disappeared; selection and filter are preserved.", measure, body_end, .Muted)
+        dash_push_line(mut out, "  Identity: PID ${id.pid}, start ticks ${id.start_time_ticks}", measure, body_end, .Muted)
+        dash_desktop_frame_close(mut out, measure, opts.palette, content_cap)
         return out
     }
-    let .Some(item) = item_opt else { return out }
+    let .Some(item) = item_opt else {
+        dash_desktop_frame_close(mut out, measure, opts.palette, content_cap)
+        return out
+    }
     let status = dash_freshness(
         live.snapshot.processes.status,
         live.snapshot.processes.captured_ns,
@@ -150,39 +223,40 @@ priv fn dash_process_detail(
         .Some(v) => dash_fmt_pct(.Some(v)),
         .None => "n/a",
     }
-    dash_push_line(mut out, "Process ${item.pid}  ${sanitize(item.name)}", width, content_cap, .Heading)
-    if width < 40 {
-        dash_push_line(mut out, "PID ${item.pid} start ${item.start_time_ticks}", width, content_cap, .Plain)
-        dash_push_line(mut out, "Name ${sanitize(item.name)}", width, content_cap, .Plain)
-        dash_push_line(mut out, "User ${user}", width, content_cap, .Plain)
-        dash_push_line(mut out, "CPU ${cpu}", width, content_cap, .Plain)
-        dash_push_line(mut out, "RSS ${rss}", width, content_cap, .Plain)
-        dash_push_line(mut out, "Source ${status}", width, content_cap, source_role)
+    dash_push_line(mut out, "Process ${item.pid}  ${sanitize(item.name)}", measure, body_end, .Heading)
+    if measure < 40 {
+        dash_push_line(mut out, "PID ${item.pid} start ticks ${item.start_time_ticks}", measure, body_end, .Plain)
+        dash_push_line(mut out, "Name ${sanitize(item.name)}", measure, body_end, .Plain)
+        dash_push_line(mut out, "User ${user}", measure, body_end, .Plain)
+        dash_push_line(mut out, "CPU ${cpu}", measure, body_end, .Plain)
+        dash_push_line(mut out, "RSS ${rss}", measure, body_end, .Plain)
+        dash_push_line(mut out, "Source ${status}", measure, body_end, source_role)
     } else {
-        dash_push_line(mut out, "  PID:      ${item.pid}", width, content_cap, .Plain)
-        dash_push_line(mut out, "  Identity: PID ${item.pid}, start ticks ${item.start_time_ticks}", width, content_cap, .Plain)
-        dash_push_line(mut out, "  Name:     ${sanitize(item.name)}", width, content_cap, .Plain)
-        dash_push_line(mut out, "  User:     ${user}", width, content_cap, .Plain)
-        dash_push_line(mut out, "  CPU:      ${cpu}", width, content_cap, .Plain)
-        dash_push_line(mut out, "  RSS:      ${rss}", width, content_cap, .Plain)
-        dash_push_line(mut out, "  Source:   ${status}", width, content_cap, source_role)
+        dash_push_line(mut out, "  PID:      ${item.pid}", measure, body_end, .Plain)
+        dash_push_line(mut out, "  Identity: PID ${item.pid}, start ticks ${item.start_time_ticks}", measure, body_end, .Plain)
+        dash_push_line(mut out, "  Name:     ${sanitize(item.name)}", measure, body_end, .Plain)
+        dash_push_line(mut out, "  User:     ${user}", measure, body_end, .Plain)
+        dash_push_line(mut out, "  CPU:      ${cpu}", measure, body_end, .Plain)
+        dash_push_line(mut out, "  RSS:      ${rss}", measure, body_end, .Plain)
+        dash_push_line(mut out, "  Source:   ${status}", measure, body_end, source_role)
     }
-    if out.len() < content_cap {
+    if out.len() < body_end {
         let key = "${item.pid}:${item.start_time_ticks}"
         let now = live.snapshot.captured_ns
         let cpu_trend = dash_trend_auto(
             history.process_cpu_percent.window(key, now, view_ns),
-            12,
+            if measure >= 80 { 12 } else { 8 },
             opts.palette
         )
         let rss_trend = dash_trend_auto(
             history.process_rss_bytes.window(key, now, view_ns),
-            12,
+            if measure >= 80 { 12 } else { 8 },
             opts.palette
         )
-        dash_push_line(mut out, "  CPU trend (${dash_window_label(view_ns)}): ${cpu_trend}", width, content_cap, .Muted)
-        dash_push_line(mut out, "  RSS trend (${dash_window_label(view_ns)}): ${rss_trend}", width, content_cap, .Muted)
+        dash_push_line(mut out, "  CPU trend (${dash_window_label(view_ns)}): ${cpu_trend}", measure, body_end, .Muted)
+        dash_push_line(mut out, "  RSS trend (${dash_window_label(view_ns)}): ${rss_trend}", measure, body_end, .Muted)
     }
+    dash_desktop_frame_close(mut out, measure, opts.palette, content_cap)
     out
 }
 
@@ -202,10 +276,13 @@ priv fn dash_render_processes(
     if content_cap == 0 {
         return out
     }
+    let measure = std.num.min(width, 160)
+    let body_end = dash_desktop_body_end(measure, content_cap)
+    dash_desktop_frame_open(mut out, measure, opts.palette, content_cap)
     let rows = dashboard_process_rows(live)
     let vis = NavigationState.visible_processes(state, rows)
     let proc_status = live.snapshot.processes.status
-    let status = dash_freshness(
+    let phase = dash_desktop_state_phrase(
         proc_status,
         live.snapshot.processes.captured_ns,
         live.snapshot.captured_ns
@@ -219,47 +296,47 @@ priv fn dash_render_processes(
     } else {
         .Heading
     }
+    let sep = dash_phone_sep(opts.palette)
     let rev = if state.reverse { " rev" } else { "" }
     let filter = if state.process_filter.is_empty() {
         ""
     } else {
-        " filter=\"${sanitize(state.process_filter)}\""
+        "${sep}filter=\"${sanitize(state.process_filter)}\""
     }
-    let summary = "${dash_focus_mark(state, 0)}Processes  ${status}  rows ${vis.len()}/${rows.len()}  sort ${SortKey.label(state.sort_key)}${rev}${filter}"
-    dash_push_line(mut out, summary, width, content_cap, summary_role)
+    let phase_part = if phase.is_empty() { "" } else { "  ${phase}" }
+    let summary = "${dash_focus_mark(state, 0)}Processes${phase_part}  ${vis.len()} rows${sep}sort ${SortKey.label(state.sort_key)}${rev}${filter}"
+    dash_push_line(mut out, summary, measure, body_end, summary_role)
 
     if proc_status != .Ok && proc_status != .Stale && vis.is_empty() {
-        dash_push_line(mut out, "  ${dash_status(proc_status)}", width, content_cap, .Muted)
+        dash_push_line(mut out, "  no current process sample", measure, body_end, .Muted)
+        dash_desktop_frame_close(mut out, measure, opts.palette, content_cap)
         return out
     }
-    let has_more = vis.len() > 0
-    let bottom_reserve = if has_more && content_cap >= 4 { 1u64 } else { 0u64 }
-    let body_cap = if content_cap > 1 + bottom_reserve {
-        content_cap - 1 - bottom_reserve
+    let header_text = dash_proc_desktop_header(measure, proc_status == .Stale)
+    dash_push_line(mut out, header_text, measure, body_end, .Heading)
+    if vis.is_empty() {
+        if !state.process_filter.is_empty() {
+            dash_push_line(
+                mut out,
+                "  no processes match filter: ${sanitize(state.process_filter)}",
+                measure,
+                body_end,
+                .Muted
+            )
+        } else {
+            dash_push_line(mut out, "  no readable processes", measure, body_end, .Muted)
+        }
+        dash_desktop_frame_close(mut out, measure, opts.palette, content_cap)
+        return out
+    }
+    let info_reserve = if body_end > out.len() { 1u64 } else { 0u64 }
+    let table_cap = if body_end > out.len() + info_reserve {
+        body_end - out.len() - info_reserve
     } else {
         0u64
     }
-    if body_cap == 0 {
-        return out
-    }
-    let header_text = if width < 40 {
-        "  PID NAME"
-    } else if width < 80 {
-        " PID USER CPU RSS NAME"
-    } else {
-        "  PID    USER       CPU%   RSS       NAME"
-    }
-    dash_push_line(mut out, header_text, width, content_cap, .Heading)
-    if vis.is_empty() {
-        if !state.process_filter.is_empty() {
-            dash_push_line(mut out, "  (no processes match filter: ${sanitize(state.process_filter)})", width, content_cap, .Muted)
-        } else {
-            dash_push_line(mut out, "  (no readable processes)", width, content_cap, .Muted)
-        }
-        return out
-    }
-    let table_cap = if body_cap > 1 { body_cap - 1 } else { 0u64 }
     if table_cap == 0 {
+        dash_desktop_frame_close(mut out, measure, opts.palette, content_cap)
         return out
     }
     let selected_idx = NavigationState.selected_index(state, rows)
@@ -281,37 +358,18 @@ priv fn dash_render_processes(
     while i < end {
         let item = vis[i]
         let selected = state.selected_process is .Some(id) && id == item.identity()
-        let marker = if selected { ">" } else { " " }
-        let user = match item.user {
-            .Some(u) => sanitize(u),
-            .None => "-",
-        }
-        let cpu = dash_fmt_pct(item.cpu_percent)
-        let rss = match item.rss_bytes {
-            .Some(v) => dash_fmt_bytes(v),
-            .None => "n/a",
-        }
-        let name = sanitize(item.name)
-        let line = if width < 40 {
-            "${marker}${item.pid} ${short_name(name, 16)}"
-        } else if width < 80 {
-            let head = "${marker}${dash_pad_left("${item.pid}", 5)} ${dash_cell(user, 8)} ${dash_cell(cpu, 6)} ${dash_cell(rss, 7)} "
-            let used = display_width(head)
-            let name_w = if width > used { width - used } else { 1 }
-            "${head}${short_name(name, name_w)}"
+        let role: DashRole = if selected {
+            .Selected
+        } else if proc_status == .Stale {
+            .Stale
         } else {
-            let head = "${marker} ${dash_pad_left("${item.pid}", 7)} ${dash_cell(user, 10)} ${dash_cell(cpu, 6)} ${dash_cell(rss, 9)} "
-            let used = display_width(head)
-            let name_w = if width > used { width - used } else { 6 }
-            "${head}${short_name(name, name_w)}"
+            .Plain
         }
-        let role: DashRole = if selected { .Selected } else { .Plain }
-        dash_push_line(mut out, line, width, content_cap, role)
+        dash_push_line(mut out, dash_proc_desktop_row(item, selected, measure, proc_status == .Stale), measure, body_end, role)
         i += 1
     }
-    if bottom_reserve > 0 || vis.len() > table_cap || start > 0 {
-        dash_push_line(mut out, "  rows ${start + 1}-${end} of ${vis.len()}", width, content_cap, .Muted)
-    }
+    dash_push_line(mut out, "  rows ${start + 1}-${end} of ${vis.len()}", measure, body_end, .Muted)
+    dash_desktop_frame_close(mut out, measure, opts.palette, content_cap)
     out
 }
 

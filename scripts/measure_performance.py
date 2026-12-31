@@ -754,13 +754,15 @@ def measure_input_response(
         consecutive_timeouts = 0
         if error is None:
             for index in range(max(0, settings.key_events)):
-                expected = "LIVE" if index % 2 == 0 else "PAUSED"
+                expected_paused = index % 2 == 1
                 start = time.monotonic()
                 session.write(b"p")
                 got: Optional[float] = None
                 while time.monotonic() - start < settings.input_timeout_s:
                     session._poll_child()
-                    if expected in session.screen.text():
+                    lines = session.screen.lines()
+                    head = lines[0] if lines else ""
+                    if ("PAUSED" in head) == expected_paused and "LIVE" not in head:
                         got = (time.monotonic() - start) * 1000.0
                         break
                     session.read_available(0.002)
@@ -1225,11 +1227,11 @@ def size():
 
 def draw():
     cols, rows = size()
-    status = "PAUSED" if state["paused"] else "LIVE"
+    status = " PAUSED" if state["paused"] else ""
     lines = [
-        f"bloodstat [{state['view']}] {status} frame {state['frame']} {host}",
+        f"bloodstat [{state['view']}]{status} {host}",
         "CPU 2.0%  Mem 40.0%  Disk / 10.0%  Docker ok",
-        "1-6 views  p pause  q quit",
+        "1-6 views  ? help  q quit",
     ]
     out = "\x1b[2J\x1b[H" + "\r\n".join(lines[:max(1, rows)])[:2000]
     sys.stdout.write(out)

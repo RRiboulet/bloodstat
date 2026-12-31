@@ -1,129 +1,156 @@
 /// Ownership: desktop header/footer, shared phone shell, phone helpers and help.
 namespace main
 
-priv fn dash_header(state: NavigationState, width: u64) -> str {
-    let mode = if state.paused { "PAUSED" } else { "LIVE" }
-    let core = "[${View.number(state.view)} ${View.title(state.view)}]  ${mode}"
-    let brand = "bloodstat  "
-    if display_width(brand) + display_width(core) <= width {
-        return truncate_cells("${brand}${core}", width)
+priv fn dash_desktop_uptime(seconds: Option<f64>) -> str {
+    match seconds {
+        .Some(s) if std.f64.is_finite(s) && s >= 0.0 && s <= 9_000_000_000_000.0 => {
+            let total = s.to_u64()
+            let days = total / 86_400
+            let hours = (total % 86_400) / 3600
+            let minutes = (total % 3600) / 60
+            let uptime = if days > 0 {
+                if hours > 0 { "${days}d ${hours}h" } else { "${days}d" }
+            } else if hours > 0 {
+                "${hours}h ${minutes}m"
+            } else if minutes > 0 {
+                "${minutes}m"
+            } else {
+                "${total}s"
+            }
+            "${uptime} uptime"
+        },
+        _ => "uptime n/a",
     }
-    if display_width(core) <= width {
-        return truncate_cells(core, width)
+}
+
+priv fn dash_desktop_identity(host: str, uptime: str, max_cells: u64, palette: Palette) -> str {
+    let dot = dash_phone_bullet(palette)
+    let full = "${host}${dot}${uptime}"
+    if display_width(full) <= max_cells {
+        return full
     }
-    let compact = "${View.number(state.view)} ${View.title(state.view)} ${mode}"
+    let uw = display_width(uptime)
+    let dot_w = display_width(dot)
+    if max_cells > uw + dot_w + 1 {
+        let host_w = max_cells - uw - dot_w
+        return "${truncate_cells(host, host_w)}${dot}${uptime}"
+    }
+    if max_cells >= uw {
+        return truncate_cells(uptime, max_cells)
+    }
+    truncate_cells(full, max_cells)
+}
+
+priv fn dash_header(live: LiveSnapshot, state: NavigationState, palette: Palette, width: u64) -> str {
+    let host = match live.host.hostname {
+        .Some(h) => sanitize(h),
+        .None => "unavailable",
+    }
+    if state.view == .Overview {
+        let uptime = dash_desktop_uptime(live.host.uptime_s)
+        let measure = std.num.min(width, 80)
+        let identity = dash_desktop_identity(host, uptime, measure, palette)
+        let brand = if state.paused { "bloodstat  PAUSED" } else { "bloodstat" }
+        if display_width(brand) + 1 + display_width(identity) <= measure {
+            let gap = measure - display_width(brand) - display_width(identity)
+            return truncate_cells("${brand}${std.text.repeat(" ", gap)}${identity}", measure)
+        }
+        if state.paused {
+            let prefix = "PAUSED "
+            if measure > display_width(prefix) {
+                let avail = measure - display_width(prefix)
+                let id = dash_desktop_identity(host, uptime, avail, palette)
+                let gap = avail - display_width(id)
+                return "${prefix}${std.text.repeat(" ", gap)}${id}"
+            }
+            return truncate_cells("PAUSED", measure)
+        }
+        return truncate_cells(identity, measure)
+    }
+    let title = "[${View.number(state.view)} ${View.title(state.view)}]"
+    let full = if state.paused {
+        "bloodstat  ${title}  PAUSED"
+    } else {
+        "bloodstat  ${title}"
+    }
+    if display_width(full) <= width {
+        return truncate_cells(full, width)
+    }
+    let state_title = if state.paused { "${title}  PAUSED" } else { title }
+    if display_width(state_title) <= width {
+        return truncate_cells(state_title, width)
+    }
+    let compact = if state.paused {
+        "${View.number(state.view)} ${View.title(state.view)} PAUSED"
+    } else {
+        "${View.number(state.view)} ${View.title(state.view)}"
+    }
     if display_width(compact) <= width {
         return truncate_cells(compact, width)
     }
-    let tiny = "[${View.number(state.view)}] ${mode}"
+    let tiny = if state.paused {
+        "${View.number(state.view)} PAUSED"
+    } else {
+        "[${View.number(state.view)}]"
+    }
     if display_width(tiny) <= width {
         return truncate_cells(tiny, width)
     }
-    truncate_cells(mode, width)
+    if state.paused && width >= display_width("PAUSED") {
+        return truncate_cells("PAUSED", width)
+    }
+    truncate_cells(title, width)
 }
 
 priv fn dash_footer(state: NavigationState, window: str, width: u64) -> str {
+    let _ = window
     if state.search_mode {
-        let filter_note = if state.view == .Docker { " (container filter)" } else { "" }
-        let full_suffix = "  Enter accept  Esc cancel${filter_note}"
-        let min_suffix = "  Enter accept  Esc cancel"
-        let suffix = if display_width("/xx_") + display_width(full_suffix) <= width {
-            full_suffix
-        } else {
-            min_suffix
-        }
+        let suffix = "  Enter accept  Esc cancel"
         let prefix = "/"
-        let budget = width - display_width(prefix) - display_width(suffix)
-        if budget >= 1 {
+        if display_width(prefix) + display_width(suffix) + 2 <= width {
+            let budget = width - display_width(prefix) - display_width(suffix)
             let buf = prefix_cells(state.search_buffer, budget - 1)
             return truncate_cells("${prefix}${buf}_${suffix}", width)
         }
-        return truncate_cells("${prefix}_${min_suffix}", width)
+        return truncate_cells("${prefix}_${suffix}", width)
     }
     if state.help_visible {
-        let full = "Esc close help  ? toggle  q quit"
+        let full = "Esc close  ? help  q quit"
         if display_width(full) <= width {
             return truncate_cells(full, width)
         }
-        let compact = "Esc close  ? help  q quit"
+        let compact = "Esc close  ?  q quit"
         if display_width(compact) <= width {
             return truncate_cells(compact, width)
         }
         return truncate_cells("Esc ? q", width)
     }
-    if state.view == .Processes && state.inspected_process is .Some(_) {
-        let full = "Esc back  p pause  ? help  q quit"
+    let inspecting = (state.view == .Processes && state.inspected_process is .Some(_))
+        || (state.view == .Docker && state.inspected_container is .Some(_))
+    if inspecting {
+        let full = "Esc back  ? help  q quit"
         if display_width(full) <= width {
             return truncate_cells(full, width)
         }
-        return truncate_cells("Esc back  p  ?  q quit", width)
-    }
-    if state.view == .Docker && state.inspected_container is .Some(_) {
-        let full = "Esc back  p pause  ? help  q quit"
-        if display_width(full) <= width {
-            return truncate_cells(full, width)
+        let compact = "Esc back  ?  q quit"
+        if display_width(compact) <= width {
+            return truncate_cells(compact, width)
         }
-        return truncate_cells("Esc back  p  ?  q quit", width)
-    }
-    let paused = if state.paused { "on" } else { "off" }
-    let compact = "1-6 p:${paused} w ${window} ? q"
-    if state.view == .Overview {
-        let full = "1-6 views  Tab focus  Enter open  p:${paused}  w ${window}  ? help  q quit"
-        if display_width(full) <= width {
-            return truncate_cells(full, width)
-        }
-        let medium = "1-6  Tab  Enter  p:${paused}  w ${window}  ?  q"
-        if display_width(medium) <= width {
-            return truncate_cells(medium, width)
-        }
-        return truncate_cells(compact, width)
-    }
-    if state.view == .Processes {
-        let full = "1-6 views  j/k  Enter inspect  / search  s sort  r rev  p:${paused}  w ${window}  ? help  q quit"
-        if display_width(full) <= width {
-            return truncate_cells(full, width)
-        }
-        let medium = "1-6  j/k  Enter  /  s  r  p:${paused}  w ${window}  ?  q"
-        if display_width(medium) <= width {
-            return truncate_cells(medium, width)
-        }
-        let small = "1-6  /  Enter  p:${paused}  w ${window}  ?  q"
-        if display_width(small) <= width {
-            return truncate_cells(small, width)
-        }
-        return truncate_cells(compact, width)
-    }
-    if state.view == .Docker {
-        let full = "1-6 views  j/k  Enter inspect  / filter  p:${paused}  w ${window}  ? help  q quit"
-        if display_width(full) <= width {
-            return truncate_cells(full, width)
-        }
-        let medium = "1-6  j/k  Enter  /  p:${paused}  w ${window}  ?  q"
-        if display_width(medium) <= width {
-            return truncate_cells(medium, width)
-        }
-        let small = "1-6  /  Enter  p:${paused}  w ${window}  ?  q"
-        if display_width(small) <= width {
-            return truncate_cells(small, width)
-        }
-        return truncate_cells(compact, width)
+        return truncate_cells("Esc ? q", width)
     }
     let back = if state.history.len() > 0 { "Esc back  " } else { "" }
-    let full = "1-6 views  Tab focus  ${back}p:${paused}  w ${window}  ? help  q quit"
+    let full = "${back}1-6 views  ? help  q quit"
     if display_width(full) <= width {
         return truncate_cells(full, width)
     }
-    let medium = "1-6  Tab  ${back}p:${paused}  w ${window}  ?  q"
-    if display_width(medium) <= width {
-        return truncate_cells(medium, width)
+    let compact = "${back}1-6 ? q"
+    if display_width(compact) <= width {
+        return truncate_cells(compact, width)
     }
-    if state.history.len() > 0 {
-        let small = "Esc back  1-6  p:${paused}  w ${window}  ?  q"
-        if display_width(small) <= width {
-            return truncate_cells(small, width)
-        }
+    if display_width("1-6 ? q") <= width {
+        return truncate_cells("1-6 ? q", width)
     }
-    truncate_cells(compact, width)
+    truncate_cells("? q", width)
 }
 
 /// Shared shell boundary for all six views. Phone Overview uses the same
@@ -438,7 +465,7 @@ priv fn dash_render_help(
                 width
             ))
         } else if state.view == .Overview {
-            out.push(truncate_cells("Overview resource order: CPU, Memory, Disk /, Network, Disk I/O, Docker; lists below.", width))
+            out.push(truncate_cells("Overview resource order: CPU, Memory, Disk, Network, Docker; Enter drills down; 2-6 lists/detail.", width))
         } else if state.view == .Docker {
             out.push(truncate_cells("Docker identity uses the full container ID when reported; missing access and empty inventory are distinct.", width))
             if out.len() < content_cap {

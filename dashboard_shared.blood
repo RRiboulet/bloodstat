@@ -453,3 +453,67 @@ priv fn dash_push_wrapped(
         i += 1
     }
 }
+
+/// Desktop section frame: a breathing blank and thin rule under the header,
+/// plus a closing rule at the last content row. Disabled at short heights and
+/// below 40 columns so compact fallbacks keep every essential value.
+priv fn dash_desktop_frame_enabled(measure: u64, content_cap: u64) -> bool {
+    measure >= 40 && content_cap >= 12
+}
+
+priv fn dash_desktop_frame_open(mut out: Vec<DashLine>, measure: u64, palette: Palette, content_cap: u64) {
+    if dash_desktop_frame_enabled(measure, content_cap) {
+        out.push(dash_blank())
+        out.push(dash_phone_rule(measure, palette))
+    }
+}
+
+priv fn dash_desktop_frame_close(mut out: Vec<DashLine>, measure: u64, palette: Palette, content_cap: u64) {
+    if dash_desktop_frame_enabled(measure, content_cap) && content_cap > 0 {
+        while out.len() + 1 < content_cap {
+            out.push(dash_blank())
+        }
+        if out.len() < content_cap {
+            out.push(dash_phone_rule(measure, palette))
+        }
+    }
+}
+
+/// Last row index available to view content, leaving room for the closing rule
+/// when the desktop frame is active.
+priv fn dash_desktop_body_end(measure: u64, content_cap: u64) -> u64 {
+    if dash_desktop_frame_enabled(measure, content_cap) && content_cap > 0 {
+        content_cap - 1
+    } else {
+        content_cap
+    }
+}
+
+/// Desktop abnormal-source phrase; healthy sources render no routine status.
+priv fn dash_desktop_state_phrase(status: SourceStatus, captured: Option<u64>, now_ns: u64) -> str {
+    match status {
+        .Ok => "",
+        .Stale => match captured {
+            .Some(at) => "stale ${dash_desktop_age(dash_age_ns(now_ns, at))}",
+            .None => "stale",
+        },
+        .Collecting => "collecting",
+        .Unavailable => "unavailable",
+        .Disabled => "disabled",
+    }
+}
+
+priv fn dash_desktop_state_role(status: SourceStatus) -> DashRole {
+    if status == .Stale {
+        .Stale
+    } else if status != .Ok {
+        .Muted
+    } else {
+        .Plain
+    }
+}
+
+/// Desktop metric bar without brackets, aligned with the Overview meter.
+priv fn dash_desktop_bar(pct: f64, width: u64, palette: Palette) -> str {
+    dash_overview_bar(pct, width, palette)
+}
