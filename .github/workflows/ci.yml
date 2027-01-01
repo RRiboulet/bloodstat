@@ -144,8 +144,7 @@ jobs:
             --ro-bind / /
             --proc /proc
             --dev /dev
-            --dir /dev/pts
-            --dev-bind /dev/pts /dev/pts
+            # bwrap --dev provides private devpts; binding host /dev/pts breaks PTY allocation.
             --tmpfs /tmp
             --dir /tmp/home
             --dir /tmp/run
