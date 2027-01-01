@@ -45,13 +45,14 @@ jobs:
       - name: Ensure bubblewrap and sandbox prerequisites
         run: |
           set -euo pipefail
-          if [ ! -x /usr/bin/bwrap ] || [ ! -x /usr/sbin/ip ] || [ ! -x /usr/bin/setpriv ]; then
+          if [ ! -x /usr/bin/bwrap ] || [ ! -x /usr/sbin/ip ] || [ ! -x /usr/bin/setpriv ] || [ ! -x /usr/bin/unshare ]; then
             sudo apt-get update
             sudo apt-get install -y --no-install-recommends bubblewrap iproute2 util-linux
           fi
           test -x /usr/bin/bwrap
           test -x /usr/sbin/ip
           test -x /usr/bin/setpriv
+          test -x /usr/bin/unshare
           if [ "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || true)" = "1" ]; then
             printf '%s\n' \
               'abi <abi/4.0>,' \
@@ -135,13 +136,11 @@ jobs:
             --new-session
             --unshare-user
             --unshare-pid
-            --unshare-net
             --unshare-ipc
             --unshare-uts
             --unshare-cgroup-try
             --hostname bloodstat-ci
             --cap-drop ALL
-            --cap-add CAP_NET_ADMIN
             --clearenv
             --ro-bind / /
             --proc /proc
@@ -172,11 +171,15 @@ jobs:
           if [ -d /snap ]; then
             args+=(--tmpfs /snap)
           fi
-          exec /usr/bin/bwrap "${args[@]}" /bin/sh -ec '
+          exec sudo /usr/bin/unshare --net /bin/sh -ec '
+            /usr/sbin/ip link set lo up
             /usr/sbin/ip link add eth0 type dummy
             /usr/sbin/ip link set eth0 up
-            exec /usr/bin/setpriv --no-new-privs --ambient-caps=-all --inh-caps=-all -- "$@"
-          ' sh "$@"
+            uid="$1"
+            gid="$2"
+            shift 2
+            exec /usr/bin/setpriv --reuid="$uid" --regid="$gid" --clear-groups -- /usr/bin/bwrap "$@"
+          ' sh "$(id -u)" "$(id -g)" "${args[@]}" /usr/bin/setpriv --no-new-privs -- "$@"
           WRAPPER
           chmod 0755 "$wrapper"
           "$wrapper" python3 - <<'PREFLIGHT'
@@ -185,6 +188,8 @@ jobs:
           import socket
           import subprocess
           import tempfile
+
+          assert os.getuid() != 0 and os.geteuid() != 0, f"sandbox runs as root: {os.getuid()}/{os.geteuid()}"
 
           cap_fields = ("CapInh", "CapPrm", "CapEff", "CapAmb")
           caps = {}
@@ -198,12 +203,13 @@ jobs:
 
           interfaces = {name for _, name in socket.if_nameindex()}
           assert interfaces == {"lo", "eth0"}, f"unexpected sandbox links: {sorted(interfaces)}"
-          eth0_output = subprocess.run(
-              ["/usr/sbin/ip", "-o", "link", "show", "dev", "eth0"],
-              check=True, capture_output=True, text=True,
-          ).stdout
-          eth0_flags = eth0_output.partition("<")[2].partition(">")[0].split(",")
-          assert "UP" in eth0_flags, f"eth0 is not up: {eth0_output!r}"
+          for link in ("lo", "eth0"):
+              link_output = subprocess.run(
+                  ["/usr/sbin/ip", "-o", "link", "show", "dev", link],
+                  check=True, capture_output=True, text=True,
+              ).stdout
+              link_flags = link_output.partition("<")[2].partition(">")[0].split(",")
+              assert "UP" in link_flags, f"{link} is not up: {link_output!r}"
 
           assert not os.path.exists("/run/docker.sock"), "host /run/docker.sock visible"
           assert not os.path.exists("/var/run/docker.sock"), "host /var/run/docker.sock visible"
@@ -235,7 +241,7 @@ jobs:
               "--bind", sock, "/run/docker.sock",
               "--", "test", "-S", "/run/docker.sock",
           ], check=True)
-          print("sandbox preflight ok: private /run, PTY, cache, nested bind, dummy eth0 and zero capabilities")
+          print("sandbox preflight ok: nonroot, private /run, PTY, cache, nested bind, isolated links and zero capabilities")
           PREFLIGHT
 
       - name: Check .blood formatting
