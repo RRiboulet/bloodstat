@@ -482,6 +482,19 @@ class ObservingRelayFixtureTests(unittest.TestCase):
                 bare = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
                 bare.connect(str(sock_path))
                 bare.close()
+
+                def connect_only_recorded() -> bool:
+                    with relay._lock:
+                        return any(
+                            event.get("kind") == "connect_only"
+                            or event.get("type") == "connect_only"
+                            for event in relay._events
+                        )
+
+                self.assertTrue(
+                    wait_for(connect_only_recorded),
+                    "connect-only probe was not recorded before subsequent requests",
+                )
                 for _ in range(2):
                     status, _ = get(sock_path, "/secret-rejected-target")
                     self.assertEqual(status, 404)
@@ -490,7 +503,8 @@ class ObservingRelayFixtureTests(unittest.TestCase):
                     self.assertTrue(malformed.startswith(b"HTTP/1.1 400"))
                 status, _ = get(sock_path, "/secret-rejected-target-2")
                 self.assertEqual(status, 404)
-                self.assertEqual(len(relay._events), 6)
+                with relay._lock:
+                    self.assertEqual(len(relay._events), 6)
 
                 # Now drive valid GETs through the relay so the evicted
                 # connect-only evidence is no longer in the deque.

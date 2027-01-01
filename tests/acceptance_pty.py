@@ -674,6 +674,28 @@ def selected_container_name(screen: ac.VirtualScreen) -> Optional[str]:
     return None
 
 
+PHONE_PROCESS_ROW_RE = re.compile(r"PID (\d+) · user")
+
+
+def phone_process_pids(screen: ac.VirtualScreen) -> list[str]:
+    return PHONE_PROCESS_ROW_RE.findall(screen.text())
+
+
+def phone_process_page_complete(
+    screen: ac.VirtualScreen, range_text: str, rows: int = 6
+) -> bool:
+    text = screen.text()
+    return (
+        range_text in text
+        and len(PHONE_PROCESS_ROW_RE.findall(text)) == rows
+        and "q quit" in footer_line(screen)
+    )
+
+
+def phone_docker_page_names(screen: ac.VirtualScreen) -> list[str]:
+    return sorted(set(re.findall(r"page-ctr-\d{2}", screen.text())))
+
+
 def assert_phone_bounds(screen: ac.VirtualScreen, label: str) -> int:
     lines = screen.lines()
     ac.check(len(lines) == 26, f"{label}: expected 26 visible rows at 48x26, got {len(lines)}")
@@ -824,19 +846,22 @@ def check_phone_paging(ctx: PtyContext) -> tuple[str, dict[str, Any]]:
                 session.wait_until(lambda s: probe_comm[:9] in s.text(), timeout=2.0,
                                    desc="phone paging typed probe filter")
                 send_and_wait(session, b"\r",
-                              lambda s: "Enter accept" not in footer_line(s) and "rows 1-6 of 9" in s.text(),
+                              lambda s: "Enter accept" not in footer_line(s)
+                              and phone_process_page_complete(s, "rows 1-6 of 9"),
                               timeout=3.0, desc="phone paging filtered long process list")
-                before_pids = re.findall(r"PID (\d+) · user", session.screen.text())
+                before_pids = phone_process_pids(session.screen)
                 ac.check(len(before_pids) == 6,
                          f"phone Processes first page should show 6 rows, got {before_pids!r}")
                 send_and_wait(session, b"g",
-                              lambda s: selected_process_pid(s) is not None,
+                              lambda s: phone_process_page_complete(s, "rows 1-6 of 9")
+                              and selected_process_pid(s) is not None,
                               desc="phone paging select first process")
                 first_selected = selected_process_pid(session.screen)
                 session.write(b"\x1b[6~")
-                session.wait_until(lambda s: "rows 2-7 of 9" in s.text(), timeout=3.0,
+                session.wait_until(lambda s: phone_process_page_complete(s, "rows 2-7 of 9"),
+                                   timeout=3.0,
                                    desc="phone process PageDown advances one compact page")
-                after_pids = re.findall(r"PID (\d+) · user", session.screen.text())
+                after_pids = phone_process_pids(session.screen)
                 ac.check(len(after_pids) == 6,
                          f"phone Processes PageDown should show 6 rows, got {after_pids!r}")
                 new_pids = [pid for pid in after_pids if pid not in set(before_pids)]
@@ -847,7 +872,8 @@ def check_phone_paging(ctx: PtyContext) -> tuple[str, dict[str, Any]]:
                          f"phone process PageDown lost selected identity: selected={paged_selected!r} rows={after_pids!r}")
                 send_and_wait(session, b"\r",
                               lambda s: f"Process {paged_selected} " in s.text()
-                              and f"Identity  PID {paged_selected}" in s.text(),
+                              and f"Identity  PID {paged_selected}" in s.text()
+                              and "Esc back" in footer_line(s),
                               desc="phone process inspect opens selected identity")
                 assert_phone_bounds(session.screen, "process inspect")
                 inspect_footer = footer_line(session.screen)
@@ -856,41 +882,52 @@ def check_phone_paging(ctx: PtyContext) -> tuple[str, dict[str, Any]]:
                 ac.check("rows 2-7 of 9" not in session.screen.text(),
                          "process inspect retained list rows instead of full-screen detail")
                 send_and_wait(session, b"\x1b",
-                              lambda s: "rows 2-7 of 9" in s.text()
+                              lambda s: phone_process_page_complete(s, "rows 2-7 of 9")
                               and selected_process_pid(s) == paged_selected,
                               desc="Esc returns from process inspect with selected identity")
                 session.write(b"\x1b[5~")
-                session.wait_until(lambda s: "rows 1-6 of 9" in s.text(), timeout=3.0,
+                session.wait_until(lambda s: phone_process_page_complete(s, "rows 1-6 of 9"),
+                                   timeout=3.0,
                                    desc="phone process PageUp returns one compact page")
-                back_pids = re.findall(r"PID (\d+) · user", session.screen.text())
+                back_pids = phone_process_pids(session.screen)
                 ac.check(back_pids == before_pids,
                          f"phone process PageUp did not restore first page: {back_pids!r}")
                 ac.check(selected_process_pid(session.screen) == before_pids[0],
                          f"phone process PageUp did not keep first-row selection: {selected_process_pid(session.screen)!r}")
 
+                expected_first = [f"page-ctr-{i:02d}" for i in range(6)]
+                expected_second = [f"page-ctr-{i:02d}" for i in range(1, 7)]
                 send_and_wait(session, b"3", lambda s: header_has(s, "Docker"),
                               desc="phone paging Docker view")
                 session.wait_until(lambda s: "Containers (14/14)" in s.text(), timeout=10.0,
                                    desc="phone paging long Docker list")
-                session.wait_until(lambda s: "page-ctr-00" in s.text() and "page-ctr-05" in s.text(),
-                                   timeout=3.0, desc="phone paging Docker first page")
+                session.wait_until(
+                    lambda s: phone_docker_page_names(s) == expected_first
+                    and footer_line(s) == PHONE_NORMAL_FOOTER,
+                    timeout=3.0, desc="phone paging Docker first page",
+                )
                 send_and_wait(session, b"j",
-                              lambda s: selected_container_name(s) == "page-ctr-00",
+                              lambda s: selected_container_name(s) == "page-ctr-00"
+                              and phone_docker_page_names(s) == expected_first
+                              and footer_line(s) == PHONE_NORMAL_FOOTER,
                               desc="phone paging select first container")
-                before_docker = sorted(set(re.findall(r"page-ctr-\d{2}", session.screen.text())))
-                expected_first = [f"page-ctr-{i:02d}" for i in range(6)]
+                before_docker = phone_docker_page_names(session.screen)
                 ac.check(before_docker == expected_first,
                          f"phone Docker first page should show {expected_first!r}, got {before_docker!r}")
                 session.write(b"\x1b[6~")
-                session.wait_until(lambda s: "page-ctr-06" in s.text()
-                                   and selected_container_name(s) == "page-ctr-06", timeout=3.0,
-                                   desc="phone Docker PageDown advances one compact page")
-                after_docker = sorted(set(re.findall(r"page-ctr-\d{2}", session.screen.text())))
-                expected_second = [f"page-ctr-{i:02d}" for i in range(1, 7)]
+                session.wait_until(
+                    lambda s: selected_container_name(s) == "page-ctr-06"
+                    and phone_docker_page_names(s) == expected_second
+                    and footer_line(s) == PHONE_NORMAL_FOOTER,
+                    timeout=3.0,
+                    desc="phone Docker PageDown advances one compact page",
+                )
+                after_docker = phone_docker_page_names(session.screen)
                 ac.check(after_docker == expected_second,
                          f"phone Docker PageDown skipped entries: got {after_docker!r}")
                 send_and_wait(session, b"\r",
-                              lambda s: "Container page-ctr-06" in s.text(),
+                              lambda s: "Container page-ctr-06" in s.text()
+                              and "Esc back" in footer_line(s),
                               desc="phone Docker inspect opens selected container")
                 assert_phone_bounds(session.screen, "docker inspect")
                 docker_inspect_text = session.screen.text()
@@ -902,12 +939,18 @@ def check_phone_paging(ctx: PtyContext) -> tuple[str, dict[str, Any]]:
                          "container inspect retained list instead of full-screen detail")
                 send_and_wait(session, b"\x1b",
                               lambda s: "Containers (14/14)" in s.text()
-                              and selected_container_name(s) == "page-ctr-06",
+                              and selected_container_name(s) == "page-ctr-06"
+                              and phone_docker_page_names(s) == expected_second
+                              and footer_line(s) == PHONE_NORMAL_FOOTER,
                               desc="Esc returns from Docker inspect with selected identity")
                 session.write(b"\x1b[5~")
-                session.wait_until(lambda s: "page-ctr-00" in s.text() and "page-ctr-06" not in s.text(),
-                                   timeout=3.0, desc="phone Docker PageUp returns one compact page")
-                back_docker = sorted(set(re.findall(r"page-ctr-\d{2}", session.screen.text())))
+                session.wait_until(
+                    lambda s: selected_container_name(s) == "page-ctr-00"
+                    and phone_docker_page_names(s) == expected_first
+                    and footer_line(s) == PHONE_NORMAL_FOOTER,
+                    timeout=3.0, desc="phone Docker PageUp returns one compact page",
+                )
+                back_docker = phone_docker_page_names(session.screen)
                 ac.check(back_docker == expected_first,
                          f"phone Docker PageUp did not restore first page: {back_docker!r}")
                 ac.check(selected_container_name(session.screen) == "page-ctr-00",
@@ -1037,12 +1080,13 @@ def check_phone_breakpoints(ctx: PtyContext) -> tuple[str, dict[str, Any]]:
                 session.write(probe_comm[:9].encode())
                 session.wait_until(lambda s: probe_comm[:9] in s.text(), timeout=2.0,
                                    desc="breakpoint probe filter typed")
-                send_and_wait(session, b"\r", lambda s: "rows 1-6 of 9" in s.text(),
+                send_and_wait(session, b"\r",
+                              lambda s: phone_process_page_complete(s, "rows 1-6 of 9"),
                               timeout=3.0, desc="breakpoint filtered process list")
                 session.write(b"g")
                 session.pump(0.2)
                 session.write(b"\x1b[6~")
-                session.wait_until(lambda s: "rows 2-7 of 9" in s.text()
+                session.wait_until(lambda s: phone_process_page_complete(s, "rows 2-7 of 9")
                                    and selected_process_pid(s) is not None,
                                    timeout=3.0, desc="breakpoint process PageDown")
                 selected_pid = selected_process_pid(session.screen)
@@ -1187,10 +1231,52 @@ def check_phone_palettes(ctx: PtyContext) -> tuple[str, dict[str, Any]]:
 # ---------------------------------------------------------------------------
 
 
+def _wait_probe_process_ready(
+    proc: subprocess.Popen,
+    expected_comm: Optional[str],
+    timeout: float = 2.0,
+) -> str:
+    """Wait for a fixture child to be fully visible in /proc before sampling."""
+    deadline = time.monotonic() + timeout
+    last_comm = ""
+    comm = ""
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            raise AssertionError(
+                f"probe process {proc.pid} exited before it was ready (code {proc.returncode})"
+            )
+        try:
+            comm = Path(f"/proc/{proc.pid}/comm").read_text(encoding="utf-8").strip()
+            stat_text = Path(f"/proc/{proc.pid}/stat").read_text(
+                encoding="utf-8", errors="replace"
+            )
+            status_text = Path(f"/proc/{proc.pid}/status").read_text(
+                encoding="utf-8", errors="replace"
+            )
+        except OSError:
+            comm = ""
+            stat_text = ""
+            status_text = ""
+        if (
+            comm
+            and comm == last_comm
+            and (expected_comm is None or comm == expected_comm)
+            and stat_text
+            and "Uid:" in status_text
+        ):
+            return comm
+        last_comm = comm
+        time.sleep(0.01)
+    raise AssertionError(
+        f"probe process {proc.pid} did not become ready as {expected_comm!r} within {timeout:.1f}s"
+    )
+
+
 def spawn_probe_process(root: Path) -> tuple[subprocess.Popen, str]:
     name = "bsacprobe"
     source = Path("/bin/sleep")
     target = root / name
+    fallback = False
     if source.exists():
         try:
             target.write_bytes(source.read_bytes())
@@ -1202,6 +1288,7 @@ def spawn_probe_process(root: Path) -> tuple[subprocess.Popen, str]:
     else:
         proc = None  # type: ignore[assignment]
     if proc is None:
+        fallback = True
         script = root / name
         script.write_text(
             f"#!{sys.executable}\nimport time\ntime.sleep(30)\n", encoding="utf-8"
@@ -1209,16 +1296,7 @@ def spawn_probe_process(root: Path) -> tuple[subprocess.Popen, str]:
         script.chmod(0o755)
         proc = subprocess.Popen([str(script), "30"], stdin=subprocess.DEVNULL,
                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    deadline = time.monotonic() + 1.0
-    comm = name
-    while time.monotonic() < deadline:
-        try:
-            comm = Path(f"/proc/{proc.pid}/comm").read_text(encoding="utf-8").strip()
-            if comm:
-                break
-        except OSError:
-            pass
-        time.sleep(0.01)
+    comm = _wait_probe_process_ready(proc, None if fallback else name)
     return proc, comm
 
 
@@ -1226,16 +1304,7 @@ def spawn_existing_probe(root: Path) -> tuple[subprocess.Popen, str]:
     target = root / "bsacprobe"
     proc = subprocess.Popen([str(target), "30"], stdin=subprocess.DEVNULL,
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    deadline = time.monotonic() + 1.0
-    comm = "bsacprobe"
-    while time.monotonic() < deadline:
-        try:
-            comm = Path(f"/proc/{proc.pid}/comm").read_text(encoding="utf-8").strip()
-            if comm:
-                break
-        except OSError:
-            pass
-        time.sleep(0.01)
+    comm = _wait_probe_process_ready(proc, "bsacprobe")
     return proc, comm
 
 
