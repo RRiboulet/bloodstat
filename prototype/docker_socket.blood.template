@@ -363,12 +363,10 @@ priv fn socket_implicit_default_failure() -> str needs { std.sys.Env, std.sys.Fs
 priv fn socket_resolve_endpoint() -> SocketEndpoint needs { std.sys.Env, std.sys.Fs } {
     let host_opt = std.sys.Env.var("DOCKER_HOST")
     if host_opt is .Some(host) {
-        if !host.is_empty() {
-            if host.trim().is_empty() {
-                return SocketEndpoint { ok: false, path: "", reason: "invalid_local_endpoint" }
-            }
-            return socket_validate_endpoint(host)
+        if host.is_empty() || host.trim().is_empty() {
+            return SocketEndpoint { ok: false, path: "", reason: "invalid_local_endpoint" }
         }
+        return socket_validate_endpoint(host)
     }
     let context_opt = std.sys.Env.var("DOCKER_CONTEXT")
     if context_opt is .Some(context) {
@@ -818,7 +816,10 @@ priv fn socket_target_allowed(target: str) -> bool {
     let .Some(end) = slash else { return false }
     let version_text = target[2..end]
     let version_opt = socket_parse_api_version(version_text)
-    if version_opt is .None {
+    let .Some(version) = version_opt else { return false }
+    if version.major != SOCKET_DOCKER_TESTED_API_MAJOR ||
+        version.minor < SOCKET_DOCKER_TESTED_API_MIN_MINOR ||
+        version.minor > SOCKET_DOCKER_TESTED_API_MAX_MINOR {
         return false
     }
     let rest = target[end..target.len()]
@@ -2243,6 +2244,30 @@ pub fn SocketDockerCollector.metrics(c: SocketDockerCollector, now_ns: u64) -> D
     }
 }
 
+/// One-shot collection runs on a forked Docker worker so socket authority is
+/// confined to worker tasks in the staged candidate.
+priv fn socket_docker_collect_once(cfg: Config) -> DockerMetrics needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.os.Libc,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.tasks.Tasks
+} {
+    let enabled = cfg.docker is .Auto
+    scope {
+        let task = fork {
+            let docker_collector = SocketDockerCollector.new()
+            if !enabled {
+                docker_collector.enabled = false
+            }
+            docker_collector.collect(std.sys.Clock.now())
+        }
+        std.tasks.Task.join_ok(move task)
+    }
+}
+
 pub fn SocketDockerCollector.collect(mut c: SocketDockerCollector, now_ns: u64) -> DockerMetrics needs {
     std.sys.Env,
     std.sys.Fs,
@@ -2443,9 +2468,14 @@ test "socket prototype field backoff is bounded to 60s across cadences and failu
 test "socket prototype target allowlist accepts only versioned fixed targets" {
     let id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
     assert socket_target_allowed("/version")
+    assert socket_target_allowed("/v1.41/containers/json?all=1")
     assert socket_target_allowed("/v1.56/containers/json?all=1")
     assert socket_target_allowed("/v1.56/containers/${id}/json")
     assert socket_target_allowed("/v1.56/containers/${id}/stats?stream=false&one-shot=true")
+    assert !socket_target_allowed("/v1.40/containers/json?all=1")
+    assert !socket_target_allowed("/v1.57/containers/json?all=1")
+    assert !socket_target_allowed("/v1.0/containers/json?all=1")
+    assert !socket_target_allowed("/v2.41/containers/json?all=1")
     assert !socket_target_allowed("/containers/json?all=1")
     assert !socket_target_allowed("/v1/containers/json?all=1")
     assert !socket_target_allowed("/v1.56.1/containers/json?all=1")
@@ -3352,7 +3382,13 @@ test "socket prototype failures deadlines and output caps are bounded" {
         let malformed_host = SocketDockerCollector.new()
         let malformed = malformed_host.collect(0)
         assert malformed.source.status is .Unavailable && malformed.reason == .Some("invalid_local_endpoint")
+        std.sys.Env.Test.set("DOCKER_CONTEXT", "default")
+        std.sys.Env.Test.set("DOCKER_HOST", "")
+        let empty_host = SocketDockerCollector.new()
+        let empty = empty_host.collect(0)
+        assert empty.source.status is .Unavailable && empty.reason == .Some("invalid_local_endpoint")
         std.sys.Env.Test.unset("DOCKER_HOST")
+        std.sys.Env.Test.unset("DOCKER_CONTEXT")
 
         std.sys.Env.Test.set("DOCKER_CONTEXT", "other")
         let context_collector = SocketDockerCollector.new()
@@ -3420,6 +3456,14 @@ test "socket prototype implicit default config fails closed without opening FIFO
         std.sys.Env.Test.set("DOCKER_HOST", "unix:///tmp/preferred.sock")
         let preferred = socket_resolve_endpoint()
         assert preferred.ok && preferred.path == "/tmp/preferred.sock"
+        std.sys.Env.Test.unset("DOCKER_HOST")
+        std.sys.Env.Test.unset("DOCKER_CONTEXT")
+
+        // A set-but-empty DOCKER_HOST is invalid and never falls back to context/config.
+        std.sys.Env.Test.set("DOCKER_CONTEXT", "default")
+        std.sys.Env.Test.set("DOCKER_HOST", "")
+        let empty_host = socket_resolve_endpoint()
+        assert !empty_host.ok && empty_host.reason == "invalid_local_endpoint"
         std.sys.Env.Test.unset("DOCKER_HOST")
         std.sys.Env.Test.unset("DOCKER_CONTEXT")
 
@@ -4000,6 +4044,40 @@ test "socket prototype off mode never contacts a recording socket" {
             let elapsed = std.sys.Clock.now() - started
             assert m.source.status is .Disabled && elapsed < 100_000_000u64
             std.sys.Net.close_quiet(move listener)
+        }
+        std.sys.Env.Test.unset("DOCKER_HOST")
+    }
+}
+
+test "socket prototype one-shot helper runs collection on a forked Docker worker" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
+        std.sys.Clock.Live,
+        std.sys.Env.Test,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Unix.Live,
+        std.os.Libc,
+        std.tasks.PoolTasks
+    } {
+        std.sys.Env.Test.set("TMPDIR", "/tmp")
+        let dir = std.test.TempDir.with_prefix("bsockonce")?
+        defer std.test.TempDir.close_quiet(move dir)
+        std.sys.Env.Test.unset("DOCKER_CONTEXT")
+        std.sys.Env.Test.unset("DOCKER_CONFIG")
+        let path = "${dir.path()}/docker.sock"
+        std.sys.Env.Test.set("DOCKER_HOST", "unix://${path}")
+        scope {
+            let listener = std.sys.Unix.listen(path, 8)?
+            let task = fork { socket_test_server(listener, 10u64, 2u64) }
+            let metrics = socket_docker_collect_once(default_config())
+            assert metrics.source.status is .Ok && metrics.containers.len() == 0
+            let requests = std.tasks.Task.join_ok(move task)
+            std.sys.Net.close_quiet(move listener)
+            assert requests.len() == 2
+            assert requests[0].starts_with("GET /version HTTP/1.1")
+            assert requests[1].starts_with("GET /v1.56/containers/json?all=1 HTTP/1.1")
         }
         std.sys.Env.Test.unset("DOCKER_HOST")
     }

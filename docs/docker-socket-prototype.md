@@ -14,8 +14,8 @@ introduced. The staged `--native-docker` acceptance flag and
 
 ## Security review status
 
-Two security-review findings against the first isolated prototype revision are
-fixed in the current candidate:
+Review findings against the isolated prototype revisions are addressed in the
+current candidate:
 
 1. **Unbounded Docker config read / unused deadline — fixed.** The candidate
    never opens or reads `config.json`. Resolution only checks path presence
@@ -31,21 +31,44 @@ fixed in the current candidate:
    repository `target/` directory; the repository target, stage directory,
    entries inside an existing stage tree, and output path are rejected when
    they are symlinks or not real directories/files before any deletion, copy
-   or build.
+   or build. Hard-linked output paths are rejected during preflight and again
+   immediately before the build.
+3. **Empty `DOCKER_HOST` fallback — fixed.** A set-but-empty `DOCKER_HOST` is
+   rejected with `invalid_local_endpoint` without consulting context, config
+   or the implicit default socket. Whitespace-only values remain rejected the
+   same way.
+4. **Pre-connect API range — fixed.** The defense-in-depth target allowlist
+   now independently enforces tested API major 1, minors 1.41–1.56 using the
+   shared constants, instead of accepting any parsed major/minor pair.
+5. **One-shot worker boundary — fixed.** Staged code replaces the one-shot
+   `SocketDockerCollector.from_config` + `collect` pair in `main.blood` with a
+   forked Docker-worker helper (`socket_docker_collect_once`) using
+   `std.tasks` fork/join. One-shot and watch socket I/O therefore execute only
+   in forked Docker worker tasks; deadlines and the returned one-shot metrics
+   are unchanged. The production checkout keeps the legacy CLI collector and
+   is not patched.
+6. **Staged authority narrowed where Blood 0.0.26 allows.** The staged
+   builder propagates required socket-worker needs rows through staged
+   callers, removes `std.sys.Net.Live` from the explicit process provide in
+   favor of default `Net` wiring via `main` needs, and leaves only
+   `std.os.Libc` added to the explicit process provide. Blood 0.0.26 requires
+   package-level `ffi: Ffi {}` for `std.os.Libc`, so that grant remains staged
+   only; the production package stays FFI-free.
 
-Both fixes have scratch-directory regression tests. The earlier prototype
-review is **not** the independent security review required for this candidate
-([ticket 07](specs/tickets/2026-12-31-native-docker-07-security.md)); review of the exact
-candidate revision, with findings and live `connect` evidence, is still
-required. This candidate remains unwired and is not release evidence.
+These fixes have script and staged-source regression tests. The earlier
+prototype review is **not** the independent security review required for this
+candidate ([ticket 07](specs/tickets/2026-12-31-native-docker-07-security.md));
+review of the exact candidate revision, with findings and live `connect`
+evidence, is still required. This candidate remains unwired and is not release
+evidence.
 
 ## Files and build isolation
 
 | File | Purpose |
 |---|---|
-| `prototype/docker_socket.blood.template` | Current isolated native collector candidate and its fake-socket/config tests: endpoint resolution, versioned API discovery, bounded HTTP/parsing, rotating batches and cleanup. The `.template` suffix keeps the production package from compiling it. |
-| `scripts/build-docker-socket-prototype.py` | Stages a temporary source copy at the fixed path `target/docker-socket-prototype-src`, enables `ffi: Ffi {}` there (needed for `std.os.unix_connect_nonblocking`), copies the template as `docker_socket.blood`, and swaps `DockerCollector` only in the staged `main.blood`/`workers.blood`. Builds the fixed path `target/bloodstat-docker-socket`. Only `--check-only` remains. |
-| `tests/test_docker_socket_prototype.py` | Scratch-repository regression tests for removed custom path options, symlink rejection before deletion/copy/build, and fixed `target/` staging. |
+| `prototype/docker_socket.blood.template` | Current isolated native collector candidate, forked-worker one-shot helper, and fake-socket/config tests: endpoint resolution, versioned API discovery, bounded HTTP/parsing, rotating batches and cleanup. The `.template` suffix keeps the production package from compiling it. |
+| `scripts/build-docker-socket-prototype.py` | Stages a temporary source copy at the fixed path `target/docker-socket-prototype-src`, enables `ffi: Ffi {}` there (required by Blood 0.0.26 for `std.os.Libc`/`std.os.unix_connect_nonblocking`), copies the template as `docker_socket.blood`, swaps `DockerCollector` only in staged `main.blood`/`workers.blood`, replaces the one-shot collector pair with the forked-worker helper, and narrows staged provides/needs. Builds the fixed path `target/bloodstat-docker-socket`. Only `--check-only` remains. |
+| `tests/test_docker_socket_prototype.py` | Scratch-repository regression tests for removed custom path options, symlink and hard-link rejection before deletion/copy/build, staged worker confinement, and fixed `target/` staging. |
 | `tests/native_docker_fixture.py` | Recording synthetic Unix-socket HTTP/1.1 fixture used by the acceptance harness (`--native-docker`); no real daemon or CLI is contacted. |
 | `scripts/measure_performance.py` | Performance harness with the opt-in `--native-docker-observer` read-only local proxy and positive native activity evidence; see [validation](validation.md#native-docker-candidate-m8). |
 
@@ -61,7 +84,7 @@ completely.
 # Stage, type-check and build the isolated candidate (fixed paths only)
 python3 scripts/build-docker-socket-prototype.py
 
-# Build-script path/symlink regression tests (scratch repositories)
+# Build-script path/symlink/hard-link and staging regression tests (scratch repositories)
 python3 -m unittest tests/test_docker_socket_prototype.py -v
 
 # Staged checks and tests (includes socket prototype fixtures)
@@ -82,9 +105,10 @@ DOCKER_CONTEXT=default ./target/bloodstat-docker-socket docker --json
   skips even discovery and contacts nothing. In auto mode, explicit
   `DOCKER_HOST` takes precedence: only absolute `unix:///` paths up to the
   Linux `sun_path` limit (107 bytes) with no embedded whitespace or control
-  bytes are accepted; empty/whitespace-only values are rejected. `tcp`,
-  `http`, `https` and `ssh` return `remote_endpoint_rejected`; other schemes
-  return `unsupported_endpoint_rejected`; malformed values return
+  bytes are accepted; set-but-empty and whitespace-only values are rejected
+  with no fallback to context, config or default socket. `tcp`, `http`,
+  `https` and `ssh` return `remote_endpoint_rejected`; other schemes return
+  `unsupported_endpoint_rejected`; malformed values return
   `invalid_local_endpoint`. Rejected endpoint values are never echoed.
 - **Fail closed on contexts without reading config.** No Docker CLI or
   context helper is run, and Docker client config contents are never read.
@@ -104,21 +128,32 @@ DOCKER_CONTEXT=default ./target/bloodstat-docker-socket docker --json
   range is major 1, minors 1.41–1.56; it selects the highest common version
   inside the daemon's reported range. Malformed, missing or inverted ranges
   return `invalid_response`; a range disjoint from the tested range returns
-  `api_version_unsupported`. The negotiated version is cached and all data
-  requests use versioned paths:
+  `api_version_unsupported`. The pre-connect target allowlist independently
+  accepts only tested major 1, minors 1.41–1.56, using the same constants. The
+  negotiated version is cached and all data requests use versioned paths:
   `/v<major>.<minor>/containers/json?all=1`,
   `/v<major>.<minor>/containers/<64-hex-id>/json`, and
   `/v<major>.<minor>/containers/<64-hex-id>/stats?stream=false&one-shot=true`.
   HTTP 400 maps to `api_incompatible`, clears negotiation and CPU baselines,
   and retries discovery with backoff (2 s base, doubling to a 30 s cap). No
   version outside the tested range is guessed and there is no CLI fallback.
-- **Allowlisted GET only.** Only the fixed GET targets above and
-  `/version` are accepted. Container IDs are exactly 64 hexadecimal
-  characters; short IDs and path injections are rejected in inventory parsing
-  and target construction, and a defense-in-depth allowlist checks every
-  target before connecting. No TCP, DNS, proxy, redirects, shell, mutation or
-  elevated permissions are used. GET-only is an application policy, not a
-  Docker daemon permission boundary; socket access remains powerful.
+- **Allowlisted GET only.** Only `/version` and the fixed versioned GET targets
+  above, within tested API major 1, minors 1.41–1.56, are accepted. Container
+  IDs are exactly 64 hexadecimal characters; short IDs and path injections are
+  rejected in inventory parsing and target construction, and a
+  defense-in-depth allowlist checks every target before connecting. No TCP,
+  DNS, proxy, redirects, shell, mutation or elevated permissions are used.
+  GET-only is an application policy, not a Docker daemon permission boundary;
+  socket access remains powerful.
+- **Worker-confined socket I/O in staged code only.** The staged builder
+  replaces the one-shot collector call pair with `socket_docker_collect_once`,
+  which uses `std.tasks` fork/join to run collection in a Docker worker task;
+  watch paths already fork `docker_worker_loop`. Staged needs rows propagate the
+  worker requirements to their callers. The staged explicit process provide is
+  narrowed to `std.os.Libc` (plus existing task/env providers), while `Net`
+  uses default main wiring; `ffi: Ffi {}` remains required by Blood 0.0.26 for
+  `std.os.Libc`. The production checkout remains unmodified and uses the CLI
+  collector.
 - **Nonblocking connect, deadlines and cancellation.** Uses
   `std.os.unix_connect_nonblocking` with `std.sys.Poll`/`std.sys.Net`, never a
   blocking connect. `EINPROGRESS`/`EAGAIN` (for example a full accept backlog)
@@ -156,9 +191,11 @@ DOCKER_CONTEXT=default ./target/bloodstat-docker-socket docker --json
   `target/bloodstat-docker-socket`. Custom destructive `--stage-dir` and
   `--output` flags were removed and are rejected by argparse.
 - The repository root, repository `target/`, stage directory, output path and
-  every entry inside an existing stage tree are checked. Symlinks or path
-  escapes outside the real `target/` directory abort before the stage tree is
-  deleted, source files are copied, or the build is started.
+  every entry inside an existing stage tree are checked. Symlinks, hard-linked
+  output paths, and path escapes outside the real `target/` directory abort
+  before the stage tree is deleted, source files are copied, or the build is
+  started. The output path is checked again immediately before `blood build`
+  to reject a hard link introduced during staging/check.
 - Existing stage trees are only removed after the symlink scan; files are then
   staged into a newly created real directory under `target/`.
 
@@ -250,9 +287,11 @@ security-review fixes.
 - **Isolation and authority.** The staged candidate at
   `target/bloodstat-docker-socket` is not production code or release evidence.
   `./bloodstat` and the CLI adapter remain authoritative, and help,
-  installation guidance, flags and config are unchanged. Cutover requires the
-  exact-candidate manifest and [ticket 10](specs/tickets/2026-12-31-native-docker-10-cutover.md)
-  review.
+  installation guidance, flags and config are unchanged. Socket I/O is
+  worker-confined in staged code and package-level `ffi: Ffi {}` is staged-only,
+  but Blood 0.0.26 requires that package FFI grant for `std.os.Libc`; it remains
+  part of independent review. Cutover requires the exact-candidate manifest and
+  [ticket 10](specs/tickets/2026-12-31-native-docker-10-cutover.md) review.
 - **Independent security review not performed.** The earlier prototype review
   does not satisfy [ticket 07](specs/tickets/2026-12-31-native-docker-07-security.md).
   Reviewer/revision/findings/disposition, hostile-socket and staging

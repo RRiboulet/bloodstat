@@ -1060,6 +1060,7 @@ def check_native_n1_endpoint_matrix(ctx: CliContext) -> tuple[str, dict[str, Any
                 ("relative-unix", "unix://relative.sock"),
                 ("space-path", f"unix:///tmp/bad path {remote_marker}"),
                 ("long-path", long_path),
+                ("empty-host", ""),
                 ("whitespace-host", "   "),
             ]
             for label, value in rejected:
