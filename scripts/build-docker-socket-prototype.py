@@ -4,8 +4,9 @@
 The production CLI build is deliberately left untouched. This script stages a
 temporary source copy under target/, enables the package FFI capability needed
 for std.os.unix_connect_nonblocking, copies prototype/docker_socket.blood into
-the package and swaps main/workers to SocketDockerCollector. It never adds CLI
-flags or environment variables to the executable surface.
+the package, swaps main/workers to SocketDockerCollector and stages the JSON
+contract fixtures needed by the staged test suite. It never adds CLI flags or
+environment variables to the executable surface.
 """
 
 from __future__ import annotations
@@ -122,6 +123,13 @@ def patch_workers(text: str) -> str:
     return add_needs(text, "docker_worker_loop", ["std.os.Libc", "std.sys.Net", "std.sys.Poll"])
 
 
+def patch_docker_cli(text: str) -> str:
+    # main/workers now reach SocketDockerCollector, so keep the retained CLI
+    # adapter private in the staged candidate and avoid dead public exports.
+    text = text.replace("pub struct DockerCollector", "priv struct DockerCollector", 1)
+    return text.replace("pub fn DockerCollector.", "priv fn DockerCollector.")
+
+
 def patch_package(text: str) -> str:
     marker = 'toolchain: "0.0.26"'
     if marker not in text:
@@ -156,11 +164,16 @@ def main() -> int:
         shutil.copy2(path, stage / path.name)
     shutil.copy2(REPO / "package.blood", stage / "package.blood")
     shutil.copy2(PROTOTYPE, stage / "docker_socket.blood")
+    stage_docs = stage / "docs"
+    stage_docs.mkdir()
+    for name in ("schema-v1.json", "json.md"):
+        shutil.copy2(REPO / "docs" / name, stage_docs / name)
 
     for name, patcher in (
         ("package.blood", patch_package),
         ("main.blood", patch_main),
         ("workers.blood", patch_workers),
+        ("docker.blood", patch_docker_cli),
     ):
         path = stage / name
         path.write_text(patcher(path.read_text(encoding="utf-8")), encoding="utf-8")

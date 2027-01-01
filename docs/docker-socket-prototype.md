@@ -1,26 +1,31 @@
-# Native Docker socket collector prototype
+# Native Docker socket collector candidate (isolated prototype staging)
 
-Status: **isolated prototype, not production code and not release evidence**.
+Status: **isolated staged candidate, not production code and not release
+evidence**. Design is approved in the [M8 native Docker collector
+spec](specs/2026-12-31-native-docker.md); production cutover remains gated on
+independent security review and candidate verification.
 Ticket [v0.1.0-13](specs/tickets/v0.1.0-13-docker.md) excludes direct socket
-implementation from the production CLI, so this prototype leaves the
-production executable surface, flags, configuration and Docker CLI adapter
-unchanged pending security review. No default switch is made and no new
-public CLI flag or environment variable is introduced.
+implementation from the production CLI, so this candidate leaves the
+production executable surface, flags, help, configuration, JSON schema and
+Docker CLI adapter unchanged. `./bloodstat` remains authoritative, no default
+switch is made, and no new public CLI flag or environment variable is
+introduced. The staged `--native-docker` acceptance flag and
+`--native-docker-observer` measurement flag are test-harness options only.
 
 ## Security review status
 
 Two security-review findings against the first isolated prototype revision are
-fixed in this revision:
+fixed in the current candidate:
 
-1. **Unbounded Docker config read / unused deadline — fixed.** The prototype no
-   longer opens or reads `config.json` at all. Resolution only checks path
-   presence with `exists`/stat. An implicit default context is accepted only
-   when the config path is provably absent; if `config.json` exists (regular
-   file, directory, FIFO or symlink) or its absence cannot be determined,
-   resolution fails closed with the fixed reason `context_explicit_required`
-   and requires explicit `DOCKER_CONTEXT=default` or a validated `DOCKER_HOST`.
-   A FIFO config path therefore cannot block and file contents cannot cause
-   unbounded allocation. The unused `context_deadline_ns` field was removed.
+1. **Unbounded Docker config read / unused deadline — fixed.** The candidate
+   never opens or reads `config.json`. Resolution only checks path presence
+   with `exists`/stat. An implicit default context is accepted only when the
+   config path is provably absent; if `config.json` exists (regular file,
+   directory, FIFO or symlink) or its absence cannot be determined, resolution
+   fails closed with `context_explicit_required` and requires explicit
+   `DOCKER_CONTEXT=default` or a validated `DOCKER_HOST`. A FIFO config path
+   therefore cannot block and file contents cannot cause unbounded
+   allocation. The unused `context_deadline_ns` field was removed.
 2. **Build-script stage guard — fixed.** The builder no longer accepts custom
    `--stage-dir` or `--output` options. Stage and output are fixed under the
    repository `target/` directory; the repository target, stage directory,
@@ -28,98 +33,118 @@ fixed in this revision:
    they are symlinks or not real directories/files before any deletion, copy
    or build.
 
-Both fixes have scratch-directory regression tests. Independent re-review is
-still required before any production adoption decision; this prototype remains
-unwired and is not release evidence.
+Both fixes have scratch-directory regression tests. The earlier prototype
+review is **not** the independent security review required for this candidate
+([ticket 07](specs/tickets/2026-12-31-native-docker-07-security.md)); review of the exact
+candidate revision, with findings and live `connect` evidence, is still
+required. This candidate remains unwired and is not release evidence.
 
 ## Files and build isolation
 
 | File | Purpose |
 |---|---|
-| `prototype/docker_socket.blood.template` | Native socket collector implementation and its fake-socket/config tests. The `.template` suffix keeps the production package from compiling it. |
+| `prototype/docker_socket.blood.template` | Current isolated native collector candidate and its fake-socket/config tests: endpoint resolution, versioned API discovery, bounded HTTP/parsing, rotating batches and cleanup. The `.template` suffix keeps the production package from compiling it. |
 | `scripts/build-docker-socket-prototype.py` | Stages a temporary source copy at the fixed path `target/docker-socket-prototype-src`, enables `ffi: Ffi {}` there (needed for `std.os.unix_connect_nonblocking`), copies the template as `docker_socket.blood`, and swaps `DockerCollector` only in the staged `main.blood`/`workers.blood`. Builds the fixed path `target/bloodstat-docker-socket`. Only `--check-only` remains. |
 | `tests/test_docker_socket_prototype.py` | Scratch-repository regression tests for removed custom path options, symlink rejection before deletion/copy/build, and fixed `target/` staging. |
+| `tests/native_docker_fixture.py` | Recording synthetic Unix-socket HTTP/1.1 fixture used by the acceptance harness (`--native-docker`); no real daemon or CLI is contacted. |
+| `scripts/measure_performance.py` | Performance harness with the opt-in `--native-docker-observer` read-only local proxy and positive native activity evidence; see [validation](validation.md#native-docker-candidate-m8). |
 
-Nothing under the repository root changes for production builds. The
-prototype binary has the same CLI, help text, config, JSON schema and worker
+Nothing under the repository root changes for production builds. The staged
+candidate binary has the same CLI, help text, config, JSON schema and worker
 cadence as `./bloodstat`; only the Docker source transport changes. Removing
-the prototype files, its test and this document reverses the change
+the candidate files, their tests and these documents reverses the change
 completely.
 
 ## How to run
 
 ```sh
-# Stage, type-check and build the isolated prototype (fixed paths only)
+# Stage, type-check and build the isolated candidate (fixed paths only)
 python3 scripts/build-docker-socket-prototype.py
 
 # Build-script path/symlink regression tests (scratch repositories)
 python3 -m unittest tests/test_docker_socket_prototype.py -v
 
-# Run prototype-specific fake-socket + config/FIFO tests in the staged copy
-(cd target/docker-socket-prototype-src && blood test -k "socket prototype")
+# Staged checks and tests (includes socket prototype fixtures)
+(cd target/docker-socket-prototype-src && blood check && blood lint && blood test)
 
-# Live local Docker comparison. Hosts with ~/.docker/config.json or
+# Live local candidate check. Hosts with ~/.docker/config.json or
 # $DOCKER_CONFIG/config.json require explicit default (or DOCKER_HOST).
 DOCKER_CONTEXT=default ./target/bloodstat-docker-socket docker --json
-
-# Integrated quick benchmark (not V2 release evidence)
-DOCKER_CONTEXT=default python3 scripts/measure_performance.py \
-  --candidate target/bloodstat-docker-socket \
-  --docker both --quick --revision prototype-native-socket \
-  --report-json target/prototype-performance.json
 ```
 
-`target/` is gitignored. Do not commit `target/`.
+`target/` is gitignored. Do not commit `target/`. CLI/PTY acceptance and
+`--native-docker-observer` measurement commands are in
+[validation.md](validation.md#native-docker-candidate-m8).
 
-## Transport and safety policy
+## Transport and safety policy (current candidate)
 
-- **Local endpoint only.** Uses the default local socket `/var/run/docker.sock`
-  when `DOCKER_HOST` is unset and `DOCKER_CONTEXT` is explicit `default` or
-  implicit default is provably config-free. `DOCKER_HOST` is validated with the
-  production endpoint policy: only absolute `unix:///` paths up to the Linux
-  `sun_path` limit are accepted; `tcp`, `http`, `https` and `ssh` return
-  `remote_endpoint_rejected`; other schemes return
-  `unsupported_endpoint_rejected`; malformed paths return
-  `invalid_local_endpoint`. Rejected endpoint strings are never echoed.
-- **Fail closed on contexts without reading config.** No Docker CLI is run,
-  including for context startup, and Docker client config contents are never
-  read. `DOCKER_CONTEXT` other than `default` returns `context_unsupported`.
-  An implicit default (no `DOCKER_HOST` and no `DOCKER_CONTEXT`) checks only
-  whether `$DOCKER_CONFIG/config.json` or `~/.docker/config.json` exists:
-  - missing config is provably absent, so the default local socket is used;
-  - existing config, a stat error, or no locatable config path (empty
-    `DOCKER_CONFIG` and `HOME`) fails closed with `context_explicit_required`;
-  - `DOCKER_CONTEXT=default` explicitly selects the default local socket
-    without consulting config files.
-  Existence checks never open the file, so a FIFO/special config cannot block
-  resolution and no unbounded config read or context deadline is needed.
-- **Nonblocking connect with absolute deadlines.** Uses
+- **Local endpoint only (N1).** `--docker off` or config `docker = "off"`
+  skips even discovery and contacts nothing. In auto mode, explicit
+  `DOCKER_HOST` takes precedence: only absolute `unix:///` paths up to the
+  Linux `sun_path` limit (107 bytes) with no embedded whitespace or control
+  bytes are accepted; empty/whitespace-only values are rejected. `tcp`,
+  `http`, `https` and `ssh` return `remote_endpoint_rejected`; other schemes
+  return `unsupported_endpoint_rejected`; malformed values return
+  `invalid_local_endpoint`. Rejected endpoint values are never echoed.
+- **Fail closed on contexts without reading config.** No Docker CLI or
+  context helper is run, and Docker client config contents are never read.
+  Without `DOCKER_HOST`, `DOCKER_CONTEXT=default` explicitly selects
+  `/var/run/docker.sock`; any other nonempty context returns
+  `context_unsupported`. An implicit default checks only whether
+  `$DOCKER_CONFIG/config.json` or `$HOME/.docker/config.json` exists:
+  - provably absent config accepts `/var/run/docker.sock`;
+  - an existing file, directory, FIFO, symlink or dangling symlink, a stat
+    error, or no locatable config path (`DOCKER_CONFIG` and `HOME` empty or
+    unset) fails closed with `context_explicit_required`;
+  - explicit `DOCKER_CONTEXT=default` bypasses config checks.
+  Existence checks never open the path, so a FIFO cannot block resolution.
+- **API discovery and tested version policy (N2).** The first collection
+  requests `/version` with a 1 s discovery deadline. `MinAPIVersion` and
+  `ApiVersion` must be strict `major.minor` values. The candidate's tested
+  range is major 1, minors 1.41–1.56; it selects the highest common version
+  inside the daemon's reported range. Malformed, missing or inverted ranges
+  return `invalid_response`; a range disjoint from the tested range returns
+  `api_version_unsupported`. The negotiated version is cached and all data
+  requests use versioned paths:
+  `/v<major>.<minor>/containers/json?all=1`,
+  `/v<major>.<minor>/containers/<64-hex-id>/json`, and
+  `/v<major>.<minor>/containers/<64-hex-id>/stats?stream=false&one-shot=true`.
+  HTTP 400 maps to `api_incompatible`, clears negotiation and CPU baselines,
+  and retries discovery with backoff (2 s base, doubling to a 30 s cap). No
+  version outside the tested range is guessed and there is no CLI fallback.
+- **Allowlisted GET only.** Only the fixed GET targets above and
+  `/version` are accepted. Container IDs are exactly 64 hexadecimal
+  characters; short IDs and path injections are rejected in inventory parsing
+  and target construction, and a defense-in-depth allowlist checks every
+  target before connecting. No TCP, DNS, proxy, redirects, shell, mutation or
+  elevated permissions are used. GET-only is an application policy, not a
+  Docker daemon permission boundary; socket access remains powerful.
+- **Nonblocking connect, deadlines and cancellation.** Uses
   `std.os.unix_connect_nonblocking` with `std.sys.Poll`/`std.sys.Net`, never a
-  blocking connect. Inventory has a 1.5 s deadline; stats has one shared 4.0 s
-  absolute deadline across its requests; inspect has one shared 2.0 s absolute
-  deadline. Poll slices are 10 ms and cancellation is checked between slices
-  and before every request. Deadlines are anchored to live `Clock.now()` at
-  collection start.
-- **Allowlisted GET only.** Requests are fixed `GET` targets:
-  `/containers/json?all=1`, `/containers/<64-hex-id>/json`, and
-  `/containers/<64-hex-id>/stats?stream=false&one-shot=true`. IDs are exactly
-  64 hexadecimal characters; short IDs and path injections are rejected both
-  in inventory parsing and target construction. A defense-in-depth target
-  allowlist also checks every request target before connecting.
-- **No redirects, bounded replies.** Any 3xx status returns
-  `redirect_rejected` and is never followed. Raw response bytes are capped at
-  1 MiB (`output_limit`) and headers at 64 KiB. Conflicting chunked and
-  content-length framing is rejected. Non-200 statuses map to safe reasons:
-  401/403 `permission_denied`, 404 `not_found`, 408/504 `timeout`, others
-  `http_error`. Response bodies, headers, daemon stderr and endpoint values are
-  never emitted in reasons or output.
-- **Hard caps.** Inventory is capped at 256 rows, and stats/inspect issue at
-  most 64 per-container requests per collection. Extra containers keep their
-  prior fields rather than producing unbounded requests.
+  blocking connect. `EINPROGRESS`/`EAGAIN` (for example a full accept backlog)
+  is retried in 10 ms cancellable slices until the deadline instead of failing
+  immediately. Phase deadlines are 1 s discovery, 1.5 s inventory, 4 s stats
+  and 2 s inspect, also bounded by the 4 s attempt deadline. Cancellation is
+  checked before requests and between poll slices.
+- **Bounded replies and safe reasons.** Headers are capped at 64 KiB and raw
+  response bytes at 1 MiB (`output_limit`); conflicting chunked and
+  content-length framing, duplicate lengths, invalid headers and trailing
+  bytes are rejected. Any 3xx status returns `redirect_rejected` and is never
+  followed. 401/403 map to `permission_denied`, 404 to `not_found`, 408/504 to
+  `timeout`, other non-200 statuses to `http_error`. Response bodies, headers,
+  daemon errors and endpoint values are never emitted in reasons or output.
+- **Fairness, caps and backoff (N4).** Inventory parsing caps input at 4096
+  elements and retains at most 256 rows; more than 256 rows reports
+  `partial_coverage` rather than silently implying completeness. Stats and
+  inspect rotate cursors across eligible rows, issuing at most 64 container
+  requests per batch; stats runs only for running containers while inspect
+  covers all inventoried rows. Unrefreshed fields keep their prior values and
+  ages. Field failures use bounded exponential backoff up to 60 s; failures
+  retain last-good rows as stale and clear staleness only on recovery.
 - **Descriptors and cleanup.** Every request closes its socket and poller on
   all paths, including timeout, cancellation, redirect, parse failure and
-  output-limit errors. A fake-socket test checks repeated requests do not grow
-  `/proc/self/fd` (allowing one transient descriptor from the test runner).
+  output-limit errors. Fake-socket tests cover repeated requests/cancellations
+  and descriptor stability.
 - **No raw secrets.** Only sanitized container name/status, state, health,
   restart count, CPU and memory fields reach the existing metrics model.
   Full inspect bodies, environment, arguments, logs and labels are not
@@ -139,33 +164,42 @@ DOCKER_CONTEXT=default python3 scripts/measure_performance.py \
 
 ## Data semantics
 
-- Inventory parses `Id`, `Names[0]`, `State` and `Status` from
-  `/containers/json?all=1`. Container names and status strings are sanitized;
+- Inventory parses `Id`, `Names[0]`, `State` and `Status` from the versioned
+  `/containers/json?all=1` target. Names and status strings are sanitized;
   health is derived from status text `(healthy)`, `(unhealthy)` and
-  `(health: starting)`, matching the production CLI adapter.
+  `(health: starting)`, matching the production CLI adapter. Duplicate IDs or
+  malformed entries fail the response rather than updating rows.
 - Inspect parses `Id` (must equal the requested full ID), `State.Status`,
   `State.Health.Status` when present, and `RestartCount`. Absent health checks
   remain unknown/not unhealthy. A mismatched or malformed inspect response is
-  `invalid_response` and does not overwrite rows; HTTP 404 marks that
-  container's inspect evidence absent rather than globally healthy/zero.
+  `invalid_response` and does not overwrite rows. HTTP 404 sets an inspect
+  failure and retains last-good fields rather than reporting healthy/zero.
 - Stats parses `cpu_stats` and `precpu_stats`, `memory_stats.usage`,
-  `memory_stats.limit`, and cgroup `inactive_file`/`total_inactive_file`
-  memory cache subtraction. CPU percentage uses Docker's
-  `(cpu_delta / system_delta) * online_cpus * 100` formula. Docker's
-  one-shot stats endpoint can return zeroed `precpu_stats`, so the prototype
-  keeps the previous full sample per container and computes from it when
-  needed. The first stats sample therefore leaves `cpu_percent` null rather
-  than reporting zero; it becomes available on the next stats collection.
-  Missing memory fields stay null, never zero.
+  `memory_stats.limit`, and cgroup v1/v2 `total_inactive_file`/`inactive_file`
+  cache subtraction (no unsigned underflow). CPU percentage uses Docker's
+  `(cpu_delta / system_delta) * online_cpus * 100` formula. Zeroed one-shot
+  `precpu_stats` fall back to the previous full sample per container; the
+  first sample therefore leaves `cpu_percent` null rather than reporting
+  zero, and it becomes available on the next valid sample. Reset or
+  nonpositive system deltas yield null while a valid zero delta yields zero.
+  Missing memory fields stay null, never zero; stats are collected only for
+  running rows, and restart/state/daemon changes clear CPU baselines.
 - Cadence, scheduler coordination, off/denied/stale/unavailable/collecting
   state rules, stale age, worker channel, worker cancellation and `--docker
   off` behavior are inherited unchanged from the production collector
   orchestrator (inventory 10 s, stats 15 s, inspect 30 s, scheduler Docker
-  cadence 5 s, stale at twice cadence).
+  cadence 5 s, stale at twice inventory cadence). Rotation and partial
+  coverage keep unrefreshed fields honest; partial coverage is exposed in the
+  existing reason field.
 
-## Validation run for this prototype
+## Historical validation run for the first prototype (superseded)
 
-Run on the current ARM64 host with Blood 0.0.26 and local Docker 29.9.2
+The results below were collected for an earlier unversioned prototype revision
+before the current candidate and native acceptance harness. They are retained
+for historical context only, are not current candidate status, and are not
+acceptance or release evidence.
+
+Run at that time on an ARM64 host with Blood 0.0.26 and local Docker 29.9.2
 (9 containers: 8 running, 1 exited). These are prototype smoke results, not
 full V2 acceptance or release evidence. This validation was rerun after both
 security-review fixes.
@@ -211,12 +245,48 @@ security-review fixes.
     memory. Production `off`: total CPU 0.4112%, tree RSS peak 5,410,816 bytes,
     max children 0; all gates passed.
 
-## Known gaps before any adoption decision
+## Current candidate limitations and required evidence
+
+- **Isolation and authority.** The staged candidate at
+  `target/bloodstat-docker-socket` is not production code or release evidence.
+  `./bloodstat` and the CLI adapter remain authoritative, and help,
+  installation guidance, flags and config are unchanged. Cutover requires the
+  exact-candidate manifest and [ticket 10](specs/tickets/2026-12-31-native-docker-10-cutover.md)
+  review.
+- **Independent security review not performed.** The earlier prototype review
+  does not satisfy [ticket 07](specs/tickets/2026-12-31-native-docker-07-security.md).
+  Reviewer/revision/findings/disposition, hostile-socket and staging
+  regressions, and live `connect` tracing for trusted, disabled and rejected
+  configurations remain required before adoption.
+- **API and daemon coverage.** The candidate only accepts the tested API range
+  1.41–1.56 and fails closed outside it. Cross-daemon-version testing and
+  establishing tested bounds across supported Docker releases remain required.
+- **Sequential requests, partial coverage and stale fields.** Stats/inspect are
+  still sequential one-shot GETs with one connection per request and no
+  connection reuse; on large or slow hosts the shared batch deadline can leave
+  later containers unrefreshed or stale. The 256-row inventory cap is explicit
+  (`partial_coverage`), stats/inspect rotate at most 64 rows per batch, and
+  first-sample CPU remains null. Rotation/fairness behavior still needs
+  verification under load and long runs.
+- **Remaining acceptance and performance gates.** Independent verification of
+  the exact candidate still requires both native architectures (ARM64 and
+  x86-64), a real Linux/SSH unprivileged session with actual local Docker and
+  off mode, recovery/failure-drill review, and the full 24-hour bounded-history
+  soak with complete activity evidence. Local logs under ignored `target/` are
+  not release evidence; no soak or release claim is made here.
+
+## Historical gap list from the first prototype (superseded)
+
+The list below describes the earlier isolated prototype revision, not the
+current candidate. Several items were subsequently addressed in candidate
+code (versioned API negotiation, partial-coverage reporting, rotating batches,
+`EINPROGRESS` retry) and remain subject to verification; the current
+limitations and required gates are listed above.
 
 1. Both findings from the first security review are fixed and covered by
-   tests, but independent security re-review is still required; this
-   prototype is not wired into the production CLI and must not become the
-   default without review.
+   tests, but independent security review of the current candidate is still
+   required; this prototype is not wired into the production CLI and must not
+   become the default without review.
 2. The Docker Engine API version is unversioned (daemon latest). Pinning a
    supported API version path and validating against older/newer daemons is
    still needed.

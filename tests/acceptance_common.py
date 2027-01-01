@@ -1156,6 +1156,9 @@ class Fixture:
     docker_inspect: Path
     df_log: Path
     df_config: Path
+    native_docker: bool = False
+    socket_path: Optional[Path] = None
+    native_server: Any = None
 
     def set_docker_mode(self, mode: str) -> None:
         self.docker_mode.write_text(mode + "\n", encoding="utf-8")
@@ -1187,6 +1190,29 @@ class Fixture:
             try:
                 path.unlink()
             except FileNotFoundError:
+                pass
+        if self.native_server is not None:
+            self.native_server.clear_events()
+
+    def socket_requests(self) -> list[dict[str, Any]]:
+        if self.native_server is None:
+            return []
+        return self.native_server.requests()
+
+    def socket_connections(self) -> list[dict[str, Any]]:
+        if self.native_server is None:
+            return []
+        return self.native_server.connections()
+
+    def docker_activity_count(self) -> int:
+        return len(self.docker_calls()) + len(self.socket_requests())
+
+    def close(self) -> None:
+        self.kill_stub_pids()
+        if self.native_server is not None:
+            try:
+                self.native_server.close()
+            except Exception:
                 pass
 
     def docker_calls(self) -> list[dict[str, Any]]:
@@ -1244,6 +1270,7 @@ def _clean_base_env() -> dict[str, str]:
     for key in (
         "NO_COLOR", "COLUMNS", "LINES",
         "DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_TLS", "DOCKER_TLS_VERIFY", "DOCKER_CERT_PATH",
+        "DOCKER_CONFIG",
     ):
         env.pop(key, None)
     env.setdefault("LANG", "C.UTF-8")
@@ -1251,8 +1278,18 @@ def _clean_base_env() -> dict[str, str]:
     return env
 
 
+def socket_connect(path: Path) -> "socket.socket":
+    import socket as _socket
+
+    client = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
+    client.settimeout(2.0)
+    client.connect(str(path))
+    return client
+
+
 def make_fixture(tmp_root: Path, *, include_docker: bool = True, include_df: bool = True,
-                 df_used_kb: int = 50000, df_avail_kb: int = 50000) -> Fixture:
+                 df_used_kb: int = 50000, df_avail_kb: int = 50000,
+                 native_docker: bool = False) -> Fixture:
     root = Path(tmp_root)
     bin_dir = root / "bin"
     state_dir = root / "state"
@@ -1295,11 +1332,31 @@ def make_fixture(tmp_root: Path, *, include_docker: bool = True, include_df: boo
         "ACCEPT_DF_LOG": str(df_log),
         "ACCEPT_DF_CONFIG": str(df_config),
     })
+    socket_path: Optional[Path] = None
+    native_server: Any = None
+    if native_docker:
+        import native_docker_fixture  # local module next to this file; imported lazily
+        socket_path = state_dir / "d.sock"
+        if len(os.fsencode(str(socket_path))) > 107:
+            raise AssertionError(f"synthetic Docker socket path too long: {socket_path}")
+        native_server = native_docker_fixture.NativeDockerServer(
+            socket_path,
+            mode_file=docker_mode,
+            ps_file=docker_ps,
+            stats_file=docker_stats,
+            inspect_file=docker_inspect,
+            name="accept-native-docker",
+        )
+        native_server.start()
+        env["DOCKER_HOST"] = f"unix://{socket_path}"
+        env.pop("DOCKER_CONTEXT", None)
+        env.pop("DOCKER_CONFIG", None)
     fixture = Fixture(
         root=root, bin_dir=bin_dir, state_dir=state_dir, home=home, xdg=xdg, work=work,
         env=env, docker_log=docker_log, docker_mode=docker_mode, docker_pids=docker_pids,
         docker_ps=docker_ps, docker_stats=docker_stats, docker_inspect=docker_inspect,
         df_log=df_log, df_config=df_config,
+        native_docker=native_docker, socket_path=socket_path, native_server=native_server,
     )
     fixture.set_df(used_kb=df_used_kb, avail_kb=df_avail_kb)
     return fixture
@@ -1540,6 +1597,48 @@ finally:
         hostile = run_proc([str(fixture.bin_dir / "docker"), "ps"], env=fixture.env)
         check(b"\x1b[31mINJECT" in hostile.stdout, "hostile docker stub did not emit injected escape")
         ok("temporary PATH stubs and call/path logging work")
+
+        native = make_fixture(root / "native-fixture", native_docker=True)
+        try:
+            check(native.native_server is not None and native.socket_path is not None, "native fixture missing server")
+            import native_docker_fixture as ndf
+            for target, needle in (
+                ("/version", b"ApiVersion"),
+                ("/v1.56/containers/json?all=1", b"prod-alpha-0001"),
+                (f"/v1.56/containers/{ndf.full_id('aaa111111111')}/json", b"RestartCount"),
+                (
+                    f"/v1.56/containers/{ndf.full_id('aaa111111111')}/stats?stream=false&one-shot=true",
+                    b"cpu_stats",
+                ),
+            ):
+                sock = socket_connect(native.socket_path)
+                try:
+                    sock.sendall(
+                        f"GET {target} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".encode()
+                    )
+                    chunks = bytearray()
+                    while True:
+                        data = sock.recv(65536)
+                        if not data:
+                            break
+                        chunks.extend(data)
+                    check(needle in bytes(chunks), f"native fixture response for {target} missing {needle!r}")
+                finally:
+                    sock.close()
+            native.set_docker_mode("empty")
+            sock = socket_connect(native.socket_path)
+            try:
+                sock.sendall(b"GET /v1.56/containers/json?all=1 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                empty_body = sock.recv(65536)
+                check(b"[]" in empty_body, f"native empty inventory response wrong: {empty_body[:200]!r}")
+            finally:
+                sock.close()
+            kinds = [item["kind"] for item in native.socket_requests()]
+            check(kinds == ["version", "inventory", "inspect", "stats", "inventory"], f"native fixture request log: {kinds}")
+            check(native.native_server.max_active_connections() == 1, "native fixture recorded overlapping requests")
+            ok("recording native Unix socket fixture serves versioned inventory/inspect/stats")
+        finally:
+            native.close()
 
 
 if __name__ == "__main__":

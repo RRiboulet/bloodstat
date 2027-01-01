@@ -29,12 +29,15 @@ def make_scratch_repo(root: Path, *, with_target: bool = True) -> Path:
     (repo / "scripts").mkdir(parents=True)
     (repo / "prototype").mkdir()
     shutil.copy2(SCRIPT, repo / "scripts" / SCRIPT.name)
-    for name in ("package.blood", "main.blood", "workers.blood"):
+    for name in ("package.blood", "main.blood", "workers.blood", "docker.blood"):
         shutil.copy2(REPO / name, repo / name)
     shutil.copy2(
         REPO / "prototype" / "docker_socket.blood.template",
         repo / "prototype" / "docker_socket.blood.template",
     )
+    (repo / "docs").mkdir()
+    for name in ("schema-v1.json", "json.md"):
+        shutil.copy2(REPO / "docs" / name, repo / "docs" / name)
     if with_target:
         (repo / "target").mkdir()
     return repo
@@ -171,6 +174,11 @@ class DockSocketPrototypeScriptTests(unittest.TestCase):
             stage = repo / "target" / STAGE_NAME
             output = repo / "target" / OUTPUT_NAME
             self.assertTrue((stage / "docker_socket.blood").is_file())
+            self.assertTrue((stage / "docs" / "schema-v1.json").is_file())
+            self.assertTrue((stage / "docs" / "json.md").is_file())
+            docker_text = (stage / "docker.blood").read_text(encoding="utf-8")
+            self.assertIn("priv struct DockerCollector", docker_text)
+            self.assertNotIn("pub fn DockerCollector.", docker_text)
             package_text = (stage / "package.blood").read_text(encoding="utf-8")
             self.assertIn("ffi: Ffi {}", package_text)
             calls = log.read_text(encoding="utf-8").splitlines()

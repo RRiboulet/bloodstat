@@ -8,11 +8,12 @@
 ///
 /// Transport rules: only absolute local `unix:///` endpoints, nonblocking
 /// connect with absolute deadlines, at most one-in-flight request, bounded
-/// response bytes, only fixed allowlisted GET targets for full 64-hex container
-/// IDs, no redirects and no raw response or error text in reasons. Docker client
-/// config contents are never read: implicit default requires the config file to
-/// be provably absent, otherwise resolution fails closed and requires explicit
-/// `DOCKER_CONTEXT=default` or a validated `DOCKER_HOST`.
+/// response bytes, only fixed allowlisted GET targets for `/version` and
+/// versioned full 64-hex container IDs, no redirects and no raw response or
+/// error text in reasons. Docker client config contents are never read:
+/// implicit default requires the config entry to be provably absent, otherwise
+/// resolution fails closed and requires explicit `DOCKER_CONTEXT=default` or a
+/// validated `DOCKER_HOST`.
 namespace main
 
 pub const SOCKET_DOCKER_DEFAULT_PATH: str = "/var/run/docker.sock"
@@ -23,8 +24,16 @@ pub const SOCKET_DOCKER_MAX_HEADER_BYTES: u64 = 65_536
 pub const SOCKET_DOCKER_MAX_PATH_LEN: u64 = 107
 pub const SOCKET_DOCKER_IO_SLICE_NS: u64 = 10_000_000
 pub const SOCKET_DOCKER_RECV_CHUNK: u64 = 65_536
-
-pub const SOCKET_TARGET_INVENTORY: str = "/containers/json?all=1"
+pub const SOCKET_DOCKER_MAX_INVENTORY_ELEMENTS: u64 = 4096
+pub const SOCKET_DOCKER_DISCOVERY_DEADLINE_NS: u64 = 1_000_000_000
+pub const SOCKET_DOCKER_ATTEMPT_DEADLINE_NS: u64 = DOCKER_STATS_DEADLINE_NS
+pub const SOCKET_DOCKER_TESTED_API_MAJOR: u64 = 1
+pub const SOCKET_DOCKER_TESTED_API_MIN_MINOR: u64 = 41
+pub const SOCKET_DOCKER_TESTED_API_MAX_MINOR: u64 = 56
+pub const SOCKET_DOCKER_NEGOTIATION_BACKOFF_NS: u64 = 2_000_000_000
+pub const SOCKET_DOCKER_MAX_NEGOTIATION_BACKOFF_NS: u64 = 30_000_000_000
+pub const SOCKET_DOCKER_FIELD_BACKOFF_CAP_NS: u64 = 60_000_000_000
+pub const SOCKET_TARGET_VERSION: str = "/version"
 
 priv struct SocketEndpoint {
     priv ok: bool
@@ -39,12 +48,28 @@ priv struct SocketHttpResponse {
     priv body: str
 }
 
+priv struct SocketApiVersion {
+    priv major: u64
+    priv minor: u64
+}
+
+priv struct SocketNegotiation {
+    priv ok: bool
+    priv version: SocketApiVersion
+    priv reason: str
+}
+
 priv struct SocketInventoryItem {
     priv id: str
     priv name: str
     priv state: str
     priv status: str
     priv health: DockerHealth
+}
+
+priv struct SocketInventoryPage {
+    priv rows: Vec<SocketInventoryItem>
+    priv partial: bool
 }
 
 priv struct SocketStatsInfo {
@@ -74,6 +99,21 @@ priv struct SocketInspectInfo {
     priv restart_count: Option<u64>
 }
 
+priv struct SocketStatsUpdate {
+    priv id: str
+    priv cpu_percent: Option<f64>
+    priv memory_usage_bytes: Option<u64>
+    priv memory_limit_bytes: Option<u64>
+}
+
+priv struct SocketInspectUpdate {
+    priv id: str
+    priv state: str
+    priv health: DockerHealth
+    priv restart_count: Option<u64>
+    priv clear_stats: bool
+}
+
 priv enum SocketStep {
     Moved { n: u64 }
     Blocked
@@ -93,12 +133,21 @@ pub struct SocketDockerCollector {
     priv inventory_cadence_ns: u64
     priv stats_cadence_ns: u64
     priv inspect_cadence_ns: u64
+    priv discovery_deadline_ns: u64
+    priv attempt_deadline_ns: u64
     priv inventory_deadline_ns: u64
     priv stats_deadline_ns: u64
     priv inspect_deadline_ns: u64
     priv resolution_attempted: bool
     priv endpoint_path: str
     priv resolution_failure: str
+    priv api_negotiated: bool
+    priv has_negotiated_once: bool
+    priv api_major: u64
+    priv api_minor: u64
+    priv negotiation_failures: u64
+    priv negotiation_failure: str
+    priv next_negotiation_ns: u64
     priv next_inventory_ns: u64
     priv next_stats_ns: u64
     priv next_inspect_ns: u64
@@ -107,6 +156,12 @@ pub struct SocketDockerCollector {
     priv inventory_fail: str
     priv stats_fail: str
     priv inspect_fail: str
+    priv inventory_failure_count: u64
+    priv stats_failure_count: u64
+    priv inspect_failure_count: u64
+    priv stats_cursor: u64
+    priv inspect_cursor: u64
+    priv partial_coverage: bool
     priv rows: Vec<DockerContainer>
     priv cpu_history: Vec<SocketCpuHistory>
 }
@@ -117,12 +172,21 @@ pub fn SocketDockerCollector.new() -> SocketDockerCollector {
         inventory_cadence_ns: DOCKER_INVENTORY_CADENCE_NS,
         stats_cadence_ns: DOCKER_STATS_CADENCE_NS,
         inspect_cadence_ns: DOCKER_INSPECT_CADENCE_NS,
+        discovery_deadline_ns: SOCKET_DOCKER_DISCOVERY_DEADLINE_NS,
+        attempt_deadline_ns: SOCKET_DOCKER_ATTEMPT_DEADLINE_NS,
         inventory_deadline_ns: DOCKER_INVENTORY_DEADLINE_NS,
         stats_deadline_ns: DOCKER_STATS_DEADLINE_NS,
         inspect_deadline_ns: DOCKER_INSPECT_DEADLINE_NS,
         resolution_attempted: false,
         endpoint_path: "",
         resolution_failure: "",
+        api_negotiated: false,
+        has_negotiated_once: false,
+        api_major: 0,
+        api_minor: 0,
+        negotiation_failures: 0,
+        negotiation_failure: "",
+        next_negotiation_ns: 0,
         next_inventory_ns: 0,
         next_stats_ns: 0,
         next_inspect_ns: 0,
@@ -131,6 +195,12 @@ pub fn SocketDockerCollector.new() -> SocketDockerCollector {
         inventory_fail: "",
         stats_fail: "",
         inspect_fail: "",
+        inventory_failure_count: 0,
+        stats_failure_count: 0,
+        inspect_failure_count: 0,
+        stats_cursor: 0,
+        inspect_cursor: 0,
+        partial_coverage: false,
         rows: [],
         cpu_history: [],
     }
@@ -156,6 +226,10 @@ priv fn socket_sat_mul(a: u64, b: u64) -> u64 {
         return std.u64.MAX
     }
     a * b
+}
+
+priv fn socket_min(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
 }
 
 priv fn socket_cancelled(cancel: std.sync.Atomic<bool>) -> bool {
@@ -257,8 +331,9 @@ priv fn socket_validate_endpoint(raw: str) -> SocketEndpoint {
 
 /// Docker client config contents are never opened or read (avoiding unbounded
 /// allocation and FIFO blocking). An implicit default context is accepted only
-/// when the config file is provably absent; if it exists or its absence cannot
-/// be established, fail closed with a fixed reason and require explicit
+/// when the config entry is provably absent; if it exists (including a regular
+/// file, directory, FIFO, symlink or dangling symlink) or its absence cannot be
+/// established, fail closed with a fixed reason and require explicit
 /// `DOCKER_CONTEXT=default` or a validated `DOCKER_HOST`.
 priv fn socket_implicit_default_failure() -> str needs { std.sys.Env, std.sys.Fs } {
     let config_dir = (std.sys.Env.var("DOCKER_CONFIG") ?? "").trim()
@@ -286,16 +361,23 @@ priv fn socket_implicit_default_failure() -> str needs { std.sys.Env, std.sys.Fs
 }
 
 priv fn socket_resolve_endpoint() -> SocketEndpoint needs { std.sys.Env, std.sys.Fs } {
-    let host = std.sys.Env.var("DOCKER_HOST") ?? ""
-    if !host.trim().is_empty() {
-        return socket_validate_endpoint(host)
+    let host_opt = std.sys.Env.var("DOCKER_HOST")
+    if host_opt is .Some(host) {
+        if !host.is_empty() {
+            if host.trim().is_empty() {
+                return SocketEndpoint { ok: false, path: "", reason: "invalid_local_endpoint" }
+            }
+            return socket_validate_endpoint(host)
+        }
     }
-    let context = std.sys.Env.var("DOCKER_CONTEXT") ?? ""
-    if !context.trim().is_empty() {
-        if context.trim() != "default" {
+    let context_opt = std.sys.Env.var("DOCKER_CONTEXT")
+    if context_opt is .Some(context) {
+        if !context.is_empty() {
+            if context == "default" {
+                return SocketEndpoint { ok: true, path: SOCKET_DOCKER_DEFAULT_PATH, reason: "ok" }
+            }
             return SocketEndpoint { ok: false, path: "", reason: "context_unsupported" }
         }
-        return SocketEndpoint { ok: true, path: SOCKET_DOCKER_DEFAULT_PATH, reason: "ok" }
     }
     let config_failure = socket_implicit_default_failure()
     if !config_failure.is_empty() {
@@ -342,24 +424,57 @@ priv fn socket_io_reason(kind: std.sys.IoKind) -> str {
     }
 }
 
-priv fn socket_connect_raw(path: str) -> (i32, str) needs { std.os.Libc } {
-    let raw: i32 = -1
-    let reason = "ok"
-    let got: Option<std.os.Fd> = try {
-        .Some(std.os.unix_connect_nonblocking(path)?)
-    } catch {
-        std.os.Errno { code } => {
-            reason = socket_errno_reason(code)
-            .None
-        },
+/// Nonblocking Unix connect that retries EAGAIN/EINPROGRESS (full accept
+/// backlog) in cancellable slices until the deadline. The helper closes any
+/// failed socket; successful sockets remain nonblocking and are always closed
+/// by `socket_http_get`.
+priv fn socket_connect_raw(
+    path: str,
+    deadline_ns: u64,
+    cancel: std.sync.Atomic<bool>
+) -> (i32, str) needs { std.os.Libc, std.sys.Clock } {
+    while true {
+        if socket_cancelled(cancel) {
+            return (-1, "cancelled")
+        }
+        if std.sys.Clock.now() >= deadline_ns {
+            return (-1, "timeout")
+        }
+        let raw: i32 = -1
+        let reason = "ok"
+        let retry = false
+        let got: Option<std.os.Fd> = try {
+            .Some(std.os.unix_connect_nonblocking(path)?)
+        } catch {
+            std.os.Errno { code } => {
+                reason = socket_errno_reason(code)
+                if code == std.os.EINPROGRESS || code == std.os.EAGAIN {
+                    retry = true
+                }
+                .None
+            },
+        }
+        match got {
+            .Some(fd) => {
+                raw = std.os.into_raw(move fd)
+            },
+            .None => {},
+        }
+        if raw >= 0 {
+            return (raw, "ok")
+        }
+        if !retry {
+            return (-1, reason)
+        }
+        let now = std.sys.Clock.now()
+        if now >= deadline_ns {
+            return (-1, "timeout")
+        }
+        let remaining = deadline_ns - now
+        let wait_ns = socket_min(remaining, SOCKET_DOCKER_IO_SLICE_NS)
+        std.sys.Clock.sleep(std.time.Duration { ns: wait_ns.to_i64() })
     }
-    match got {
-        .Some(fd) => {
-            raw = std.os.into_raw(move fd)
-        },
-        .None => {},
-    }
-    (raw, reason)
+    (-1, "transport_error")
 }
 
 priv fn socket_close_raw(raw: i32) needs { std.sys.Net } {
@@ -524,24 +639,190 @@ priv fn socket_wait_raw(
     outcome
 }
 
-priv fn socket_target_allowed(target: str) -> bool {
-    if target == SOCKET_TARGET_INVENTORY {
+priv fn socket_parse_api_version(text: str) -> Option<SocketApiVersion> {
+    if text.is_empty() || text.len() > 16 {
+        return .None
+    }
+    let dot: Option<u64> = .None
+    let i = 0u64
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == 46 {
+            if dot is .Some(_) {
+                return .None
+            }
+            dot = .Some(i)
+        } else if b < 48 || b > 57 {
+            return .None
+        }
+        i += 1
+    }
+    let .Some(at) = dot else { return .None }
+    if at == 0 || at + 1 >= text.len() {
+        return .None
+    }
+    let left = text[0..at]
+    let right = text[at + 1..text.len()]
+    if (left.len() > 1 && left.byte(0) == 48) || (right.len() > 1 && right.byte(0) == 48) {
+        return .None
+    }
+    let major = try { std.num.parse_u64(left)? } catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow {} => return .None,
+    }
+    let minor = try { std.num.parse_u64(right)? } catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow {} => return .None,
+    }
+    if major == 0 || major > 1000 || minor > 1000 {
+        return .None
+    }
+    .Some(SocketApiVersion { major: major, minor: minor })
+}
+
+priv fn socket_api_lte(a: SocketApiVersion, b: SocketApiVersion) -> bool {
+    if a.major < b.major {
         return true
     }
-    if !target.starts_with("/containers/") {
+    if a.major > b.major {
         return false
     }
-    let rest = target[12..target.len()]
-    if rest.len() == 69 && rest.ends_with("/json") {
-        let id = rest[0..64]
+    a.minor <= b.minor
+}
+
+priv fn socket_api_max(a: SocketApiVersion, b: SocketApiVersion) -> SocketApiVersion {
+    if socket_api_lte(a, b) { b } else { a }
+}
+
+priv fn socket_api_min(a: SocketApiVersion, b: SocketApiVersion) -> SocketApiVersion {
+    if socket_api_lte(a, b) { a } else { b }
+}
+
+priv fn socket_select_api_version(
+    daemon_min: SocketApiVersion,
+    daemon_max: SocketApiVersion
+) -> SocketNegotiation {
+    if !socket_api_lte(daemon_min, daemon_max) {
+        return SocketNegotiation {
+            ok: false,
+            version: SocketApiVersion { major: 0, minor: 0 },
+            reason: "invalid_response",
+        }
+    }
+    let tested_min = SocketApiVersion {
+        major: SOCKET_DOCKER_TESTED_API_MAJOR,
+        minor: SOCKET_DOCKER_TESTED_API_MIN_MINOR,
+    }
+    let tested_max = SocketApiVersion {
+        major: SOCKET_DOCKER_TESTED_API_MAJOR,
+        minor: SOCKET_DOCKER_TESTED_API_MAX_MINOR,
+    }
+    let low = socket_api_max(daemon_min, tested_min)
+    let high = socket_api_min(daemon_max, tested_max)
+    if !socket_api_lte(low, high) {
+        return SocketNegotiation {
+            ok: false,
+            version: SocketApiVersion { major: 0, minor: 0 },
+            reason: "api_version_unsupported",
+        }
+    }
+    SocketNegotiation { ok: true, version: high, reason: "ok" }
+}
+
+priv fn socket_parse_version_body(body: str) -> SocketNegotiation {
+    let doc = try { std.json.Doc.parse(body)? } catch {
+        std.json.Bad { .. } => return SocketNegotiation {
+            ok: false,
+            version: SocketApiVersion { major: 0, minor: 0 },
+            reason: "invalid_response",
+        },
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        return SocketNegotiation {
+            ok: false,
+            version: SocketApiVersion { major: 0, minor: 0 },
+            reason: "invalid_response",
+        }
+    }
+    let min_text = match root.get("MinAPIVersion") {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+    let api_text = match root.get("ApiVersion") {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+    let daemon_min_opt = socket_parse_api_version(min_text)
+    let api_max_opt = socket_parse_api_version(api_text)
+    let .Some(daemon_min) = daemon_min_opt else {
+        return SocketNegotiation {
+            ok: false,
+            version: SocketApiVersion { major: 0, minor: 0 },
+            reason: "invalid_response",
+        }
+    }
+    let .Some(api_max) = api_max_opt else {
+        return SocketNegotiation {
+            ok: false,
+            version: SocketApiVersion { major: 0, minor: 0 },
+            reason: "invalid_response",
+        }
+    }
+    // Docker /version reports ApiVersion as the daemon maximum and
+    // MinAPIVersion as the daemon minimum; do not invent MaxAPIVersion.
+    socket_select_api_version(daemon_min, api_max)
+}
+
+priv fn socket_api_prefix(major: u64, minor: u64) -> str {
+    "/v${major}.${minor}"
+}
+
+priv fn socket_suffix_allowed(rest: str) -> bool {
+    if rest == "/containers/json?all=1" {
+        return true
+    }
+    if !rest.starts_with("/containers/") {
+        return false
+    }
+    let tail = rest[12..rest.len()]
+    if tail.len() == 69 && tail.ends_with("/json") {
+        let id = tail[0..64]
         return socket_valid_full_id(id)
     }
     let stats_suffix = "/stats?stream=false&one-shot=true"
-    if rest.len() == 64 + stats_suffix.len() && rest.ends_with(stats_suffix) {
-        let id = rest[0..64]
+    if tail.len() == 64 + stats_suffix.len() && tail.ends_with(stats_suffix) {
+        let id = tail[0..64]
         return socket_valid_full_id(id)
     }
     false
+}
+
+priv fn socket_target_allowed(target: str) -> bool {
+    if target == SOCKET_TARGET_VERSION {
+        return true
+    }
+    if !target.starts_with("/v") {
+        return false
+    }
+    let slash: Option<u64> = .None
+    let i = 2u64
+    while i < target.len() {
+        let b = target.byte(i)
+        if b == 47 {
+            slash = .Some(i)
+            break
+        }
+        i += 1
+    }
+    let .Some(end) = slash else { return false }
+    let version_text = target[2..end]
+    let version_opt = socket_parse_api_version(version_text)
+    if version_opt is .None {
+        return false
+    }
+    let rest = target[end..target.len()]
+    socket_suffix_allowed(rest)
 }
 
 priv fn socket_find_crlf_crlf(data: [u8], from: u64, to: u64) -> Option<u64> {
@@ -567,6 +848,56 @@ priv fn socket_hex_value(b: u8) -> i32 {
         return (b - 65 + 10).to_i32()
     }
     -1
+}
+
+priv fn socket_header_crlf_valid(data: [u8], header_end: u64) -> bool {
+    let i = 0u64
+    while i < header_end {
+        let b = data[i]
+        if b == 13u8 {
+            if i + 1 >= header_end || data[i + 1] != 10u8 {
+                return false
+            }
+            i += 2
+        } else if b == 10u8 {
+            return false
+        } else {
+            i += 1
+        }
+    }
+    true
+}
+
+priv fn socket_valid_header_name(name: str) -> bool {
+    if name.is_empty() {
+        return false
+    }
+    let i = 0u64
+    while i < name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 48 && b <= 57) || (b >= 97 && b <= 122) || (b >= 65 && b <= 90) ||
+            b == 45 || b == 95
+        if !ok {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn socket_all_digits(text: str) -> bool {
+    if text.is_empty() {
+        return false
+    }
+    let i = 0u64
+    while i < text.len() {
+        let b = text.byte(i)
+        if b < 48 || b > 57 {
+            return false
+        }
+        i += 1
+    }
+    true
 }
 
 priv fn socket_decode_chunked(data: [u8], body_from: u64, total: u64) -> Option<str> {
@@ -609,6 +940,16 @@ priv fn socket_decode_chunked(data: [u8], body_from: u64, total: u64) -> Option<
         }
         pos = nl + 1
         if mut_size == 0 {
+            if pos + 2 > total {
+                return .None
+            }
+            if data[pos] != 13u8 || data[pos + 1] != 10u8 {
+                return .None
+            }
+            pos += 2
+            if pos != total {
+                return .None
+            }
             done = true
             break
         }
@@ -643,6 +984,9 @@ priv fn socket_status_reason(code: u16) -> str {
     if code >= 300 && code < 400 {
         return "redirect_rejected"
     }
+    if code == 400 {
+        return "api_incompatible"
+    }
     if code == 401 || code == 403 {
         return "permission_denied"
     }
@@ -665,6 +1009,9 @@ priv fn socket_decode_http(raw_bytes: std.bytes.Bytes) -> SocketHttpResponse {
     if header_end > SOCKET_DOCKER_MAX_HEADER_BYTES {
         return SocketHttpResponse { ok: false, status: 0, reason: "invalid_response", body: "" }
     }
+    if !socket_header_crlf_valid(data, header_end) {
+        return SocketHttpResponse { ok: false, status: 0, reason: "invalid_response", body: "" }
+    }
     let header_text = try {
         std.bytes.to_str_ascii(data[0..header_end])?
     } catch {
@@ -674,17 +1021,24 @@ priv fn socket_decode_http(raw_bytes: std.bytes.Bytes) -> SocketHttpResponse {
     if header_lines.len() == 0 {
         return SocketHttpResponse { ok: false, status: 0, reason: "invalid_response", body: "" }
     }
-    let status_line = header_lines[0].trim()
-    if !status_line.starts_with("HTTP/1.") {
+    let status_line = header_lines[0]
+    if status_line.is_empty() || status_line.byte(0) == 32 || status_line.byte(0) == 9 {
         return SocketHttpResponse { ok: false, status: 0, reason: "invalid_response", body: "" }
     }
     let first_space = try { status_line.find(" ")? } catch { std.NotFound { .. } => {
         return SocketHttpResponse { ok: false, status: 0, reason: "invalid_response", body: "" }
     } }
+    let proto = status_line[0..first_space]
+    if proto != "HTTP/1.1" && proto != "HTTP/1.0" {
+        return SocketHttpResponse { ok: false, status: 0, reason: "invalid_response", body: "" }
+    }
     let rest = status_line[first_space + 1..status_line.len()].trim()
+    if rest.is_empty() {
+        return SocketHttpResponse { ok: false, status: 0, reason: "invalid_response", body: "" }
+    }
     let second_space = try { rest.find(" ") ? } catch { std.NotFound { .. } => rest.len() }
     let code_text = rest[0..second_space]
-    if code_text.len() != 3 {
+    if code_text.len() != 3 || !socket_all_digits(code_text) {
         return SocketHttpResponse { ok: false, status: 0, reason: "invalid_response", body: "" }
     }
     let code_num = try { std.num.parse_u64(code_text)? } catch {
@@ -697,24 +1051,48 @@ priv fn socket_decode_http(raw_bytes: std.bytes.Bytes) -> SocketHttpResponse {
         return SocketHttpResponse { ok: false, status: status, reason: reason, body: "" }
     }
     let chunked = false
+    let seen_te = false
     let content_length: Option<u64> = .None
+    let seen_cl = false
     let h = 1u64
     while h < header_lines.len() {
-        let line = header_lines[h].trim()
+        let line = header_lines[h]
+        if line.is_empty() || line.byte(0) == 32 || line.byte(0) == 9 {
+            return SocketHttpResponse { ok: false, status: status, reason: "invalid_response", body: "" }
+        }
         let colon_at = try { line.find(":")? } catch { std.NotFound { .. } => {
-            h += 1
-            continue
+            return SocketHttpResponse { ok: false, status: status, reason: "invalid_response", body: "" }
         } }
-        let name = std.text.ascii_lower_str(line[0..colon_at].trim())
+        let raw_name = line[0..colon_at].clone()
+        if !socket_valid_header_name(raw_name) {
+            return SocketHttpResponse { ok: false, status: status, reason: "invalid_response", body: "" }
+        }
+        let name = std.text.ascii_lower_str(raw_name)
         let value = line[colon_at + 1..line.len()].trim()
+        let vi = 0u64
+        while vi < value.len() {
+            let vb = value.byte(vi)
+            if vb < 32 || vb == 127 {
+                return SocketHttpResponse { ok: false, status: status, reason: "invalid_response", body: "" }
+            }
+            vi += 1
+        }
         if name == "transfer-encoding" {
+            if seen_te {
+                return SocketHttpResponse { ok: false, status: status, reason: "invalid_response", body: "" }
+            }
+            seen_te = true
             let lower = std.text.ascii_lower_str(value)
-            if lower.contains("chunked") {
+            if lower == "chunked" {
                 chunked = true
             } else {
                 return SocketHttpResponse { ok: false, status: status, reason: "invalid_response", body: "" }
             }
         } else if name == "content-length" {
+            if seen_cl || !socket_all_digits(value) {
+                return SocketHttpResponse { ok: false, status: status, reason: "invalid_response", body: "" }
+            }
+            seen_cl = true
             let parsed: Option<u64> = try { .Some(std.num.parse_u64(value)?) } catch {
                 std.Malformed { .. } => .None,
                 std.Overflow {} => .None,
@@ -740,7 +1118,7 @@ priv fn socket_decode_http(raw_bytes: std.bytes.Bytes) -> SocketHttpResponse {
         }
         return SocketHttpResponse { ok: true, status: status, reason: "ok", body: decoded }
     }
-    let mut_body_to = total
+    let body_to = total
     match content_length {
         .Some(n) => {
             if n > SOCKET_DOCKER_MAX_RESPONSE_BYTES {
@@ -749,12 +1127,15 @@ priv fn socket_decode_http(raw_bytes: std.bytes.Bytes) -> SocketHttpResponse {
             if n > total - body_from {
                 return SocketHttpResponse { ok: false, status: status, reason: "invalid_response", body: "" }
             }
-            mut_body_to = body_from + n
+            if body_from + n != total {
+                return SocketHttpResponse { ok: false, status: status, reason: "invalid_response", body: "" }
+            }
+            body_to = body_from + n
         },
         .None => {},
     }
     let body = try {
-        std.text.from_utf8_slice(data[body_from..mut_body_to])?
+        std.text.from_utf8_slice(data[body_from..body_to])?
     } catch {
         std.Malformed { .. } => return SocketHttpResponse { ok: false, status: status, reason: "invalid_response", body: "" },
     }
@@ -855,14 +1236,22 @@ priv fn socket_http_get(
     target: str,
     deadline_ns: u64,
     cancel: std.sync.Atomic<bool>
-) -> SocketHttpResponse needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+) -> SocketHttpResponse needs {
+    std.os.Libc,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock
+} {
     if !socket_target_allowed(target) {
         return SocketHttpResponse { ok: false, status: 0, reason: "target_rejected", body: "" }
     }
     if socket_cancelled(cancel) {
         return SocketHttpResponse { ok: false, status: 0, reason: "cancelled", body: "" }
     }
-    let (raw, connect_reason) = socket_connect_raw(path)
+    if std.sys.Clock.now() >= deadline_ns {
+        return SocketHttpResponse { ok: false, status: 0, reason: "timeout", body: "" }
+    }
+    let (raw, connect_reason) = socket_connect_raw(path, deadline_ns, cancel)
     if raw < 0 {
         return SocketHttpResponse { ok: false, status: 0, reason: connect_reason, body: "" }
     }
@@ -872,8 +1261,10 @@ priv fn socket_http_get(
     response
 }
 
-priv fn socket_parse_inventory(body: str) -> Option<Vec<SocketInventoryItem>> {
+priv fn socket_parse_inventory(body: str) -> Option<SocketInventoryPage> {
     let out: Vec<SocketInventoryItem> = []
+    let partial = false
+    let scanned = 0u64
     let doc = try { std.json.Doc.parse(body)? } catch {
         std.json.Bad { .. } => return .None,
     }
@@ -883,44 +1274,68 @@ priv fn socket_parse_inventory(body: str) -> Option<Vec<SocketInventoryItem>> {
     }
     let it = root.elems()
     while true {
+        if scanned >= SOCKET_DOCKER_MAX_INVENTORY_ELEMENTS {
+            return .None
+        }
         match it.next(root) {
             .Some(elem) => {
-                if out.len() >= SOCKET_DOCKER_MAX_INVENTORY_ROWS {
-                    break
+                scanned += 1
+                if !elem.is_object() {
+                    return .None
                 }
-                let id = match elem.get("Id") {
-                    .Some(v) => v.as_str() ?? "",
-                    .None => "",
+                let id_opt = match elem.get("Id") {
+                    .Some(v) => v.as_str(),
+                    .None => Option<str>.None,
                 }
+                let .Some(id) = id_opt else { return .None }
                 if !socket_valid_full_id(id) {
-                    continue
+                    return .None
                 }
-                let name = match elem.get("Names") {
-                    .Some(names) => {
-                        if names.is_array() && names.len() > 0 {
-                            let first = match names.at(0) {
-                                .Some(v) => v.as_str() ?? "",
-                                .None => "",
+                let names_opt = match elem.get("Names") {
+                    .Some(v) => {
+                        if v.is_array() && v.len() > 0 {
+                            match v.at(0) {
+                                .Some(first) => first.as_str(),
+                                .None => Option<str>.None,
                             }
-                            socket_clean_name(first)
                         } else {
-                            ""
+                            Option<str>.None
                         }
                     },
-                    .None => "",
+                    .None => Option<str>.None,
                 }
+                let .Some(raw_name) = names_opt else { return .None }
+                let name = socket_clean_name(raw_name)
                 if name.is_empty() {
-                    continue
+                    return .None
                 }
-                let state = match elem.get("State") {
-                    .Some(v) => std.text.ascii_lower_str(sanitize(v.as_str() ?? "")),
-                    .None => "",
+                let state_opt = match elem.get("State") {
+                    .Some(v) => v.as_str(),
+                    .None => Option<str>.None,
                 }
-                let status = match elem.get("Status") {
-                    .Some(v) => sanitize(v.as_str() ?? ""),
-                    .None => "",
+                let status_opt = match elem.get("Status") {
+                    .Some(v) => v.as_str(),
+                    .None => Option<str>.None,
                 }
+                let .Some(state_raw) = state_opt else { return .None }
+                let .Some(status_raw) = status_opt else { return .None }
+                let state = std.text.ascii_lower_str(sanitize(state_raw))
+                let status = sanitize(status_raw)
                 let health = socket_health_from_status(status)
+                if out.len() >= SOCKET_DOCKER_MAX_INVENTORY_ROWS {
+                    partial = true
+                    break
+                }
+                let duplicate = false
+                for existing in out {
+                    if existing.id == id {
+                        duplicate = true
+                        break
+                    }
+                }
+                if duplicate {
+                    return .None
+                }
                 out.push(SocketInventoryItem {
                     id: id.clone(),
                     name: name,
@@ -932,7 +1347,7 @@ priv fn socket_parse_inventory(body: str) -> Option<Vec<SocketInventoryItem>> {
             .None => break,
         }
     }
-    .Some(out)
+    .Some(SocketInventoryPage { rows: out, partial: partial })
 }
 
 priv fn socket_json_u64(node: std.json.DocNode, key: str) -> Option<u64> {
@@ -942,19 +1357,39 @@ priv fn socket_json_u64(node: std.json.DocNode, key: str) -> Option<u64> {
     }
 }
 
-priv fn socket_json_f64(node: std.json.DocNode, key: str) -> Option<f64> {
-    match node.get(key) {
-        .Some(v) => v.as_f64(),
-        .None => .None,
+priv fn socket_stats_identity(root: std.json.DocNode) -> Option<str> {
+    let lower = match root.get("id") {
+        .Some(v) => v.as_str(),
+        .None => Option<str>.None,
+    }
+    let upper = match root.get("Id") {
+        .Some(v) => v.as_str(),
+        .None => Option<str>.None,
+    }
+    match (lower, upper) {
+        (.Some(a), .Some(b)) => {
+            if a != b {
+                return .None
+            }
+            .Some(a)
+        },
+        (.Some(a), .None) => .Some(a),
+        (.None, .Some(b)) => .Some(b),
+        (.None, .None) => .None,
     }
 }
 
-priv fn socket_parse_stats(body: str, previous: Option<SocketCpuSample>) -> Option<SocketStatsInfo> {
+priv fn socket_parse_stats(body: str, expected_id: str, previous: Option<SocketCpuSample>) -> Option<SocketStatsInfo> {
     let doc = try { std.json.Doc.parse(body)? } catch {
         std.json.Bad { .. } => return .None,
     }
     let root = doc.root()
     if !root.is_object() {
+        return .None
+    }
+    let id_opt = socket_stats_identity(root)
+    let .Some(id) = id_opt else { return .None }
+    if !socket_valid_full_id(id) || id != expected_id {
         return .None
     }
     let cpu_percent: Option<f64> = .None
@@ -966,8 +1401,14 @@ priv fn socket_parse_stats(body: str, previous: Option<SocketCpuSample>) -> Opti
     let online_cpus: Option<u64> = .None
     match cpu_stats {
         .Some(cs) => {
+            if !cs.is_object() {
+                return .None
+            }
             match cs.get("cpu_usage") {
                 .Some(usage) => {
+                    if !usage.is_object() {
+                        return .None
+                    }
                     cur_total = socket_json_u64(usage, "total_usage")
                 },
                 .None => {},
@@ -977,58 +1418,81 @@ priv fn socket_parse_stats(body: str, previous: Option<SocketCpuSample>) -> Opti
         },
         .None => {},
     }
-    let prev_total: Option<u64> = .None
-    let prev_system: Option<u64> = .None
+    let precpu_total: Option<u64> = .None
+    let precpu_system: Option<u64> = .None
     match precpu_stats {
         .Some(ps) => {
+            if !ps.is_object() {
+                return .None
+            }
             match ps.get("cpu_usage") {
                 .Some(usage) => {
-                    prev_total = socket_json_u64(usage, "total_usage")
+                    if !usage.is_object() {
+                        return .None
+                    }
+                    precpu_total = socket_json_u64(usage, "total_usage")
                 },
                 .None => {},
             }
-            prev_system = socket_json_u64(ps, "system_cpu_usage")
+            precpu_system = socket_json_u64(ps, "system_cpu_usage")
         },
         .None => {},
     }
+    let prev_total: Option<u64> = .None
+    let prev_system: Option<u64> = .None
+    if precpu_total is .Some(_) && precpu_system is .Some(_) {
+        let pt = precpu_total ?? 0
+        let ps = precpu_system ?? 0
+        if ps > 0 && !(pt == 0 && ps == 0) {
+            prev_total = .Some(pt)
+            prev_system = .Some(ps)
+        }
+    }
+    let online_from_prev: Option<u64> = .None
     match previous {
         .Some(old) => {
-            if prev_total is .None || prev_total == .Some(0u64) {
-                prev_total = .Some(old.total_usage)
+            if old.online_cpus > 0 {
+                online_from_prev = .Some(old.online_cpus)
             }
-            if prev_system is .None || prev_system == .Some(0u64) {
-                prev_system = .Some(old.system_usage)
-            }
-            if online_cpus is .None || online_cpus == .Some(0u64) {
-                online_cpus = .Some(old.online_cpus)
+            if prev_total is .None || prev_system is .None {
+                if old.system_usage > 0 {
+                    prev_total = .Some(old.total_usage)
+                    prev_system = .Some(old.system_usage)
+                }
             }
         },
         .None => {},
     }
-    if cur_total is .Some(_) && cur_system is .Some(_) {
-        let online = match online_cpus {
-            .Some(v) => v,
+    let online: u64 = match online_cpus {
+        .Some(v) => if v > 0 { v } else {
+            match online_from_prev {
+                .Some(old) => old,
+                .None => 1u64,
+            }
+        },
+        .None => match online_from_prev {
+            .Some(old) => old,
             .None => 1u64,
-        }
+        },
+    }
+    if cur_total is .Some(_) && cur_system is .Some(_) {
+        let t1 = cur_total ?? 0
+        let s1 = cur_system ?? 0
         sample = .Some(SocketCpuSample {
-            total_usage: cur_total ?? 0,
-            system_usage: cur_system ?? 0,
+            total_usage: t1,
+            system_usage: s1,
             online_cpus: online,
         })
-        if prev_total is .Some(_) && prev_system is .Some(_) && online > 0 {
+        if prev_total is .Some(_) && prev_system is .Some(_) {
             let t0 = prev_total ?? 0
             let s0 = prev_system ?? 0
-            let t1 = cur_total ?? 0
-            let s1 = cur_system ?? 0
-            if t1 > t0 && s1 > s0 {
+            if s1 > s0 && t1 >= t0 {
                 let cpu_delta = (t1 - t0).to_f64()
                 let system_delta = (s1 - s0).to_f64()
                 let value = (cpu_delta / system_delta) * online.to_f64() * 100.0
                 if std.f64.is_finite(value) && value >= 0.0 {
                     cpu_percent = .Some(value)
                 }
-            } else if t1 == t0 && s1 > s0 {
-                cpu_percent = .Some(0.0)
             }
         }
     }
@@ -1036,19 +1500,40 @@ priv fn socket_parse_stats(body: str, previous: Option<SocketCpuSample>) -> Opti
     let memory_limit_bytes: Option<u64> = .None
     match root.get("memory_stats") {
         .Some(ms) => {
+            if !ms.is_object() {
+                return .None
+            }
             match socket_json_u64(ms, "usage") {
                 .Some(usage) => {
-                    let inactive = match ms.get("stats") {
-                        .Some(stats) => {
-                            let v2 = socket_json_u64(stats, "inactive_file")
-                            match v2 {
-                                .Some(v) => v,
-                                .None => socket_json_u64(stats, "total_inactive_file") ?? 0,
+                    let adjusted = usage
+                    let handled_v1 = false
+                    match ms.get("stats") {
+                        .Some(stats_node) => {
+                            if !stats_node.is_object() {
+                                return .None
+                            }
+                            match socket_json_u64(stats_node, "total_inactive_file") {
+                                .Some(v) => {
+                                    if v < usage {
+                                        adjusted = usage - v
+                                        handled_v1 = true
+                                    }
+                                },
+                                .None => {},
+                            }
+                            if !handled_v1 {
+                                match socket_json_u64(stats_node, "inactive_file") {
+                                    .Some(v) => {
+                                        if v < usage {
+                                            adjusted = usage - v
+                                        }
+                                    },
+                                    .None => {},
+                                }
                             }
                         },
-                        .None => 0,
+                        .None => {},
                     }
-                    let adjusted = if usage > inactive { usage - inactive } else { usage }
                     memory_usage_bytes = .Some(adjusted)
                 },
                 .None => {},
@@ -1073,39 +1558,59 @@ priv fn socket_parse_inspect(body: str) -> Option<SocketInspectInfo> {
     if !root.is_object() {
         return .None
     }
-    let id = match root.get("Id") {
-        .Some(v) => v.as_str() ?? "",
-        .None => "",
+    let id_opt = match root.get("Id") {
+        .Some(v) => v.as_str(),
+        .None => match root.get("id") {
+            .Some(v) => v.as_str(),
+            .None => Option<str>.None,
+        },
     }
+    let .Some(id) = id_opt else { return .None }
     if !socket_valid_full_id(id) {
         return .None
     }
-    let state_text = match root.get("State") {
+    let state_text = ""
+    let health: DockerHealth = .Unknown
+    match root.get("State") {
         .Some(st) => {
             if !st.is_object() {
-                ""
-            } else {
-                match st.get("Status") {
-                    .Some(v) => std.text.ascii_lower_str(sanitize(v.as_str() ?? "")),
-                    .None => "",
-                }
+                return .None
+            }
+            match st.get("Status") {
+                .Some(v) => {
+                    match v.as_str() {
+                        .Some(raw) => state_text = std.text.ascii_lower_str(sanitize(raw)),
+                        .None => return .None,
+                    }
+                },
+                .None => {},
+            }
+            match st.get("Health") {
+                .Some(h) => {
+                    if !h.is_object() {
+                        return .None
+                    }
+                    match h.get("Status") {
+                        .Some(v) => {
+                            match v.as_str() {
+                                .Some(raw) => health = socket_health_from_inspect(raw),
+                                .None => return .None,
+                            }
+                        },
+                        .None => {},
+                    }
+                },
+                .None => {},
             }
         },
-        .None => "",
+        .None => {},
     }
     let restart: Option<u64> = match root.get("RestartCount") {
-        .Some(v) => v.as_u64(),
-        .None => .None,
-    }
-    let health: DockerHealth = match root.get("State") {
-        .Some(st) => match st.get("Health") {
-            .Some(h) => match h.get("Status") {
-                .Some(v) => socket_health_from_inspect(v.as_str() ?? ""),
-                .None => .Unknown,
-            },
-            .None => .Unknown,
+        .Some(v) => match v.as_u64() {
+            .Some(n) => .Some(n),
+            .None => return .None,
         },
-        .None => .Unknown,
+        .None => .None,
     }
     .Some(SocketInspectInfo {
         id: id.clone(),
@@ -1114,30 +1619,6 @@ priv fn socket_parse_inspect(body: str) -> Option<SocketInspectInfo> {
         health: health,
         restart_count: restart,
     })
-}
-
-priv fn socket_inventory_request(
-    c: SocketDockerCollector,
-    deadline_ns: u64,
-    cancel: std.sync.Atomic<bool>
-) -> SocketHttpResponse needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    socket_http_get(c.endpoint_path, SOCKET_TARGET_INVENTORY, deadline_ns, cancel)
-}
-
-priv fn socket_container_target(id: str, stats: bool) -> str {
-    if stats {
-        return "/containers/${id}/stats?stream=false&one-shot=true"
-    }
-    "/containers/${id}/json"
-}
-
-priv fn socket_find_inventory(rows: Vec<SocketInventoryItem>, id: str) -> Option<SocketInventoryItem> {
-    for row in rows {
-        if row.id == id {
-            return .Some(row.clone())
-        }
-    }
-    .None
 }
 
 priv fn socket_find_container(rows: Vec<DockerContainer>, id: str) -> Option<DockerContainer> {
@@ -1158,10 +1639,38 @@ priv fn socket_cpu_previous(history: Vec<SocketCpuHistory>, id: str) -> Option<S
     .None
 }
 
+priv fn socket_history_remove(history: Vec<SocketCpuHistory>, id: str) -> Vec<SocketCpuHistory> {
+    let out: Vec<SocketCpuHistory> = []
+    for item in history {
+        if item.id != id {
+            out.push(SocketCpuHistory { id: item.id.clone(), sample: item.sample })
+        }
+    }
+    out
+}
+
+priv fn socket_history_upsert(history: Vec<SocketCpuHistory>, id: str, sample: SocketCpuSample) -> Vec<SocketCpuHistory> {
+    let out: Vec<SocketCpuHistory> = []
+    let replaced = false
+    for item in history {
+        if item.id == id {
+            out.push(SocketCpuHistory { id: id.clone(), sample: sample })
+            replaced = true
+        } else {
+            out.push(SocketCpuHistory { id: item.id.clone(), sample: item.sample })
+        }
+    }
+    if !replaced {
+        out.push(SocketCpuHistory { id: id.clone(), sample: sample })
+    }
+    out
+}
+
 priv fn socket_inventory_apply(
     mut c: SocketDockerCollector,
     now_ns: u64,
-    parsed: Vec<SocketInventoryItem>
+    parsed: Vec<SocketInventoryItem>,
+    partial: bool
 ) {
     let new_rows: Vec<DockerContainer> = []
     for item in parsed {
@@ -1179,11 +1688,15 @@ priv fn socket_inventory_apply(
             stats_captured_ns: .None,
             inspect_captured_ns: .None,
         }
+        let was_running = false
         match socket_find_container(c.rows, item.id) {
             .Some(old) => {
                 row.restart_count = old.restart_count
                 row.inspect_captured_ns = old.inspect_captured_ns
-                if row.state == "running" {
+                if old.state == "running" {
+                    was_running = true
+                }
+                if old.state == "running" && row.state == "running" {
                     row.cpu_percent = old.cpu_percent
                     row.memory_usage_bytes = old.memory_usage_bytes
                     row.memory_limit_bytes = old.memory_limit_bytes
@@ -1192,16 +1705,33 @@ priv fn socket_inventory_apply(
             },
             .None => {},
         }
+        if row.state != "running" || !was_running {
+            c.cpu_history = socket_history_remove(c.cpu_history, item.id)
+        }
         new_rows.push(row)
     }
-    c.rows = new_rows
-    if c.rows.len() == 0 {
-        c.stats_fail = ""
-        c.inspect_fail = ""
+    let kept_history: Vec<SocketCpuHistory> = []
+    for item in c.cpu_history {
+        let keep = false
+        for row in new_rows {
+            if row.id == item.id && row.state == "running" {
+                keep = true
+                break
+            }
+        }
+        if keep {
+            kept_history.push(SocketCpuHistory { id: item.id.clone(), sample: item.sample })
+        }
     }
+    c.rows = new_rows
+    c.cpu_history = kept_history
+    c.partial_coverage = partial
 }
 
 priv fn socket_overall_failure(c: SocketDockerCollector) -> str {
+    if !c.api_negotiated && !c.negotiation_failure.is_empty() {
+        return c.negotiation_failure.clone()
+    }
     if !c.inventory_fail.is_empty() {
         return c.inventory_fail.clone()
     }
@@ -1215,167 +1745,423 @@ priv fn socket_overall_failure(c: SocketDockerCollector) -> str {
 }
 
 priv fn socket_update_clean(mut c: SocketDockerCollector, now_ns: u64) {
-    if c.inventory_ok_ns is .Some(_) && socket_overall_failure(c).is_empty() {
+    if c.inventory_ok_ns is .Some(_) && c.api_negotiated && socket_overall_failure(c).is_empty() {
         c.last_success_ns = .Some(now_ns)
     }
+}
+
+priv fn socket_field_backoff(cadence_ns: u64, failures: u64) -> u64 {
+    if failures == 0 {
+        return cadence_ns
+    }
+    let shift = if failures <= 1u64 { 1u64 } else {
+        socket_min(failures, 16u64)
+    }
+    let multiplier = 1u64 << shift.to_u32()
+    let raw = socket_sat_mul(cadence_ns, multiplier)
+    let bounded = socket_min(raw, SOCKET_DOCKER_FIELD_BACKOFF_CAP_NS)
+    if bounded < cadence_ns { cadence_ns } else { bounded }
+}
+
+priv fn socket_negotiation_backoff(failures: u64) -> u64 {
+    if failures == 0 {
+        return SOCKET_DOCKER_NEGOTIATION_BACKOFF_NS
+    }
+    let shift = if failures <= 1u64 { 0u64 } else {
+        socket_min(failures - 1u64, 8u64)
+    }
+    let multiplier = 1u64 << shift.to_u32()
+    let raw = socket_sat_mul(SOCKET_DOCKER_NEGOTIATION_BACKOFF_NS, multiplier)
+    socket_min(raw, SOCKET_DOCKER_MAX_NEGOTIATION_BACKOFF_NS)
+}
+
+priv fn socket_mark_api_incompatible(mut c: SocketDockerCollector, now_ns: u64) {
+    c.api_negotiated = false
+    c.api_major = 0
+    c.api_minor = 0
+    c.cpu_history = []
+    if c.negotiation_failures < std.u64.MAX {
+        c.negotiation_failures += 1
+    }
+    c.negotiation_failure = "api_incompatible"
+    let delay = socket_negotiation_backoff(c.negotiation_failures)
+    c.next_negotiation_ns = socket_sat_add(now_ns, delay)
+}
+
+priv fn socket_attempt_deadline(start_ns: u64, attempt_deadline_ns: u64) -> u64 {
+    socket_sat_add(start_ns, attempt_deadline_ns)
+}
+
+priv fn socket_phase_deadline(
+    field_deadline_ns: u64,
+    attempt_deadline: u64
+) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let field = socket_sat_add(now, field_deadline_ns)
+    if field < attempt_deadline { field } else { attempt_deadline }
+}
+
+priv fn socket_negotiate(
+    mut c: SocketDockerCollector,
+    now_ns: u64,
+    attempt_deadline: u64,
+    cancel: std.sync.Atomic<bool>
+) -> bool needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let deadline = socket_phase_deadline(c.discovery_deadline_ns, attempt_deadline)
+    let response = socket_http_get(c.endpoint_path, SOCKET_TARGET_VERSION, deadline, cancel)
+    if !response.ok {
+        c.negotiation_failure = response.reason
+        if c.negotiation_failures < std.u64.MAX {
+            c.negotiation_failures += 1
+        }
+        let delay = socket_negotiation_backoff(c.negotiation_failures)
+        c.next_negotiation_ns = socket_sat_add(now_ns, delay)
+        return false
+    }
+    let negotiated = socket_parse_version_body(response.body)
+    if !negotiated.ok {
+        c.negotiation_failure = negotiated.reason
+        if c.negotiation_failures < std.u64.MAX {
+            c.negotiation_failures += 1
+        }
+        let delay = socket_negotiation_backoff(c.negotiation_failures)
+        c.next_negotiation_ns = socket_sat_add(now_ns, delay)
+        return false
+    }
+    if c.has_negotiated_once {
+        // Any re-negotiation follows an incompatible response or range change;
+        // do not carry CPU baselines across a possible daemon replacement.
+        c.cpu_history = []
+    }
+    c.api_negotiated = true
+    c.has_negotiated_once = true
+    c.api_major = negotiated.version.major
+    c.api_minor = negotiated.version.minor
+    c.negotiation_failures = 0
+    c.negotiation_failure = ""
+    c.next_negotiation_ns = 0
+    true
+}
+
+priv fn socket_inventory_target(c: SocketDockerCollector) -> str {
+    "${socket_api_prefix(c.api_major, c.api_minor)}/containers/json?all=1"
+}
+
+priv fn socket_container_target(c: SocketDockerCollector, id: str, stats: bool) -> str {
+    if stats {
+        return "${socket_api_prefix(c.api_major, c.api_minor)}/containers/${id}/stats?stream=false&one-shot=true"
+    }
+    "${socket_api_prefix(c.api_major, c.api_minor)}/containers/${id}/json"
 }
 
 priv fn socket_collect_inventory(
     mut c: SocketDockerCollector,
     now_ns: u64,
+    attempt_deadline: u64,
     cancel: std.sync.Atomic<bool>
 ) needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let deadline = socket_sat_add(std.sys.Clock.now(), c.inventory_deadline_ns)
-    let response = socket_inventory_request(c, deadline, cancel)
+    let deadline = socket_phase_deadline(c.inventory_deadline_ns, attempt_deadline)
+    let target = socket_inventory_target(c)
+    let response = socket_http_get(c.endpoint_path, target, deadline, cancel)
     if !response.ok {
-        c.inventory_fail = response.reason
+        let reason = response.reason.clone()
+        c.inventory_fail = reason.clone()
+        if reason == "api_incompatible" {
+            socket_mark_api_incompatible(mut c, now_ns)
+        }
         return
     }
-    let parsed_opt = socket_parse_inventory(response.body)
-    let .Some(parsed) = parsed_opt else {
+    let parsed = socket_parse_inventory(response.body)
+    if parsed is .None {
         c.inventory_fail = "invalid_response"
         return
     }
+    let page = parsed ?? SocketInventoryPage { rows: [], partial: false }
     c.inventory_fail = ""
     c.inventory_ok_ns = .Some(now_ns)
-    socket_inventory_apply(mut c, now_ns, parsed)
+    socket_inventory_apply(mut c, now_ns, page.rows, page.partial)
     socket_update_clean(mut c, now_ns)
 }
 
 priv fn socket_collect_stats(
     mut c: SocketDockerCollector,
     now_ns: u64,
+    attempt_deadline: u64,
     cancel: std.sync.Atomic<bool>
 ) needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let deadline = socket_sat_add(std.sys.Clock.now(), c.stats_deadline_ns)
-    let updated: Vec<DockerContainer> = []
-    let next_history: Vec<SocketCpuHistory> = []
+    let deadline = socket_phase_deadline(c.stats_deadline_ns, attempt_deadline)
+    let eligible: Vec<u64> = []
+    let i = 0u64
+    while i < c.rows.len() {
+        if c.rows[i].state == "running" {
+            eligible.push(i)
+        }
+        i += 1
+    }
+    if eligible.len() == 0 {
+        c.stats_fail = ""
+        c.stats_failure_count = 0
+        c.cpu_history = []
+        socket_update_clean(mut c, now_ns)
+        return
+    }
+    let start = c.stats_cursor % eligible.len()
+    let max_count = socket_min(SOCKET_DOCKER_MAX_REQUEST_CONTAINERS, eligible.len())
+    let updates: Vec<SocketStatsUpdate> = []
+    let local_history = c.cpu_history.clone()
     let failure = ""
-    let index = 0u64
-    let requested = 0u64
-    for row in c.rows {
-        let next = row.clone()
-        if next.state == "running" && requested < SOCKET_DOCKER_MAX_REQUEST_CONTAINERS {
-            requested += 1
+    let attempted = 0u64
+    let incompatible = false
+    let j = 0u64
+    while j < max_count {
+        if socket_cancelled(cancel) {
             if failure.is_empty() {
-                if socket_cancelled(cancel) {
-                    failure = "cancelled"
-                } else {
-                    let target = socket_container_target(next.id, true)
-                    let response = socket_http_get(c.endpoint_path, target, deadline, cancel)
-                    if !response.ok {
-                        if response.reason == "not_found" {
-                            next.cpu_percent = .None
-                            next.memory_usage_bytes = .None
-                            next.memory_limit_bytes = .None
-                            next.stats_captured_ns = .Some(now_ns)
-                        } else {
-                            failure = response.reason
-                        }
-                    } else {
-                        let previous = socket_cpu_previous(c.cpu_history, next.id)
-                        let stats_opt = socket_parse_stats(response.body, previous)
-                        let .Some(stats) = stats_opt else {
-                            failure = "invalid_response"
-                            updated.push(next)
-                            index += 1
-                            continue
-                        }
-                        next.cpu_percent = stats.cpu_percent
-                        next.memory_usage_bytes = stats.memory_usage_bytes
-                        next.memory_limit_bytes = stats.memory_limit_bytes
-                        next.stats_captured_ns = .Some(now_ns)
-                        match stats.cpu_sample {
-                            .Some(sample) => {
-                                next_history.push(SocketCpuHistory { id: next.id.clone(), sample: sample })
-                            },
-                            .None => {},
-                        }
-                    }
+                failure = "cancelled"
+            }
+            break
+        }
+        if std.sys.Clock.now() >= deadline {
+            if failure.is_empty() {
+                failure = "timeout"
+            }
+            break
+        }
+        let offset = (start + j) % eligible.len()
+        let row_index = eligible[offset]
+        let id = c.rows[row_index].id.clone()
+        let target = socket_container_target(c, id.clone(), true)
+        let response = socket_http_get(c.endpoint_path, target, deadline, cancel)
+        attempted += 1
+        if !response.ok {
+            let reason = response.reason.clone()
+            if failure.is_empty() {
+                failure = reason.clone()
+            }
+            if reason == "not_found" {
+                local_history = socket_history_remove(local_history, id)
+            } else if reason == "api_incompatible" {
+                socket_mark_api_incompatible(mut c, now_ns)
+                incompatible = true
+                break
+            } else if reason == "cancelled" {
+                break
+            }
+        } else {
+            let previous = socket_cpu_previous(local_history, id)
+            let parsed = socket_parse_stats(response.body, id, previous)
+            if parsed is .None {
+                if failure.is_empty() {
+                    failure = "invalid_response"
+                }
+            } else {
+                let stats = parsed ?? SocketStatsInfo {
+                    cpu_percent: .None,
+                    memory_usage_bytes: .None,
+                    memory_limit_bytes: .None,
+                    cpu_sample: .None,
+                }
+                updates.push(SocketStatsUpdate {
+                    id: id.clone(),
+                    cpu_percent: stats.cpu_percent,
+                    memory_usage_bytes: stats.memory_usage_bytes,
+                    memory_limit_bytes: stats.memory_limit_bytes,
+                })
+                match stats.cpu_sample {
+                    .Some(sample) => {
+                        local_history = socket_history_upsert(local_history, id, sample)
+                    },
+                    .None => {},
                 }
             }
-        } else if next.state != "running" {
-            next.cpu_percent = .None
-            next.memory_usage_bytes = .None
-            next.memory_limit_bytes = .None
-            next.stats_captured_ns = .None
         }
-        updated.push(next)
-        index += 1
+        j += 1
     }
-    let _ = index
+    let updated: Vec<DockerContainer> = []
+    for row in c.rows {
+        let next = row.clone()
+        let applied = false
+        for update in updates {
+            if update.id == row.id {
+                next.cpu_percent = update.cpu_percent
+                next.memory_usage_bytes = update.memory_usage_bytes
+                next.memory_limit_bytes = update.memory_limit_bytes
+                next.stats_captured_ns = .Some(now_ns)
+                applied = true
+                break
+            }
+        }
+        let _ = applied
+        updated.push(next)
+    }
+    c.rows = updated
+    if incompatible || !c.api_negotiated {
+        c.cpu_history = []
+    } else {
+        c.cpu_history = local_history.clone()
+    }
+    if attempted > 0 {
+        c.stats_cursor = (start + attempted) % eligible.len()
+    }
     if !failure.is_empty() {
         c.stats_fail = failure
+        if c.stats_failure_count < std.u64.MAX {
+            c.stats_failure_count += 1
+        }
         return
     }
     c.stats_fail = ""
-    c.rows = updated
-    c.cpu_history = next_history
+    c.stats_failure_count = 0
     socket_update_clean(mut c, now_ns)
 }
 
 priv fn socket_collect_inspect(
     mut c: SocketDockerCollector,
     now_ns: u64,
+    attempt_deadline: u64,
     cancel: std.sync.Atomic<bool>
 ) needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let deadline = socket_sat_add(std.sys.Clock.now(), c.inspect_deadline_ns)
-    let updated: Vec<DockerContainer> = []
+    let deadline = socket_phase_deadline(c.inspect_deadline_ns, attempt_deadline)
+    if c.rows.len() == 0 {
+        c.inspect_fail = ""
+        c.inspect_failure_count = 0
+        c.inspect_cursor = 0
+        socket_update_clean(mut c, now_ns)
+        return
+    }
+    let start = c.inspect_cursor % c.rows.len()
+    let max_count = socket_min(SOCKET_DOCKER_MAX_REQUEST_CONTAINERS, c.rows.len())
+    let updates: Vec<SocketInspectUpdate> = []
+    let local_history = c.cpu_history.clone()
     let failure = ""
-    let index = 0u64
-    for row in c.rows {
-        let next = row.clone()
-        if index < SOCKET_DOCKER_MAX_REQUEST_CONTAINERS && failure.is_empty() {
-            if socket_cancelled(cancel) {
+    let attempted = 0u64
+    let incompatible = false
+    let j = 0u64
+    while j < max_count {
+        if socket_cancelled(cancel) {
+            if failure.is_empty() {
                 failure = "cancelled"
+            }
+            break
+        }
+        if std.sys.Clock.now() >= deadline {
+            if failure.is_empty() {
+                failure = "timeout"
+            }
+            break
+        }
+        let offset = (start + j) % c.rows.len()
+        let row = c.rows[offset].clone()
+        let target = socket_container_target(c, row.id.clone(), false)
+        let response = socket_http_get(c.endpoint_path, target, deadline, cancel)
+        attempted += 1
+        if !response.ok {
+            let reason = response.reason.clone()
+            if failure.is_empty() {
+                failure = reason.clone()
+            }
+            if reason == "not_found" {
+                local_history = socket_history_remove(local_history, row.id.clone())
+            } else if reason == "api_incompatible" {
+                socket_mark_api_incompatible(mut c, now_ns)
+                incompatible = true
+                break
+            } else if reason == "cancelled" {
+                break
+            }
+        } else {
+            let parsed = socket_parse_inspect(response.body)
+            if parsed is .None {
+                if failure.is_empty() {
+                    failure = "invalid_response"
+                }
             } else {
-                let target = socket_container_target(next.id, false)
-                let response = socket_http_get(c.endpoint_path, target, deadline, cancel)
-                if !response.ok {
-                    if response.reason == "not_found" {
-                        next.restart_count = .None
-                        next.inspect_captured_ns = .Some(now_ns)
-                    } else {
-                        failure = response.reason
+                let info = parsed ?? SocketInspectInfo {
+                    id: "",
+                    found: false,
+                    state: "",
+                    health: .Unknown,
+                    restart_count: .None,
+                }
+                if info.id != row.id {
+                    if failure.is_empty() {
+                        failure = "invalid_response"
                     }
                 } else {
-                    let info_opt = socket_parse_inspect(response.body)
-                    let .Some(info) = info_opt else {
-                        failure = "invalid_response"
-                        updated.push(next)
-                        index += 1
-                        continue
-                    }
-                    if info.id != next.id {
-                        failure = "invalid_response"
-                        updated.push(next)
-                        index += 1
-                        continue
-                    }
-                    if info.found {
-                        if !info.state.is_empty() {
-                            next.state = info.state.clone()
+                    let restarted = false
+                    if row.restart_count is .Some(old_r) && info.restart_count is .Some(new_r) {
+                        if old_r != new_r {
+                            restarted = true
                         }
-                        next.restart_count = info.restart_count
-                        if !(info.health is .Unknown) {
-                            next.health = info.health
-                        }
-                    } else {
-                        next.restart_count = .None
                     }
-                    next.inspect_captured_ns = .Some(now_ns)
+                    if restarted {
+                        local_history = socket_history_remove(local_history, row.id.clone())
+                    }
+                    let state_changed = !info.state.is_empty() && info.state != row.state
+                    let clear_stats = state_changed && info.state != "running"
+                    if state_changed {
+                        local_history = socket_history_remove(local_history, row.id.clone())
+                    }
+                    updates.push(SocketInspectUpdate {
+                        id: row.id.clone(),
+                        state: info.state.clone(),
+                        health: info.health,
+                        restart_count: info.restart_count,
+                        clear_stats: clear_stats,
+                    })
                 }
             }
         }
+        j += 1
+    }
+    let updated: Vec<DockerContainer> = []
+    for row in c.rows {
+        let next = row.clone()
+        let applied = false
+        for update in updates {
+            if update.id == row.id {
+                if !update.state.is_empty() {
+                    next.state = update.state.clone()
+                }
+                let _ = applied
+                match update.restart_count {
+                    .Some(n) => next.restart_count = .Some(n),
+                    .None => next.restart_count = .None,
+                }
+                if !(update.health is .Unknown) {
+                    next.health = update.health
+                }
+                if update.clear_stats {
+                    next.cpu_percent = .None
+                    next.memory_usage_bytes = .None
+                    next.memory_limit_bytes = .None
+                    next.stats_captured_ns = .None
+                }
+                next.inspect_captured_ns = .Some(now_ns)
+                applied = true
+                break
+            }
+        }
+        let _ = applied
         updated.push(next)
-        index += 1
+    }
+    c.rows = updated
+    if incompatible || !c.api_negotiated {
+        c.cpu_history = []
+    } else {
+        c.cpu_history = local_history.clone()
+    }
+    if attempted > 0 {
+        c.inspect_cursor = (start + attempted) % c.rows.len()
     }
     if !failure.is_empty() {
         c.inspect_fail = failure
+        if c.inspect_failure_count < std.u64.MAX {
+            c.inspect_failure_count += 1
+        }
         return
     }
     c.inspect_fail = ""
-    c.rows = updated
+    c.inspect_failure_count = 0
     socket_update_clean(mut c, now_ns)
 }
 
@@ -1397,11 +2183,17 @@ pub fn SocketDockerCollector.metrics(c: SocketDockerCollector, now_ns: u64) -> D
         }
     }
     if c.inventory_ok_ns is .None {
-        if !c.inventory_fail.is_empty() {
+        let failure = ""
+        if !c.api_negotiated && !c.negotiation_failure.is_empty() {
+            failure = c.negotiation_failure.clone()
+        } else if !c.inventory_fail.is_empty() {
+            failure = c.inventory_fail.clone()
+        }
+        if !failure.is_empty() {
             return DockerMetrics {
                 source: DockerSource { status: .Unavailable, captured_ns: .None, containers: [] },
                 containers: [],
-                reason: .Some(c.inventory_fail.clone()),
+                reason: .Some(failure),
                 age_ns: .None,
             }
         }
@@ -1428,6 +2220,9 @@ pub fn SocketDockerCollector.metrics(c: SocketDockerCollector, now_ns: u64) -> D
             status = .Stale
             reason = .Some("stale_age")
         }
+    }
+    if status is .Ok && c.partial_coverage && reason is .None {
+        reason = .Some("partial_coverage")
     }
     let entries: Vec<ContainerEntry> = []
     for row in c.rows {
@@ -1495,29 +2290,103 @@ pub fn SocketDockerCollector.collect_cancellable(
     if c.endpoint_path.is_empty() {
         return c.metrics(now_ns)
     }
-    if now_ns >= c.next_inventory_ns {
-        c.next_inventory_ns = socket_sat_add(now_ns, c.inventory_cadence_ns)
-        socket_collect_inventory(mut c, now_ns, cancel)
-    } else if now_ns >= c.next_stats_ns {
-        c.next_stats_ns = socket_sat_add(now_ns, c.stats_cadence_ns)
+    let attempt_start = std.sys.Clock.now()
+    let attempt_deadline = socket_attempt_deadline(attempt_start, c.attempt_deadline_ns)
+    if !c.api_negotiated {
+        if now_ns < c.next_negotiation_ns {
+            return c.metrics(now_ns)
+        }
+        let ok = socket_negotiate(mut c, now_ns, attempt_deadline, cancel)
+        if !ok {
+            return c.metrics(now_ns)
+        }
+    }
+    // Exactly one field runs per attempt. A due failed field takes priority
+    // over healthy fields so scheduler backoff (>= inventory cadence) cannot
+    // let inventory refresh repeatedly and starve retry of a failed field.
+    // Among due failed fields choose the earliest overdue deadline.
+    let due_inventory = now_ns >= c.next_inventory_ns
+    let due_stats = now_ns >= c.next_stats_ns
+    let due_inspect = now_ns >= c.next_inspect_ns
+    let phase = 0u64
+    let chosen_next = std.u64.MAX
+    if due_inventory && !c.inventory_fail.is_empty() {
+        phase = 1u64
+        chosen_next = c.next_inventory_ns
+    }
+    if due_stats && !c.stats_fail.is_empty() {
+        if phase == 0u64 || c.next_stats_ns < chosen_next {
+            phase = 2u64
+            chosen_next = c.next_stats_ns
+        }
+    }
+    if due_inspect && !c.inspect_fail.is_empty() {
+        if phase == 0u64 || c.next_inspect_ns < chosen_next {
+            phase = 3u64
+            chosen_next = c.next_inspect_ns
+        }
+    }
+    if phase == 0u64 {
+        if due_inventory {
+            phase = 1u64
+        } else if due_stats {
+            phase = 2u64
+        } else if due_inspect {
+            phase = 3u64
+        }
+    }
+    if phase == 1u64 {
+        socket_collect_inventory(mut c, now_ns, attempt_deadline, cancel)
+        if c.inventory_fail.is_empty() {
+            c.inventory_failure_count = 0
+            c.next_inventory_ns = socket_sat_add(now_ns, c.inventory_cadence_ns)
+        } else {
+            if c.inventory_failure_count < std.u64.MAX {
+                c.inventory_failure_count += 1
+            }
+            let delay = socket_field_backoff(c.inventory_cadence_ns, c.inventory_failure_count)
+            c.next_inventory_ns = socket_sat_add(now_ns, delay)
+        }
+    } else if phase == 2u64 {
         let has_running = socket_has_running(c.rows)
         if c.rows.len() > 0 && has_running {
-            socket_collect_stats(mut c, now_ns, cancel)
+            socket_collect_stats(mut c, now_ns, attempt_deadline, cancel)
         } else {
-            if !c.stats_fail.is_empty() {
-                c.stats_fail = ""
-                socket_update_clean(mut c, now_ns)
-            }
+            c.stats_fail = ""
+            c.stats_failure_count = 0
+            c.cpu_history = []
+            socket_update_clean(mut c, now_ns)
         }
-    } else if now_ns >= c.next_inspect_ns {
-        c.next_inspect_ns = socket_sat_add(now_ns, c.inspect_cadence_ns)
-        if c.rows.len() > 0 {
-            socket_collect_inspect(mut c, now_ns, cancel)
+        if c.stats_fail.is_empty() {
+            c.stats_failure_count = 0
+            c.next_stats_ns = socket_sat_add(now_ns, c.stats_cadence_ns)
         } else {
-            if !c.inspect_fail.is_empty() {
-                c.inspect_fail = ""
-                socket_update_clean(mut c, now_ns)
+            if c.stats_failure_count == 0 && c.stats_fail.is_empty() {
+                c.stats_failure_count = 1
             }
+            if c.stats_failure_count < 1u64 {
+                c.stats_failure_count = 1u64
+            }
+            let delay = socket_field_backoff(c.stats_cadence_ns, c.stats_failure_count)
+            c.next_stats_ns = socket_sat_add(now_ns, delay)
+        }
+    } else if phase == 3u64 {
+        if c.rows.len() > 0 {
+            socket_collect_inspect(mut c, now_ns, attempt_deadline, cancel)
+        } else {
+            c.inspect_fail = ""
+            c.inspect_failure_count = 0
+            socket_update_clean(mut c, now_ns)
+        }
+        if c.inspect_fail.is_empty() {
+            c.inspect_failure_count = 0
+            c.next_inspect_ns = socket_sat_add(now_ns, c.inspect_cadence_ns)
+        } else {
+            if c.inspect_failure_count < 1u64 {
+                c.inspect_failure_count = 1u64
+            }
+            let delay = socket_field_backoff(c.inspect_cadence_ns, c.inspect_failure_count)
+            c.next_inspect_ns = socket_sat_add(now_ns, delay)
         }
     }
     c.metrics(now_ns)
@@ -1547,17 +2416,84 @@ test "socket prototype endpoint validation rejects remote and invalid paths" {
     assert socket_validate_endpoint("unix://${long_path}").reason == "invalid_local_endpoint"
 }
 
-test "socket prototype target allowlist accepts only fixed inventory and full-id GET targets" {
+test "socket prototype field backoff is bounded to 60s across cadences and failures" {
+    let cap = SOCKET_DOCKER_FIELD_BACKOFF_CAP_NS
+    assert cap == 60_000_000_000
+    let huge = std.u64.MAX
+    assert socket_field_backoff(10_000_000_000, 0) == 10_000_000_000
+    assert socket_field_backoff(10_000_000_000, 1) == 20_000_000_000
+    assert socket_field_backoff(10_000_000_000, 2) == 40_000_000_000
+    assert socket_field_backoff(10_000_000_000, 3) == cap
+    assert socket_field_backoff(10_000_000_000, 16) == cap
+    assert socket_field_backoff(10_000_000_000, huge) == cap
+    assert socket_field_backoff(15_000_000_000, 0) == 15_000_000_000
+    assert socket_field_backoff(15_000_000_000, 1) == 30_000_000_000
+    assert socket_field_backoff(15_000_000_000, 2) == cap
+    assert socket_field_backoff(15_000_000_000, 3) == cap
+    assert socket_field_backoff(15_000_000_000, 16) == cap
+    assert socket_field_backoff(15_000_000_000, huge) == cap
+    assert socket_field_backoff(30_000_000_000, 0) == 30_000_000_000
+    assert socket_field_backoff(30_000_000_000, 1) == cap
+    assert socket_field_backoff(30_000_000_000, 2) == cap
+    assert socket_field_backoff(30_000_000_000, 3) == cap
+    assert socket_field_backoff(30_000_000_000, 16) == cap
+    assert socket_field_backoff(30_000_000_000, huge) == cap
+}
+
+test "socket prototype target allowlist accepts only versioned fixed targets" {
     let id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-    assert socket_target_allowed(SOCKET_TARGET_INVENTORY)
-    assert socket_target_allowed("/containers/${id}/json")
-    assert socket_target_allowed("/containers/${id}/stats?stream=false&one-shot=true")
-    assert !socket_target_allowed("/containers/${id}/logs")
-    assert !socket_target_allowed("/containers/aaaaaaaaaaaa/json")
-    assert !socket_target_allowed("/containers/${id}/../json")
-    assert !socket_target_allowed("/containers/${id}x/json")
-    assert !socket_target_allowed("/images/json")
-    assert !socket_target_allowed("POST /containers/json?all=1")
+    assert socket_target_allowed("/version")
+    assert socket_target_allowed("/v1.56/containers/json?all=1")
+    assert socket_target_allowed("/v1.56/containers/${id}/json")
+    assert socket_target_allowed("/v1.56/containers/${id}/stats?stream=false&one-shot=true")
+    assert !socket_target_allowed("/containers/json?all=1")
+    assert !socket_target_allowed("/v1/containers/json?all=1")
+    assert !socket_target_allowed("/v1.56.1/containers/json?all=1")
+    assert !socket_target_allowed("/v01.56/containers/json?all=1")
+    assert !socket_target_allowed("/v1.56/containers/${id}/logs")
+    assert !socket_target_allowed("/v1.56/containers/aaaaaaaaaaaa/json")
+    assert !socket_target_allowed("/v1.56/containers/${id}/../json")
+    assert !socket_target_allowed("/v1.56/containers/${id}x/json")
+    assert !socket_target_allowed("/v1.56/images/json")
+    assert !socket_target_allowed("POST /v1.56/containers/json?all=1")
+}
+
+test "socket prototype API version parsing and tested range selection are strict" {
+    let v = socket_parse_api_version("1.41")
+    assert v.is_some() && (v ?? SocketApiVersion { major: 0, minor: 0 }).major == 1
+    assert (v ?? SocketApiVersion { major: 0, minor: 0 }).minor == 41
+    assert socket_parse_api_version("1").is_none()
+    assert socket_parse_api_version("1.").is_none()
+    assert socket_parse_api_version(".41").is_none()
+    assert socket_parse_api_version("1.41.0").is_none()
+    assert socket_parse_api_version("v1.41").is_none()
+    assert socket_parse_api_version(" 1.41").is_none()
+    assert socket_parse_api_version("1.041").is_none()
+    assert socket_parse_api_version("01.41").is_none()
+    assert socket_parse_api_version("1.-1").is_none()
+    assert socket_parse_api_version("1.1001").is_none()
+    assert socket_parse_api_version("").is_none()
+
+    let overlap = socket_parse_version_body("{\"ApiVersion\":\"1.44\",\"MinAPIVersion\":\"1.30\"}")
+    assert overlap.ok && overlap.version.major == 1 && overlap.version.minor == 44
+    let capped = socket_parse_version_body("{\"ApiVersion\":\"1.60\",\"MinAPIVersion\":\"1.40\"}")
+    assert capped.ok && capped.version.minor == 56
+    let floored = socket_parse_version_body("{\"ApiVersion\":\"1.50\",\"MinAPIVersion\":\"1.38\"}")
+    assert floored.ok && floored.version.minor == 50
+    let extra_field = socket_parse_version_body("{\"ApiVersion\":\"1.50\",\"MinAPIVersion\":\"1.40\"}")
+    assert extra_field.ok && extra_field.version.minor == 50
+    let disjoint_high = socket_parse_version_body("{\"ApiVersion\":\"1.60\",\"MinAPIVersion\":\"1.57\"}")
+    assert !disjoint_high.ok && disjoint_high.reason == "api_version_unsupported"
+    let disjoint_low = socket_parse_version_body("{\"ApiVersion\":\"1.40\",\"MinAPIVersion\":\"1.24\"}")
+    assert !disjoint_low.ok && disjoint_low.reason == "api_version_unsupported"
+    let inverted = socket_parse_version_body("{\"ApiVersion\":\"1.40\",\"MinAPIVersion\":\"1.50\"}")
+    assert !inverted.ok && inverted.reason == "invalid_response"
+    let malformed = socket_parse_version_body("{\"ApiVersion\":\"1.x\",\"MinAPIVersion\":\"1.40\"}")
+    assert !malformed.ok && malformed.reason == "invalid_response"
+    let missing = socket_parse_version_body("{\"ApiVersion\":\"1.44\"}")
+    assert !missing.ok && missing.reason == "invalid_response"
+    let not_object = socket_parse_version_body("[]")
+    assert !not_object.ok && not_object.reason == "invalid_response"
 }
 
 test "socket prototype HTTP decoder handles content length chunked and status failures" {
@@ -1574,6 +2510,11 @@ test "socket prototype HTTP decoder handles content length chunked and status fa
     let decoded_chunked = socket_decode_http(bytes_chunked)
     assert decoded_chunked.ok && decoded_chunked.body == "{\"a\":1}"
 
+    let extension = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2;x=y\r\n{}\r\n0\r\n\r\n"
+    let bytes_ext = std.bytes.Bytes.new()
+    bytes_ext.push_str(extension)
+    assert socket_decode_http(bytes_ext).ok
+
     let redirect = "HTTP/1.1 302 Found\r\nLocation: /elsewhere\r\nContent-Length: 0\r\n\r\n"
     let bytes_redirect = std.bytes.Bytes.new()
     bytes_redirect.push_str(redirect)
@@ -1588,6 +2529,11 @@ test "socket prototype HTTP decoder handles content length chunked and status fa
     let bytes_missing = std.bytes.Bytes.new()
     bytes_missing.push_str(missing)
     assert socket_decode_http(bytes_missing).reason == "not_found"
+
+    let incompatible = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n"
+    let bytes_incompat = std.bytes.Bytes.new()
+    bytes_incompat.push_str(incompatible)
+    assert socket_decode_http(bytes_incompat).reason == "api_incompatible"
 
     let malformed = "NOT HTTP\r\n\r\n"
     let bytes_malformed = std.bytes.Bytes.new()
@@ -1605,44 +2551,143 @@ test "socket prototype HTTP decoder handles content length chunked and status fa
     assert socket_decode_http(bytes_huge).reason == "output_limit"
 }
 
+test "socket prototype HTTP decoder rejects framing ambiguity and trailing bytes" {
+    let dup_cl = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+    let b1 = std.bytes.Bytes.new()
+    b1.push_str(dup_cl)
+    assert socket_decode_http(b1).reason == "invalid_response"
+
+    let bare_lf = "HTTP/1.1 200 OK\nContent-Length: 2\n\n{}"
+    let b2 = std.bytes.Bytes.new()
+    b2.push_str(bare_lf)
+    assert socket_decode_http(b2).reason == "invalid_response"
+
+    let bad_te = "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n"
+    let b3 = std.bytes.Bytes.new()
+    b3.push_str(bad_te)
+    assert socket_decode_http(b3).reason == "invalid_response"
+
+    let trailing = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}junk"
+    let b4 = std.bytes.Bytes.new()
+    b4.push_str(trailing)
+    assert socket_decode_http(b4).reason == "invalid_response"
+
+    let chunk_trailing = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\njunk"
+    let b5 = std.bytes.Bytes.new()
+    b5.push_str(chunk_trailing)
+    assert socket_decode_http(b5).reason == "invalid_response"
+
+    let chunk_no_final = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n"
+    let b6 = std.bytes.Bytes.new()
+    b6.push_str(chunk_no_final)
+    assert socket_decode_http(b6).reason == "invalid_response"
+
+    let conflicting = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 2\r\n\r\n2\r\n{}\r\n0\r\n\r\n"
+    let b7 = std.bytes.Bytes.new()
+    b7.push_str(conflicting)
+    assert socket_decode_http(b7).reason == "invalid_response"
+
+    let folded = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n X: y\r\n\r\n{}"
+    let b8 = std.bytes.Bytes.new()
+    b8.push_str(folded)
+    assert socket_decode_http(b8).reason == "invalid_response"
+
+    let short_body = "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n{}"
+    let b9 = std.bytes.Bytes.new()
+    b9.push_str(short_body)
+    assert socket_decode_http(b9).reason == "invalid_response"
+
+    let ok_chunk = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n"
+    let b10 = std.bytes.Bytes.new()
+    b10.push_str(ok_chunk)
+    let ok_decoded = socket_decode_http(b10)
+    assert ok_decoded.ok && ok_decoded.body == "{}"
+}
+
 test "socket prototype parsers enforce full IDs sanitize and usage semantics" {
     let id_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
     let id_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
     let esc = std.text.from_scalar(27)
     assert !socket_clean_name("/bad${esc}[31m").contains(esc)
-    let inventory = "[{\"Id\":\"${id_a}\",\"Names\":[\"/web\\u001b[31m\"],\"State\":\"running\",\"Status\":\"Up 2 hours (healthy)\"},{\"Id\":\"short\",\"Names\":[\"/ignored\"],\"State\":\"running\",\"Status\":\"Up\"},{\"Id\":\"${id_b}\",\"Names\":[\"/db\"],\"State\":\"exited\",\"Status\":\"Exited (0) 2m ago\"}]"
+    let inventory = "[{\"Id\":\"${id_a}\",\"Names\":[\"/web\\u001b[31m\"],\"State\":\"running\",\"Status\":\"Up 2 hours (healthy)\"},{\"Id\":\"${id_b}\",\"Names\":[\"/db\"],\"State\":\"exited\",\"Status\":\"Exited (0) 2m ago\"}]"
     let parsed_opt = socket_parse_inventory(inventory)
     assert parsed_opt.is_some()
-    let parsed = parsed_opt ?? []
-    assert parsed.len() == 2
-    assert parsed[0].id == id_a && parsed[0].health is .Healthy
-    assert !parsed[0].name.contains(esc)
-    assert parsed[1].id == id_b && parsed[1].state == "exited" && parsed[1].health is .None
+    let page = parsed_opt ?? SocketInventoryPage { rows: [], partial: false }
+    assert page.rows.len() == 2 && !page.partial
+    assert page.rows[0].id == id_a && page.rows[0].health is .Healthy
+    assert !page.rows[0].name.contains(esc)
+    assert page.rows[1].id == id_b && page.rows[1].state == "exited" && page.rows[1].health is .None
     assert socket_parse_inventory("not json").is_none()
     assert socket_parse_inventory("{}").is_none()
 
-    let stats_json = "{\"cpu_stats\":{\"cpu_usage\":{\"total_usage\":200},\"system_cpu_usage\":2000,\"online_cpus\":2},\"precpu_stats\":{\"cpu_usage\":{\"total_usage\":100},\"system_cpu_usage\":1000},\"memory_stats\":{\"usage\":1000,\"limit\":5000,\"stats\":{\"inactive_file\":400}}}"
-    let stats_opt = socket_parse_stats(stats_json, .None)
+    let hostile = "[{\"Id\":\"${id_a}\",\"Names\":[\"/ok\"],\"State\":\"running\",\"Status\":\"Up\"},{\"Id\":\"short\",\"Names\":[\"/bad\"],\"State\":\"running\",\"Status\":\"Up\"}]"
+    assert socket_parse_inventory(hostile).is_none()
+    let missing_name = "[{\"Id\":\"${id_a}\",\"Names\":[],\"State\":\"running\",\"Status\":\"Up\"}]"
+    assert socket_parse_inventory(missing_name).is_none()
+    let duplicate = "[{\"Id\":\"${id_a}\",\"Names\":[\"/a\"],\"State\":\"running\",\"Status\":\"Up\"},{\"Id\":\"${id_a}\",\"Names\":[\"/b\"],\"State\":\"running\",\"Status\":\"Up\"}]"
+    assert socket_parse_inventory(duplicate).is_none()
+
+    let stats_json = "{\"id\":\"${id_a}\",\"cpu_stats\":{\"cpu_usage\":{\"total_usage\":200},\"system_cpu_usage\":2000,\"online_cpus\":2},\"precpu_stats\":{\"cpu_usage\":{\"total_usage\":100},\"system_cpu_usage\":1000},\"memory_stats\":{\"usage\":1000,\"limit\":5000,\"stats\":{\"inactive_file\":400}}}"
+    let stats_opt = socket_parse_stats(stats_json, id_a, .None)
     assert stats_opt.is_some()
     let stats = stats_opt ?? SocketStatsInfo { cpu_percent: .None, memory_usage_bytes: .None, memory_limit_bytes: .None, cpu_sample: .None }
     assert stats.cpu_percent == .Some(20.0)
     assert stats.memory_usage_bytes == .Some(600)
     assert stats.memory_limit_bytes == .Some(5000)
     let prev = SocketCpuSample { total_usage: 100, system_usage: 1000, online_cpus: 2 }
-    let fallback_json = "{\"cpu_stats\":{\"cpu_usage\":{\"total_usage\":200},\"system_cpu_usage\":2000,\"online_cpus\":2},\"precpu_stats\":{\"cpu_usage\":{\"total_usage\":0}},\"memory_stats\":{\"usage\":100}}"
-    let fallback = socket_parse_stats(fallback_json, .Some(prev)) ?? SocketStatsInfo { cpu_percent: .None, memory_usage_bytes: .None, memory_limit_bytes: .None, cpu_sample: .None }
+    let fallback_json = "{\"id\":\"${id_a}\",\"cpu_stats\":{\"cpu_usage\":{\"total_usage\":200},\"system_cpu_usage\":2000,\"online_cpus\":2},\"precpu_stats\":{\"cpu_usage\":{\"total_usage\":0}},\"memory_stats\":{\"usage\":100}}"
+    let fallback = socket_parse_stats(fallback_json, id_a, .Some(prev)) ?? SocketStatsInfo { cpu_percent: .None, memory_usage_bytes: .None, memory_limit_bytes: .None, cpu_sample: .None }
     assert fallback.cpu_percent == .Some(20.0)
     assert fallback.memory_usage_bytes == .Some(100) && fallback.memory_limit_bytes.is_none()
-    let empty_stats = socket_parse_stats("{}", .None) ?? SocketStatsInfo { cpu_percent: .None, memory_usage_bytes: .None, memory_limit_bytes: .None, cpu_sample: .None }
+
+    let zero_prev = "{\"id\":\"${id_a}\",\"cpu_stats\":{\"cpu_usage\":{\"total_usage\":200},\"system_cpu_usage\":2000,\"online_cpus\":2},\"precpu_stats\":{\"cpu_usage\":{\"total_usage\":0},\"system_cpu_usage\":0}}"
+    let first_sample = socket_parse_stats(zero_prev, id_a, .None) ?? SocketStatsInfo { cpu_percent: .None, memory_usage_bytes: .None, memory_limit_bytes: .None, cpu_sample: .None }
+    assert first_sample.cpu_percent.is_none() && first_sample.cpu_sample.is_some()
+
+    let zero_delta = "{\"id\":\"${id_a}\",\"cpu_stats\":{\"cpu_usage\":{\"total_usage\":100},\"system_cpu_usage\":2000},\"precpu_stats\":{\"cpu_usage\":{\"total_usage\":100},\"system_cpu_usage\":1000}}"
+    let zero_parsed = socket_parse_stats(zero_delta, id_a, .None) ?? SocketStatsInfo { cpu_percent: .None, memory_usage_bytes: .None, memory_limit_bytes: .None, cpu_sample: .None }
+    assert zero_parsed.cpu_percent == .Some(0.0)
+
+    let reset = "{\"id\":\"${id_a}\",\"cpu_stats\":{\"cpu_usage\":{\"total_usage\":50},\"system_cpu_usage\":2000},\"precpu_stats\":{\"cpu_usage\":{\"total_usage\":100},\"system_cpu_usage\":1000}}"
+    let reset_parsed = socket_parse_stats(reset, id_a, .None) ?? SocketStatsInfo { cpu_percent: .None, memory_usage_bytes: .None, memory_limit_bytes: .None, cpu_sample: .None }
+    assert reset_parsed.cpu_percent.is_none() && reset_parsed.cpu_sample is .Some(_)
+
+    let same_system = "{\"id\":\"${id_a}\",\"cpu_stats\":{\"cpu_usage\":{\"total_usage\":200},\"system_cpu_usage\":1000},\"precpu_stats\":{\"cpu_usage\":{\"total_usage\":100},\"system_cpu_usage\":1000}}"
+    let same_parsed = socket_parse_stats(same_system, id_a, .None) ?? SocketStatsInfo { cpu_percent: .None, memory_usage_bytes: .None, memory_limit_bytes: .None, cpu_sample: .None }
+    assert same_parsed.cpu_percent.is_none()
+
+    let v1_mem = "{\"id\":\"${id_a}\",\"memory_stats\":{\"usage\":1000,\"limit\":5000,\"stats\":{\"total_inactive_file\":300}}}"
+    let v1_parsed = socket_parse_stats(v1_mem, id_a, .None) ?? SocketStatsInfo { cpu_percent: .None, memory_usage_bytes: .None, memory_limit_bytes: .None, cpu_sample: .None }
+    assert v1_parsed.memory_usage_bytes == .Some(700) && v1_parsed.memory_limit_bytes == .Some(5000)
+    let both_mem = "{\"id\":\"${id_a}\",\"memory_stats\":{\"usage\":1000,\"stats\":{\"total_inactive_file\":300,\"inactive_file\":800}}}"
+    let both_parsed = socket_parse_stats(both_mem, id_a, .None) ?? SocketStatsInfo { cpu_percent: .None, memory_usage_bytes: .None, memory_limit_bytes: .None, cpu_sample: .None }
+    assert both_parsed.memory_usage_bytes == .Some(700)
+    let v2_mem = "{\"id\":\"${id_a}\",\"memory_stats\":{\"usage\":1000,\"stats\":{\"inactive_file\":400}}}"
+    let v2_parsed = socket_parse_stats(v2_mem, id_a, .None) ?? SocketStatsInfo { cpu_percent: .None, memory_usage_bytes: .None, memory_limit_bytes: .None, cpu_sample: .None }
+    assert v2_parsed.memory_usage_bytes == .Some(600)
+    let over_mem = "{\"id\":\"${id_a}\",\"memory_stats\":{\"usage\":100,\"stats\":{\"total_inactive_file\":400,\"inactive_file\":500}}}"
+    let over_parsed = socket_parse_stats(over_mem, id_a, .None) ?? SocketStatsInfo { cpu_percent: .None, memory_usage_bytes: .None, memory_limit_bytes: .None, cpu_sample: .None }
+    assert over_parsed.memory_usage_bytes == .Some(100)
+
+    let empty_stats = socket_parse_stats("{\"id\":\"${id_a}\"}", id_a, .None) ?? SocketStatsInfo { cpu_percent: .None, memory_usage_bytes: .None, memory_limit_bytes: .None, cpu_sample: .None }
     assert empty_stats.cpu_percent.is_none() && empty_stats.memory_usage_bytes.is_none()
-    assert socket_parse_stats("[]", .None).is_none()
+    assert socket_parse_stats("[]", id_a, .None).is_none()
+    assert socket_parse_stats(stats_json, id_b, .None).is_none()
+    assert socket_parse_stats("{\"cpu_stats\":{}}", id_a, .None).is_none()
+    assert socket_parse_stats("{\"id\":\"${id_b}\",\"cpu_stats\":{\"cpu_usage\":{}}}", id_a, .None).is_none()
 
     let inspect_json = "{\"Id\":\"${id_a}\",\"State\":{\"Status\":\"running\",\"Health\":{\"Status\":\"unhealthy\"}},\"RestartCount\":3}"
     let inspect_opt = socket_parse_inspect(inspect_json)
     assert inspect_opt.is_some()
     let inspect = inspect_opt ?? SocketInspectInfo { id: "", found: false, state: "", health: .Unknown, restart_count: .None }
     assert inspect.id == id_a && inspect.state == "running" && inspect.health is .Unhealthy && inspect.restart_count == .Some(3)
+    let no_health = socket_parse_inspect("{\"Id\":\"${id_a}\",\"State\":{\"Status\":\"running\"},\"RestartCount\":0}") ?? SocketInspectInfo { id: "", found: false, state: "", health: .Unknown, restart_count: .None }
+    assert no_health.health is .Unknown && !(no_health.health is .Unhealthy)
+    assert no_health.restart_count == .Some(0)
+    let missing_count = socket_parse_inspect("{\"Id\":\"${id_a}\",\"State\":{\"Status\":\"exited\"}}") ?? SocketInspectInfo { id: "", found: false, state: "", health: .Unknown, restart_count: .None }
+    assert missing_count.restart_count.is_none()
     assert socket_parse_inspect("{\"Id\":\"short\"}").is_none()
+    assert socket_parse_inspect("{\"Id\":\"${id_a}\",\"RestartCount\":\"bad\"}").is_none()
     assert socket_parse_inspect("not json").is_none()
 }
 
@@ -1654,7 +2699,92 @@ priv fn socket_test_first_line(text: str) -> str {
     lines[0].trim().clone()
 }
 
-priv fn socket_test_reply(mode: u64, request: str) -> str {
+priv fn socket_test_path(request: str) -> str {
+    let line = socket_test_first_line(request)
+    if !line.starts_with("GET ") {
+        return ""
+    }
+    let rest = line[4..line.len()]
+    let space = try { rest.find(" ") ? } catch { std.NotFound { .. } => rest.len() }
+    rest[0..space].clone()
+}
+
+priv fn socket_test_id_from_path(path: str) -> str {
+    let marker = "/containers/"
+    let at = try { path.find(marker) ? } catch { std.NotFound { .. } => return "" }
+    let start = at + 12
+    if path.len() < start + 64 {
+        return ""
+    }
+    path[start..start + 64].clone()
+}
+
+priv fn socket_test_json_reply(body: str) -> str {
+    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
+}
+
+priv fn socket_test_hex_byte(v: u64) -> u8 {
+    let n = v & 15u64
+    if n < 10u64 {
+        return (48u64 + n).to_u8()
+    }
+    (87u64 + n).to_u8()
+}
+
+priv fn socket_test_id_n(n: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < 60u64 {
+        out.push_byte(48u8)
+        i += 1u64
+    }
+    out.push_byte(socket_test_hex_byte((n >> 12u32) & 15u64))
+    out.push_byte(socket_test_hex_byte((n >> 8u32) & 15u64))
+    out.push_byte(socket_test_hex_byte((n >> 4u32) & 15u64))
+    out.push_byte(socket_test_hex_byte(n & 15u64))
+    out.to_str() ?? ""
+}
+
+priv fn socket_test_inventory_rows(count: u64, running: u64, prefix: str) -> str {
+    let body = "["
+    let i = 0u64
+    while i < count {
+        if i > 0u64 {
+            body.push(",")
+        }
+        let id = socket_test_id_n(i)
+        let state = if i < running { "running" } else { "exited" }
+        let status = if i < running { "Up 1 hour (healthy)" } else { "Exited (0) 1m ago" }
+        body.push("{\"Id\":\"${id}\",\"Names\":[\"/${prefix}${i}\"],\"State\":\"${state}\",\"Status\":\"${status}\"}")
+        i += 1u64
+    }
+    body.push("]")
+    body
+}
+
+priv fn socket_test_version_reply() -> str {
+    socket_test_json_reply("{\"ApiVersion\":\"1.56\",\"MinAPIVersion\":\"1.40\"}")
+}
+
+priv fn socket_test_stats_reply(id: str, total: u64, system: u64, mem: u64) -> str {
+    let body = "{\"id\":\"${id}\",\"cpu_stats\":{\"cpu_usage\":{\"total_usage\":${total}},\"system_cpu_usage\":${system},\"online_cpus\":2},\"precpu_stats\":{\"cpu_usage\":{\"total_usage\":0},\"system_cpu_usage\":0},\"memory_stats\":{\"usage\":${mem},\"limit\":5000,\"stats\":{\"inactive_file\":400}}}"
+    socket_test_json_reply(body)
+}
+
+priv fn socket_test_inspect_reply(id: str, state: str, health: str, restart: u64) -> str {
+    let body = if health.is_empty() {
+        "{\"Id\":\"${id}\",\"State\":{\"Status\":\"${state}\"},\"RestartCount\":${restart}}"
+    } else {
+        "{\"Id\":\"${id}\",\"State\":{\"Status\":\"${state}\",\"Health\":{\"Status\":\"${health}\"}},\"RestartCount\":${restart}}"
+    }
+    socket_test_json_reply(body)
+}
+
+priv fn socket_test_not_found() -> str {
+    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+}
+
+priv fn socket_test_reply(mode: u64, request: str, index: u64) -> str {
     if mode == 1u64 {
         return ""
     }
@@ -1662,38 +2792,275 @@ priv fn socket_test_reply(mode: u64, request: str) -> str {
         return "HTTP/1.1 302 Found\r\nLocation: /redirected\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
     }
     if mode == 3u64 {
-        return "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        let secret = "SECRET_BODY_MARKER"
+        return "HTTP/1.1 403 Forbidden\r\nContent-Length: ${secret.len()}\r\nConnection: close\r\n\r\n${secret}"
     }
     if mode == 4u64 {
         return "HTTP/1.1 200 OK\r\nContent-Length: 1048577\r\nConnection: close\r\n\r\n"
     }
     if mode == 5u64 {
-        let body = "not-valid-json"
-        return "HTTP/1.1 200 OK\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
+        return socket_test_json_reply("not-valid-json")
     }
-    let ok_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-    if request.contains("GET /containers/json?all=1 ") {
-        let body = "[{\"Id\":\"${ok_id}\",\"Names\":[\"/web\"],\"State\":\"running\",\"Status\":\"Up 2 hours (healthy)\"},{\"Id\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"Names\":[\"/db\"],\"State\":\"exited\",\"Status\":\"Exited (0) 2m ago\"},{\"Id\":\"short\",\"Names\":[\"/ignored\"],\"State\":\"running\",\"Status\":\"Up\"}]"
-        return "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
-    }
-    if request.contains("/stats?stream=false&one-shot=true ") {
-        let body = "{\"cpu_stats\":{\"cpu_usage\":{\"total_usage\":200},\"system_cpu_usage\":2000,\"online_cpus\":2},\"precpu_stats\":{\"cpu_usage\":{\"total_usage\":0}},\"memory_stats\":{\"usage\":1000,\"limit\":5000,\"stats\":{\"inactive_file\":400}}}"
-        return "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
-    }
-    if request.starts_with("GET /containers/") && request.contains("/json ") && request.len() >= 80 {
-        let requested_id = request[16..80].clone()
-        if requested_id == ok_id {
-            let body = "{\"Id\":\"${requested_id}\",\"State\":{\"Status\":\"running\",\"Health\":{\"Status\":\"unhealthy\"}},\"RestartCount\":2}"
-            return "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
+    let path = socket_test_path(request)
+    let id_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let id_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    if mode == 10u64 {
+        if path == "/version" {
+            return socket_test_version_reply()
         }
-        let body = "{\"Id\":\"${requested_id}\",\"State\":{\"Status\":\"exited\"},\"RestartCount\":0}"
-        return "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
+        if path == "/v1.56/containers/json?all=1" {
+            return socket_test_json_reply("[]")
+        }
+        return socket_test_not_found()
     }
-    let body = "{}"
-    "HTTP/1.1 404 Not Found\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
+    if mode == 0u64 {
+        if path == "/version" {
+            return socket_test_version_reply()
+        }
+        if path == "/v1.56/containers/json?all=1" {
+            let body = "[{\"Id\":\"${id_a}\",\"Names\":[\"/web\"],\"State\":\"running\",\"Status\":\"Up 2 hours (healthy)\"},{\"Id\":\"${id_b}\",\"Names\":[\"/db\"],\"State\":\"exited\",\"Status\":\"Exited (0) 2m ago\"}]"
+            return socket_test_json_reply(body)
+        }
+        if path == "/v1.56/containers/${id_a}/stats?stream=false&one-shot=true" {
+            return socket_test_stats_reply(id_a, 200, 2000, 1000)
+        }
+        if path == "/v1.56/containers/${id_a}/json" {
+            return socket_test_inspect_reply(id_a, "running", "unhealthy", 2)
+        }
+        if path == "/v1.56/containers/${id_b}/json" {
+            return socket_test_inspect_reply(id_b, "exited", "", 0)
+        }
+        return socket_test_not_found()
+    }
+    if mode == 31u64 {
+        if index == 0u64 && path == "/version" {
+            return socket_test_version_reply()
+        }
+        if (index == 1u64 || index == 3u64) && path == "/v1.56/containers/json?all=1" {
+            let body = "[{\"Id\":\"${id_a}\",\"Names\":[\"/web\"],\"State\":\"running\",\"Status\":\"Up 2 hours (healthy)\"}]"
+            return socket_test_json_reply(body)
+        }
+        if index == 2u64 && path == "/v1.56/containers/${id_a}/stats?stream=false&one-shot=true" {
+            return socket_test_stats_reply(id_a, 100, 1000, 1000)
+        }
+        if index == 4u64 && path == "/v1.56/containers/${id_a}/stats?stream=false&one-shot=true" {
+            return socket_test_not_found()
+        }
+        return socket_test_not_found()
+    }
+    if mode == 32u64 {
+        if index == 0u64 && path == "/version" {
+            return socket_test_version_reply()
+        }
+        if index == 1u64 && path == "/v1.56/containers/json?all=1" {
+            let body = "[{\"Id\":\"${id_a}\",\"Names\":[\"/web\"],\"State\":\"running\",\"Status\":\"Up 2 hours (healthy)\"},{\"Id\":\"${id_b}\",\"Names\":[\"/db\"],\"State\":\"exited\",\"Status\":\"Exited (0) 2m ago\"}]"
+            return socket_test_json_reply(body)
+        }
+        if index == 2u64 && path == "/v1.56/containers/${id_a}/json" {
+            return socket_test_inspect_reply(id_a, "running", "unhealthy", 2)
+        }
+        if index == 3u64 && path == "/v1.56/containers/${id_b}/json" {
+            return socket_test_inspect_reply(id_a, "running", "unhealthy", 9)
+        }
+        return socket_test_not_found()
+    }
+    if mode == 34u64 {
+        if index == 0u64 && path == "/version" {
+            return socket_test_version_reply()
+        }
+        if (index == 1u64 || index == 4u64 || index == 6u64 || index == 7u64) && path == "/v1.56/containers/json?all=1" {
+            let body = "[{\"Id\":\"${id_a}\",\"Names\":[\"/web\"],\"State\":\"running\",\"Status\":\"Up 2 hours (healthy)\"}]"
+            return socket_test_json_reply(body)
+        }
+        if index == 2u64 && path == "/v1.56/containers/${id_a}/stats?stream=false&one-shot=true" {
+            return socket_test_stats_reply(id_a, 100, 1000, 1000)
+        }
+        if index == 5u64 && path == "/v1.56/containers/${id_a}/stats?stream=false&one-shot=true" {
+            return socket_test_stats_reply(id_a, 200, 2000, 1000)
+        }
+        if index == 9u64 && path == "/v1.56/containers/${id_a}/stats?stream=false&one-shot=true" {
+            return socket_test_stats_reply(id_a, 300, 3000, 1000)
+        }
+        if index == 3u64 && path == "/v1.56/containers/${id_a}/json" {
+            return socket_test_inspect_reply(id_a, "running", "healthy", 1)
+        }
+        if index == 8u64 && path == "/v1.56/containers/${id_a}/json" {
+            return socket_test_inspect_reply(id_a, "running", "unhealthy", 2)
+        }
+        return socket_test_not_found()
+    }
+    if mode == 35u64 {
+        if index == 0u64 && path == "/version" {
+            return socket_test_version_reply()
+        }
+        if (index == 1u64 || index == 4u64 || index == 7u64 || index == 8u64) && path == "/v1.56/containers/json?all=1" {
+            let body = "[{\"Id\":\"${id_a}\",\"Names\":[\"/web\"],\"State\":\"running\",\"Status\":\"Up 2 hours (healthy)\"},{\"Id\":\"${id_b}\",\"Names\":[\"/db\"],\"State\":\"running\",\"Status\":\"Up 1 hour\"}]"
+            return socket_test_json_reply(body)
+        }
+        if index == 2u64 && path == "/v1.56/containers/${id_a}/stats?stream=false&one-shot=true" {
+            return socket_test_stats_reply(id_a, 100, 1000, 111)
+        }
+        if index == 3u64 && path == "/v1.56/containers/${id_b}/stats?stream=false&one-shot=true" {
+            return "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        }
+        if index == 5u64 && path == "/v1.56/containers/${id_a}/json" {
+            return socket_test_inspect_reply(id_a, "running", "healthy", 1)
+        }
+        if index == 6u64 && path == "/v1.56/containers/${id_b}/json" {
+            return socket_test_inspect_reply(id_b, "running", "", 0)
+        }
+        if index == 9u64 && path == "/v1.56/containers/${id_a}/stats?stream=false&one-shot=true" {
+            return socket_test_stats_reply(id_a, 100, 1000, 222)
+        }
+        if index == 10u64 && path == "/v1.56/containers/${id_b}/stats?stream=false&one-shot=true" {
+            return socket_test_stats_reply(id_b, 100, 1000, 333)
+        }
+        return socket_test_not_found()
+    }
+    if mode == 36u64 {
+        if path == "/version" {
+            return socket_test_version_reply()
+        }
+        if path == "/v1.56/containers/json?all=1" {
+            return socket_test_json_reply(socket_test_inventory_rows(65u64, 65u64, "c"))
+        }
+        let id = socket_test_id_from_path(path)
+        if !id.is_empty() && path.contains("/stats?") {
+            return socket_test_stats_reply(id, 100, 1000, 900)
+        }
+        return socket_test_not_found()
+    }
+    if mode == 37u64 {
+        if path == "/version" {
+            return socket_test_version_reply()
+        }
+        if path == "/v1.56/containers/json?all=1" {
+            return socket_test_json_reply(socket_test_inventory_rows(257u64, 257u64, "c"))
+        }
+        return socket_test_not_found()
+    }
+    if mode == 38u64 {
+        if path == "/version" {
+            return socket_test_version_reply()
+        }
+        if path == "/v1.56/containers/json?all=1" {
+            let body = "[{\"Id\":\"${id_a}\",\"Names\":[\"/web\"],\"State\":\"running\",\"Status\":\"Up 2 hours\"},{\"Id\":\"${id_b}\",\"Names\":[\"/db\"],\"State\":\"running\",\"Status\":\"Up 1 hour\"}]"
+            return socket_test_json_reply(body)
+        }
+        let id = socket_test_id_from_path(path)
+        if !id.is_empty() && path.contains("/stats?") {
+            return socket_test_stats_reply(id, 100, 1000, 900)
+        }
+        return socket_test_not_found()
+    }
+    if mode == 39u64 {
+        if path == "/version" {
+            return socket_test_version_reply()
+        }
+        if path == "/v1.56/containers/json?all=1" {
+            return socket_test_json_reply(socket_test_inventory_rows(65u64, 65u64, "c"))
+        }
+        let id = socket_test_id_from_path(path)
+        if !id.is_empty() && path.contains("/stats?") {
+            return socket_test_stats_reply(id, 100, 1000, 900)
+        }
+        return socket_test_not_found()
+    }
+    if mode == 40u64 {
+        if index == 0u64 && path == "/version" {
+            return socket_test_version_reply()
+        }
+        return ""
+    }
+    if mode == 41u64 {
+        if path == "/version" {
+            return socket_test_version_reply()
+        }
+        return "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n[]\r\n0\r\n\r\n"
+    }
+    if mode == 42u64 {
+        if index == 0u64 && path == "/version" {
+            return socket_test_version_reply()
+        }
+        if index == 1u64 && path == "/v1.56/containers/json?all=1" {
+            let body = "[{\"Id\":\"${id_a}\",\"Names\":[\"/web\"],\"State\":\"running\",\"Status\":\"Up 2 hours\"}]"
+            return socket_test_json_reply(body)
+        }
+        if index == 2u64 && path == "/v1.56/containers/${id_a}/stats?stream=false&one-shot=true" {
+            return socket_test_stats_reply(id_a, 100, 1000, 1000)
+        }
+        if index == 3u64 && path == "/v1.56/containers/json?all=1" {
+            return "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        }
+        if index == 4u64 && path == "/version" {
+            return socket_test_json_reply("{\"ApiVersion\":\"1.52\",\"MinAPIVersion\":\"1.44\"}")
+        }
+        if index == 5u64 && path == "/v1.52/containers/${id_a}/stats?stream=false&one-shot=true" {
+            return socket_test_stats_reply(id_a, 200, 2000, 1000)
+        }
+        return socket_test_not_found()
+    }
+    if mode == 43u64 {
+        if path == "/version" {
+            return socket_test_version_reply()
+        }
+        if path == "/v1.56/containers/json?all=1" {
+            return socket_test_json_reply(socket_test_inventory_rows(65u64, 65u64, "c"))
+        }
+        let id = socket_test_id_from_path(path)
+        if !id.is_empty() && path.contains("/stats?") {
+            return socket_test_stats_reply(id, 100, 1000, 900)
+        }
+        return socket_test_not_found()
+    }
+    if mode == 50u64 {
+        if path == "/version" {
+            return socket_test_version_reply()
+        }
+        if path == "/v1.56/containers/json?all=1" {
+            return socket_test_json_reply(socket_test_inventory_rows(65u64, 65u64, "c"))
+        }
+        let id = socket_test_id_from_path(path)
+        if !id.is_empty() && path.contains("/stats?") {
+            if id == id_a && index == 2u64 {
+                return ""
+            }
+            return socket_test_stats_reply(id, 100, 1000, 900)
+        }
+        return socket_test_not_found()
+    }
+    if mode == 51u64 {
+        if path == "/version" {
+            return socket_test_version_reply()
+        }
+        if path == "/v1.56/containers/json?all=1" {
+            let body = "[{\"Id\":\"${id_a}\",\"Names\":[\"/web\"],\"State\":\"running\",\"Status\":\"Up 2 hours\"},{\"Id\":\"${id_b}\",\"Names\":[\"/db\"],\"State\":\"running\",\"Status\":\"Up 1 hour\"}]"
+            return socket_test_json_reply(body)
+        }
+        let id = socket_test_id_from_path(path)
+        if !id.is_empty() && path.contains("/stats?") {
+            return socket_test_stats_reply(id, 100, 1000, 900)
+        }
+        return socket_test_not_found()
+    }
+    socket_test_not_found()
 }
 
-priv fn socket_test_server(listener: std.os.Fd, mode: u64, expected: u64) -> Vec<str> needs { std.sys.Unix, std.sys.Net, std.sys.Clock } {
+priv fn socket_test_send_quiet(client: std.os.Fd, data: [u8]) -> bool needs { std.sys.Net } {
+    let ok = try {
+        std.sys.Net.send(client, data)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    ok
+}
+
+priv fn socket_test_server(listener: std.os.Fd, mode: u64, expected: u64) -> Vec<str> needs {
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Clock
+} {
     let requests: Vec<str> = []
     let i = 0u64
     while i < expected {
@@ -1713,23 +3080,78 @@ priv fn socket_test_server(listener: std.os.Fd, mode: u64, expected: u64) -> Vec
         }
         let request = rx.into_str_lossy()
         requests.push(socket_test_first_line(request.clone()))
-        if mode == 1u64 {
-            std.sys.Clock.sleep(std.time.millis(250))
-        } else {
-            let reply = socket_test_reply(mode, request)
+        let stall = mode == 1u64 || (mode == 40u64 && i >= 1u64) ||
+            (mode == 50u64 && i == 2u64) || (mode == 38u64 && i == 2u64) ||
+            (mode == 51u64 && i == 2u64)
+        if stall {
+            if mode == 50u64 {
+                std.sys.Clock.sleep(std.time.millis(550))
+            } else {
+                std.sys.Clock.sleep(std.time.millis(250))
+            }
+        } else if !((mode == 50u64 && i == 2u64)) && !((mode == 40u64 && i >= 1u64)) {
+            let reply = socket_test_reply(mode, request, i)
             if !reply.is_empty() {
-                let out = std.bytes.of_str(reply)
-                let _ = try {
-                    std.sys.Net.send(client, out)?
-                } catch {
-                    std.sys.IoError { .. } => {},
+                if mode == 41u64 && request.contains("/containers/json") && reply.len() > 20 {
+                    let mid = reply.len() / 2
+                    let first = std.bytes.of_str(reply[0..mid].clone())
+                    let second = std.bytes.of_str(reply[mid..reply.len()].clone())
+                    let _ = socket_test_send_quiet(client, first)
+                    std.sys.Clock.sleep(std.time.millis(20))
+                    let _ = socket_test_send_quiet(client, second)
+                } else {
+                    let out = std.bytes.of_str(reply)
+                    let _ = socket_test_send_quiet(client, out)
                 }
             }
         }
         std.sys.Net.close_quiet(move client)
-        i += 1
+        i += 1u64
     }
     requests
+}
+
+priv fn socket_test_fd_count() -> u64 needs { std.sys.Fs } {
+    let entries = try {
+        std.sys.Fs.list("/proc/self/fd")?
+    } catch {
+        std.sys.IoError { .. } => return 0,
+    }
+    entries.len()
+}
+
+/// The Blood test runner opens transient cgroup/proc files from another
+/// thread, so compare the minimum of a few samples rather than one snapshot.
+priv fn socket_test_fd_min() -> u64 needs { std.sys.Fs, std.sys.Clock } {
+    let best = std.u64.MAX
+    let i = 0u64
+    while i < 8 {
+        let n = socket_test_fd_count()
+        if n < best {
+            best = n
+        }
+        std.sys.Clock.sleep(std.time.millis(1))
+        i += 1
+    }
+    if best == std.u64.MAX { 0 } else { best }
+}
+
+priv fn socket_test_mkfifo(path: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("mkfifo")
+    std.sys.arg(mut cmd, path)
+    std.sys.timeout(mut cmd, 1_000_000_000)
+    let result: Option<std.sys.Output> = try {
+        .Some(std.sys.Process.run_status(cmd)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(out) = result else {
+        return false
+    }
+    match out.status {
+        .Code { code } => code == 0,
+        _ => false,
+    }
 }
 
 test "socket prototype fake socket end to end merges inventory stats and inspect" {
@@ -1753,7 +3175,7 @@ test "socket prototype fake socket end to end merges inventory stats and inspect
         std.sys.Env.Test.set("DOCKER_HOST", "unix://${path}")
         scope {
             let listener = std.sys.Unix.listen(path, 8)?
-            let task = fork { socket_test_server(listener, 0u64, 4u64) }
+            let task = fork { socket_test_server(listener, 0u64, 5u64) }
             let collector = SocketDockerCollector.new()
             let m0 = collector.collect(0)
             assert m0.source.status is .Ok && m0.reason.is_none()
@@ -1771,18 +3193,59 @@ test "socket prototype fake socket end to end merges inventory stats and inspect
             assert web2row.restart_count == .Some(2) && web2row.health is .Unhealthy
             assert web2row.inspect_captured_ns == .Some(2_000_000_000)
             assert web2row.cpu_percent.is_none()
+            let db2 = socket_find_container(m2.containers, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+            let db2row = db2 ?? DockerContainer { id: "", name: "", state: "", status: "", health: .Unknown, restart_count: .None, cpu_percent: .None, memory_usage_bytes: .None, memory_limit_bytes: .None, captured_ns: .None, stats_captured_ns: .None, inspect_captured_ns: .None }
+            assert db2row.state == "exited" && db2row.stats_captured_ns.is_none() && db2row.inspect_captured_ns == .Some(2_000_000_000)
             let requests = std.tasks.Task.join_ok(move task)
             std.sys.Net.close_quiet(move listener)
-            assert requests.len() == 4
-            assert requests[0].starts_with("GET /containers/json?all=1 HTTP/1.1")
-            assert requests[1].starts_with("GET /containers/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/stats?stream=false&one-shot=true HTTP/1.1")
-            assert requests[2].starts_with("GET /containers/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/json HTTP/1.1")
-            assert requests[3].starts_with("GET /containers/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/json HTTP/1.1")
+            assert requests.len() == 5
+            assert requests[0].starts_with("GET /version HTTP/1.1")
+            assert requests[1].starts_with("GET /v1.56/containers/json?all=1 HTTP/1.1")
+            assert requests[2].starts_with("GET /v1.56/containers/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/stats?stream=false&one-shot=true HTTP/1.1")
+            assert requests[3].starts_with("GET /v1.56/containers/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/json HTTP/1.1")
+            assert requests[4].starts_with("GET /v1.56/containers/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/json HTTP/1.1")
         }
     }
 }
 
-test "socket prototype fake socket failures deadlines and output caps are bounded" {
+test "socket prototype negotiates tested API version and uses versioned targets" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
+        std.sys.Clock.Live,
+        std.sys.Env.Test,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Unix.Live,
+        std.os.Libc,
+        std.tasks.PoolTasks
+    } {
+        std.sys.Env.Test.set("TMPDIR", "/tmp")
+        let dir = std.test.TempDir.with_prefix("bsockver")?
+        defer std.test.TempDir.close_quiet(move dir)
+        std.sys.Env.Test.unset("DOCKER_CONTEXT")
+        std.sys.Env.Test.unset("DOCKER_CONFIG")
+        let path = "${dir.path()}/docker.sock"
+        std.sys.Env.Test.set("DOCKER_HOST", "unix://${path}")
+        scope {
+            let listener = std.sys.Unix.listen(path, 8)?
+            let task = fork { socket_test_server(listener, 10u64, 3u64) }
+            let collector = SocketDockerCollector.new()
+            let m0 = collector.collect(0)
+            assert m0.source.status is .Ok && m0.containers.len() == 0
+            let m1 = collector.collect(10_000_000_000)
+            assert m1.source.status is .Ok
+            let requests = std.tasks.Task.join_ok(move task)
+            std.sys.Net.close_quiet(move listener)
+            assert requests.len() == 3
+            assert requests[0].starts_with("GET /version HTTP/1.1")
+            assert requests[1].starts_with("GET /v1.56/containers/json?all=1 HTTP/1.1")
+            assert requests[2].starts_with("GET /v1.56/containers/json?all=1 HTTP/1.1")
+        }
+    }
+}
+
+test "socket prototype failures deadlines and output caps are bounded" {
     provide {
         std.sys.SystemFs,
         std.sys.SystemProcess,
@@ -1806,6 +3269,7 @@ test "socket prototype fake socket failures deadlines and output caps are bounde
             let listener1 = std.sys.Unix.listen(path1, 8)?
             let task1 = fork { socket_test_server(listener1, 1u64, 1u64) }
             let timeout_collector = SocketDockerCollector.new()
+            timeout_collector.discovery_deadline_ns = 120_000_000
             timeout_collector.inventory_deadline_ns = 120_000_000
             let started = std.sys.Clock.now()
             let timed = timeout_collector.collect(0)
@@ -1884,7 +3348,12 @@ test "socket prototype fake socket failures deadlines and output caps are bounde
         assert remote.source.status is .Unavailable && remote.reason == .Some("remote_endpoint_rejected")
         assert !(remote.reason ?? "").contains("secret")
 
+        std.sys.Env.Test.set("DOCKER_HOST", "   ")
+        let malformed_host = SocketDockerCollector.new()
+        let malformed = malformed_host.collect(0)
+        assert malformed.source.status is .Unavailable && malformed.reason == .Some("invalid_local_endpoint")
         std.sys.Env.Test.unset("DOCKER_HOST")
+
         std.sys.Env.Test.set("DOCKER_CONTEXT", "other")
         let context_collector = SocketDockerCollector.new()
         let context = context_collector.collect(0)
@@ -1914,25 +3383,7 @@ test "socket prototype fake socket failures deadlines and output caps are bounde
     }
 }
 
-priv fn socket_test_mkfifo(path: str) -> bool needs { std.sys.Process } {
-    let cmd = std.sys.command("mkfifo")
-    std.sys.arg(mut cmd, path)
-    std.sys.timeout(mut cmd, 1_000_000_000)
-    let result: Option<std.sys.Output> = try {
-        .Some(std.sys.Process.run_status(cmd)?)
-    } catch {
-        std.sys.IoError { .. } => .None,
-    }
-    let .Some(out) = result else {
-        return false
-    }
-    match out.status {
-        .Code { code } => code == 0,
-        _ => false,
-    }
-}
-
-test "socket prototype implicit default config fails closed without opening FIFO" {
+test "socket prototype implicit default config fails closed without opening FIFO or symlink" {
     provide {
         std.sys.SystemFs,
         std.sys.SystemProcess,
@@ -1964,6 +3415,14 @@ test "socket prototype implicit default config fails closed without opening FIFO
         assert explicit.ok && explicit.path == SOCKET_DOCKER_DEFAULT_PATH
         std.sys.Env.Test.unset("DOCKER_CONTEXT")
 
+        // Explicit DOCKER_HOST validation takes precedence over config/context.
+        std.sys.Env.Test.set("DOCKER_CONTEXT", "other")
+        std.sys.Env.Test.set("DOCKER_HOST", "unix:///tmp/preferred.sock")
+        let preferred = socket_resolve_endpoint()
+        assert preferred.ok && preferred.path == "/tmp/preferred.sock"
+        std.sys.Env.Test.unset("DOCKER_HOST")
+        std.sys.Env.Test.unset("DOCKER_CONTEXT")
+
         // A FIFO config must not block: resolution only stats/exists the path.
         let fifo_dir = "${dir.path()}/fifo"
         std.sys.Fs.make_dir_all(fifo_dir)?
@@ -1976,6 +3435,15 @@ test "socket prototype implicit default config fails closed without opening FIFO
         assert elapsed < 500_000_000u64
         std.sys.Env.Test.unset("DOCKER_CONFIG")
 
+        // A symlink (including dangling) is not provably absent.
+        let link_dir = "${dir.path()}/link"
+        std.sys.Fs.make_dir_all(link_dir)?
+        std.sys.Fs.symlink("/nonexistent/target", "${link_dir}/config.json")?
+        std.sys.Env.Test.set("DOCKER_CONFIG", link_dir)
+        let linked = socket_resolve_endpoint()
+        assert !linked.ok && linked.reason == "context_explicit_required"
+        std.sys.Env.Test.unset("DOCKER_CONFIG")
+
         // If the config location cannot be determined, fail closed too.
         std.sys.Env.Test.unset("HOME")
         let unknown = socket_resolve_endpoint()
@@ -1984,32 +3452,7 @@ test "socket prototype implicit default config fails closed without opening FIFO
     }
 }
 
-priv fn socket_test_fd_count() -> u64 needs { std.sys.Fs } {
-    let entries = try {
-        std.sys.Fs.list("/proc/self/fd")?
-    } catch {
-        std.sys.IoError { .. } => return 0,
-    }
-    entries.len()
-}
-
-/// The Blood test runner opens transient cgroup/proc files from another
-/// thread, so compare the minimum of a few samples rather than one snapshot.
-priv fn socket_test_fd_min() -> u64 needs { std.sys.Fs, std.sys.Clock } {
-    let best = std.u64.MAX
-    let i = 0u64
-    while i < 8 {
-        let n = socket_test_fd_count()
-        if n < best {
-            best = n
-        }
-        std.sys.Clock.sleep(std.time.millis(1))
-        i += 1
-    }
-    if best == std.u64.MAX { 0 } else { best }
-}
-
-test "socket prototype closes descriptors on repeated socket requests" {
+test "socket prototype closes descriptors on repeated socket requests and cancellations" {
     provide {
         std.sys.SystemFs,
         std.sys.SystemProcess,
@@ -2034,9 +3477,10 @@ test "socket prototype closes descriptors on repeated socket requests" {
             let task = fork { socket_test_server(listener, 3u64, 8u64) }
             let cancel = std.sync.Atomic.new<bool>(false)
             let deadline = socket_sat_add(std.sys.Clock.now(), 500_000_000u64)
+            let target = "/v1.56/containers/json?all=1"
             let i = 0u64
             while i < 8 {
-                let response = socket_http_get(path, SOCKET_TARGET_INVENTORY, deadline, cancel)
+                let response = socket_http_get(path, target, deadline, cancel)
                 assert response.reason == "permission_denied"
                 i += 1
             }
@@ -2044,9 +3488,519 @@ test "socket prototype closes descriptors on repeated socket requests" {
             std.sys.Net.close_quiet(move listener)
             let after = socket_test_fd_min()
             assert requests.len() == 8
-            // Blood's test runner samples cgroup files from a sibling thread, which can
-            // transiently add one descriptor; sockets/pollers must not accumulate.
             assert after <= before + 1u64
         }
+
+        let dir2 = std.test.TempDir.with_prefix("bsockcan")?
+        defer std.test.TempDir.close_quiet(move dir2)
+        let path2 = "${dir2.path()}/docker.sock"
+        std.sys.Env.Test.set("DOCKER_HOST", "unix://${path2}")
+        scope {
+            let before2 = socket_test_fd_min()
+            let listener2 = std.sys.Unix.listen(path2, 16)?
+            let i2 = 0u64
+            while i2 < 8 {
+                let cancel2 = std.sync.Atomic.new<bool>(true)
+                let collector2 = SocketDockerCollector.new()
+                let m = collector2.collect_cancellable(0, cancel2)
+                assert m.source.status is .Unavailable && m.reason == .Some("cancelled")
+                i2 += 1
+            }
+            std.sys.Net.close_quiet(move listener2)
+            let after2 = socket_test_fd_min()
+            assert after2 <= before2 + 1u64
+        }
+    }
+}
+
+test "socket prototype version incompatibility renegotiates after backoff and clears baselines" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
+        std.sys.Clock.Live,
+        std.sys.Env.Test,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Unix.Live,
+        std.os.Libc,
+        std.tasks.PoolTasks
+    } {
+        std.sys.Env.Test.set("TMPDIR", "/tmp")
+        let dir = std.test.TempDir.with_prefix("bsockinc")?
+        defer std.test.TempDir.close_quiet(move dir)
+        std.sys.Env.Test.unset("DOCKER_CONTEXT")
+        std.sys.Env.Test.unset("DOCKER_CONFIG")
+        let path = "${dir.path()}/docker.sock"
+        std.sys.Env.Test.set("DOCKER_HOST", "unix://${path}")
+        scope {
+            let listener = std.sys.Unix.listen(path, 8)?
+            let task = fork { socket_test_server(listener, 42u64, 6u64) }
+            let collector = SocketDockerCollector.new()
+            let m0 = collector.collect(0)
+            assert m0.source.status is .Ok && m0.containers.len() == 1
+            let m1 = collector.collect(1_000_000_000)
+            assert m1.source.status is .Ok
+            let row1 = socket_find_container(m1.containers, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") ?? DockerContainer { id: "", name: "", state: "", status: "", health: .Unknown, restart_count: .None, cpu_percent: .None, memory_usage_bytes: .None, memory_limit_bytes: .None, captured_ns: .None, stats_captured_ns: .None, inspect_captured_ns: .None }
+            assert row1.stats_captured_ns == .Some(1_000_000_000)
+            let m2 = collector.collect(10_000_000_000)
+            assert m2.source.status is .Stale && m2.reason == .Some("api_incompatible")
+            let m2b = collector.collect(11_000_000_000)
+            assert m2b.source.status is .Stale && m2b.reason == .Some("api_incompatible")
+            let m3 = collector.collect(16_000_000_000)
+            let row3 = socket_find_container(m3.containers, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") ?? DockerContainer { id: "", name: "", state: "", status: "", health: .Unknown, restart_count: .None, cpu_percent: .None, memory_usage_bytes: .None, memory_limit_bytes: .None, captured_ns: .None, stats_captured_ns: .None, inspect_captured_ns: .None }
+            assert row3.cpu_percent.is_none()
+            assert row3.memory_usage_bytes == .Some(600)
+            let requests = std.tasks.Task.join_ok(move task)
+            std.sys.Net.close_quiet(move listener)
+            assert requests.len() == 6
+            assert requests[0].starts_with("GET /version HTTP/1.1")
+            assert requests[3].contains("GET /v1.56/containers/json?all=1 HTTP/1.1")
+            assert requests[4].starts_with("GET /version HTTP/1.1")
+            assert requests[5].starts_with("GET /v1.52/containers/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/stats?stream=false&one-shot=true HTTP/1.1")
+        }
+    }
+}
+
+test "socket prototype 404 preserves last-good stats and recorded age" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
+        std.sys.Clock.Live,
+        std.sys.Env.Test,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Unix.Live,
+        std.os.Libc,
+        std.tasks.PoolTasks
+    } {
+        std.sys.Env.Test.set("TMPDIR", "/tmp")
+        let dir = std.test.TempDir.with_prefix("bsock404")?
+        defer std.test.TempDir.close_quiet(move dir)
+        std.sys.Env.Test.unset("DOCKER_CONTEXT")
+        std.sys.Env.Test.unset("DOCKER_CONFIG")
+        let path = "${dir.path()}/docker.sock"
+        std.sys.Env.Test.set("DOCKER_HOST", "unix://${path}")
+        scope {
+            let listener = std.sys.Unix.listen(path, 8)?
+            let task = fork { socket_test_server(listener, 31u64, 5u64) }
+            let collector = SocketDockerCollector.new()
+            let _ = collector.collect(0)
+            let _ = collector.collect(1_000_000_000)
+            let _ = collector.collect(10_000_000_000)
+            let m = collector.collect(16_000_000_000)
+            assert m.source.status is .Stale && m.reason == .Some("not_found")
+            let row = socket_find_container(m.containers, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") ?? DockerContainer { id: "", name: "", state: "", status: "", health: .Unknown, restart_count: .None, cpu_percent: .None, memory_usage_bytes: .None, memory_limit_bytes: .None, captured_ns: .None, stats_captured_ns: .None, inspect_captured_ns: .None }
+            assert row.memory_usage_bytes == .Some(600)
+            assert row.stats_captured_ns == .Some(1_000_000_000)
+            assert row.stats_captured_ns != .Some(16_000_000_000)
+            let requests = std.tasks.Task.join_ok(move task)
+            std.sys.Net.close_quiet(move listener)
+            assert requests.len() == 5
+        }
+    }
+}
+
+test "socket prototype mismatched inspect cannot update another row or fabricate health" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
+        std.sys.Clock.Live,
+        std.sys.Env.Test,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Unix.Live,
+        std.os.Libc,
+        std.tasks.PoolTasks
+    } {
+        std.sys.Env.Test.set("TMPDIR", "/tmp")
+        let dir = std.test.TempDir.with_prefix("bsockmis")?
+        defer std.test.TempDir.close_quiet(move dir)
+        std.sys.Env.Test.unset("DOCKER_CONTEXT")
+        std.sys.Env.Test.unset("DOCKER_CONFIG")
+        let path = "${dir.path()}/docker.sock"
+        std.sys.Env.Test.set("DOCKER_HOST", "unix://${path}")
+        scope {
+            let listener = std.sys.Unix.listen(path, 8)?
+            let task = fork { socket_test_server(listener, 32u64, 4u64) }
+            let collector = SocketDockerCollector.new()
+            let _ = collector.collect(0)
+            collector.next_stats_ns = 10_000_000_000
+            let m = collector.collect(2_000_000_000)
+            assert m.source.status is .Stale && m.reason == .Some("invalid_response")
+            let a = socket_find_container(m.containers, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") ?? DockerContainer { id: "", name: "", state: "", status: "", health: .Unknown, restart_count: .None, cpu_percent: .None, memory_usage_bytes: .None, memory_limit_bytes: .None, captured_ns: .None, stats_captured_ns: .None, inspect_captured_ns: .None }
+            let b = socket_find_container(m.containers, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb") ?? DockerContainer { id: "", name: "", state: "", status: "", health: .Unknown, restart_count: .None, cpu_percent: .None, memory_usage_bytes: .None, memory_limit_bytes: .None, captured_ns: .None, stats_captured_ns: .None, inspect_captured_ns: .None }
+            assert a.inspect_captured_ns == .Some(2_000_000_000)
+            assert a.restart_count == .Some(2) && a.health is .Unhealthy
+            assert b.inspect_captured_ns.is_none() && b.restart_count.is_none()
+            assert b.health is .None && !(b.health is .Unhealthy)
+            let requests = std.tasks.Task.join_ok(move task)
+            std.sys.Net.close_quiet(move listener)
+            assert requests.len() == 4
+        }
+    }
+}
+
+test "socket prototype CPU deltas restart and baseline invalidation follow identity" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
+        std.sys.Clock.Live,
+        std.sys.Env.Test,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Unix.Live,
+        std.os.Libc,
+        std.tasks.PoolTasks
+    } {
+        std.sys.Env.Test.set("TMPDIR", "/tmp")
+        let dir = std.test.TempDir.with_prefix("bsockcpu")?
+        defer std.test.TempDir.close_quiet(move dir)
+        std.sys.Env.Test.unset("DOCKER_CONTEXT")
+        std.sys.Env.Test.unset("DOCKER_CONFIG")
+        let path = "${dir.path()}/docker.sock"
+        std.sys.Env.Test.set("DOCKER_HOST", "unix://${path}")
+        scope {
+            let listener = std.sys.Unix.listen(path, 8)?
+            let task = fork { socket_test_server(listener, 34u64, 10u64) }
+            let collector = SocketDockerCollector.new()
+            let _ = collector.collect(0)
+            let _ = collector.collect(1_000_000_000)
+            let _ = collector.collect(2_000_000_000)
+            let _ = collector.collect(10_000_000_000)
+            let m4 = collector.collect(19_000_000_000)
+            let row4 = socket_find_container(m4.containers, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") ?? DockerContainer { id: "", name: "", state: "", status: "", health: .Unknown, restart_count: .None, cpu_percent: .None, memory_usage_bytes: .None, memory_limit_bytes: .None, captured_ns: .None, stats_captured_ns: .None, inspect_captured_ns: .None }
+            assert row4.cpu_percent == .Some(20.0)
+            assert row4.restart_count == .Some(1) && row4.health is .Healthy
+            let _ = collector.collect(20_000_000_000)
+            let _ = collector.collect(30_000_000_000)
+            let m7 = collector.collect(32_000_000_000)
+            let row7 = socket_find_container(m7.containers, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") ?? DockerContainer { id: "", name: "", state: "", status: "", health: .Unknown, restart_count: .None, cpu_percent: .None, memory_usage_bytes: .None, memory_limit_bytes: .None, captured_ns: .None, stats_captured_ns: .None, inspect_captured_ns: .None }
+            assert row7.restart_count == .Some(2) && row7.health is .Unhealthy
+            let m8 = collector.collect(34_000_000_000)
+            let row8 = socket_find_container(m8.containers, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") ?? DockerContainer { id: "", name: "", state: "", status: "", health: .Unknown, restart_count: .None, cpu_percent: .None, memory_usage_bytes: .None, memory_limit_bytes: .None, captured_ns: .None, stats_captured_ns: .None, inspect_captured_ns: .None }
+            assert row8.cpu_percent.is_none()
+            let requests = std.tasks.Task.join_ok(move task)
+            std.sys.Net.close_quiet(move listener)
+            assert requests.len() == 10
+        }
+    }
+}
+
+test "socket prototype partial batch failures keep stale fields and recover independently" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
+        std.sys.Clock.Live,
+        std.sys.Env.Test,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Unix.Live,
+        std.os.Libc,
+        std.tasks.PoolTasks
+    } {
+        std.sys.Env.Test.set("TMPDIR", "/tmp")
+        let dir = std.test.TempDir.with_prefix("bsockpart")?
+        defer std.test.TempDir.close_quiet(move dir)
+        std.sys.Env.Test.unset("DOCKER_CONTEXT")
+        std.sys.Env.Test.unset("DOCKER_CONFIG")
+        let path = "${dir.path()}/docker.sock"
+        std.sys.Env.Test.set("DOCKER_HOST", "unix://${path}")
+        scope {
+            let listener = std.sys.Unix.listen(path, 16)?
+            let task = fork { socket_test_server(listener, 35u64, 11u64) }
+            let collector = SocketDockerCollector.new()
+            let _ = collector.collect(0)
+            let m1 = collector.collect(1_000_000_000)
+            assert m1.source.status is .Stale && m1.reason == .Some("permission_denied")
+            let a1 = socket_find_container(m1.containers, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") ?? DockerContainer { id: "", name: "", state: "", status: "", health: .Unknown, restart_count: .None, cpu_percent: .None, memory_usage_bytes: .None, memory_limit_bytes: .None, captured_ns: .None, stats_captured_ns: .None, inspect_captured_ns: .None }
+            let b1 = socket_find_container(m1.containers, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb") ?? DockerContainer { id: "", name: "", state: "", status: "", health: .Unknown, restart_count: .None, cpu_percent: .None, memory_usage_bytes: .None, memory_limit_bytes: .None, captured_ns: .None, stats_captured_ns: .None, inspect_captured_ns: .None }
+            assert a1.memory_usage_bytes == .Some(111) && a1.stats_captured_ns == .Some(1_000_000_000)
+            assert b1.memory_usage_bytes.is_none() && b1.stats_captured_ns.is_none()
+            let m2 = collector.collect(10_000_000_000)
+            assert m2.source.status is .Stale && m2.reason == .Some("permission_denied")
+            let _ = collector.collect(11_000_000_000)
+            let _ = collector.collect(20_000_000_000)
+            let _ = collector.collect(30_000_000_000)
+            let m6 = collector.collect(31_000_000_000)
+            assert m6.source.status is .Ok && m6.reason.is_none()
+            let a6 = socket_find_container(m6.containers, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") ?? DockerContainer { id: "", name: "", state: "", status: "", health: .Unknown, restart_count: .None, cpu_percent: .None, memory_usage_bytes: .None, memory_limit_bytes: .None, captured_ns: .None, stats_captured_ns: .None, inspect_captured_ns: .None }
+            let b6 = socket_find_container(m6.containers, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb") ?? DockerContainer { id: "", name: "", state: "", status: "", health: .Unknown, restart_count: .None, cpu_percent: .None, memory_usage_bytes: .None, memory_limit_bytes: .None, captured_ns: .None, stats_captured_ns: .None, inspect_captured_ns: .None }
+            assert a6.memory_usage_bytes == .Some(222) && a6.stats_captured_ns == .Some(31_000_000_000)
+            assert b6.memory_usage_bytes == .Some(333) && b6.stats_captured_ns == .Some(31_000_000_000)
+            let requests = std.tasks.Task.join_ok(move task)
+            std.sys.Net.close_quiet(move listener)
+            assert requests.len() == 11
+        }
+    }
+}
+
+test "socket prototype rotates 65 containers so later IDs progress" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
+        std.sys.Clock.Live,
+        std.sys.Env.Test,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Unix.Live,
+        std.os.Libc,
+        std.tasks.PoolTasks
+    } {
+        std.sys.Env.Test.set("TMPDIR", "/tmp")
+        let dir = std.test.TempDir.with_prefix("bsockrot")?
+        defer std.test.TempDir.close_quiet(move dir)
+        std.sys.Env.Test.unset("DOCKER_CONTEXT")
+        std.sys.Env.Test.unset("DOCKER_CONFIG")
+        let path = "${dir.path()}/docker.sock"
+        std.sys.Env.Test.set("DOCKER_HOST", "unix://${path}")
+        scope {
+            let listener = std.sys.Unix.listen(path, 16)?
+            let task = fork { socket_test_server(listener, 36u64, 131u64) }
+            let collector = SocketDockerCollector.new()
+            let m0 = collector.collect(0)
+            assert m0.source.status is .Ok && m0.containers.len() == 65
+            let m1 = collector.collect(1_000_000_000)
+            assert m1.source.status is .Ok
+            let _ = collector.collect(10_000_000_000)
+            let m3 = collector.collect(16_000_000_000)
+            assert m3.source.status is .Ok
+            let last = socket_find_container(m3.containers, socket_test_id_n(64u64)) ?? DockerContainer { id: "", name: "", state: "", status: "", health: .Unknown, restart_count: .None, cpu_percent: .None, memory_usage_bytes: .None, memory_limit_bytes: .None, captured_ns: .None, stats_captured_ns: .None, inspect_captured_ns: .None }
+            assert last.memory_usage_bytes == .Some(500) && last.stats_captured_ns == .Some(16_000_000_000)
+            let requests = std.tasks.Task.join_ok(move task)
+            std.sys.Net.close_quiet(move listener)
+            assert requests.len() == 131
+            let first_batch_start = 2u64
+            let first_batch_end = first_batch_start + 64u64
+            let second_batch_start = first_batch_end + 1u64
+            assert requests[first_batch_start].contains("GET /v1.56/containers/${socket_test_id_n(0u64)}/stats")
+            assert requests[first_batch_end - 1u64].contains("GET /v1.56/containers/${socket_test_id_n(63u64)}/stats")
+            assert requests[second_batch_start].contains("GET /v1.56/containers/${socket_test_id_n(64u64)}/stats")
+            assert requests.len() - second_batch_start == 64u64
+        }
+    }
+}
+
+test "socket prototype slow first stats ID still lets later IDs progress" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
+        std.sys.Clock.Live,
+        std.sys.Env.Test,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Unix.Live,
+        std.os.Libc,
+        std.tasks.PoolTasks
+    } {
+        std.sys.Env.Test.set("TMPDIR", "/tmp")
+        let dir = std.test.TempDir.with_prefix("bsockslow")?
+        defer std.test.TempDir.close_quiet(move dir)
+        std.sys.Env.Test.unset("DOCKER_CONTEXT")
+        std.sys.Env.Test.unset("DOCKER_CONFIG")
+        let path = "${dir.path()}/docker.sock"
+        std.sys.Env.Test.set("DOCKER_HOST", "unix://${path}")
+        scope {
+            let listener = std.sys.Unix.listen(path, 16)?
+            let task = fork { socket_test_server(listener, 50u64, 67u64) }
+            let collector = SocketDockerCollector.new()
+            collector.stats_cadence_ns = 1_000_000_000
+            collector.stats_deadline_ns = 500_000_000
+            let m0 = collector.collect(0)
+            assert m0.source.status is .Ok && m0.containers.len() == 65
+            let m1 = collector.collect(1_000_000_000)
+            assert m1.source.status is .Stale && m1.reason == .Some("timeout")
+            let m2 = collector.collect(3_000_000_000)
+            assert m2.source.status is .Ok && m2.reason.is_none()
+            let first = socket_find_container(m2.containers, socket_test_id_n(0u64)) ?? DockerContainer { id: "", name: "", state: "", status: "", health: .Unknown, restart_count: .None, cpu_percent: .None, memory_usage_bytes: .None, memory_limit_bytes: .None, captured_ns: .None, stats_captured_ns: .None, inspect_captured_ns: .None }
+            let later = socket_find_container(m2.containers, socket_test_id_n(64u64)) ?? DockerContainer { id: "", name: "", state: "", status: "", health: .Unknown, restart_count: .None, cpu_percent: .None, memory_usage_bytes: .None, memory_limit_bytes: .None, captured_ns: .None, stats_captured_ns: .None, inspect_captured_ns: .None }
+            assert first.stats_captured_ns.is_none()
+            assert later.memory_usage_bytes == .Some(500) && later.stats_captured_ns == .Some(3_000_000_000)
+            let requests = std.tasks.Task.join_ok(move task)
+            std.sys.Net.close_quiet(move listener)
+            assert requests.len() == 67
+            assert requests[2].contains("GET /v1.56/containers/${socket_test_id_n(0u64)}/stats")
+            assert requests[3].contains("GET /v1.56/containers/${socket_test_id_n(1u64)}/stats")
+            assert requests[66].contains("GET /v1.56/containers/${socket_test_id_n(64u64)}/stats")
+        }
+    }
+}
+
+test "socket prototype failed stats retries before overdue inventory and recovers" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
+        std.sys.Clock.Live,
+        std.sys.Env.Test,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Unix.Live,
+        std.os.Libc,
+        std.tasks.PoolTasks
+    } {
+        std.sys.Env.Test.set("TMPDIR", "/tmp")
+        let dir = std.test.TempDir.with_prefix("bsockretry")?
+        defer std.test.TempDir.close_quiet(move dir)
+        std.sys.Env.Test.unset("DOCKER_CONTEXT")
+        std.sys.Env.Test.unset("DOCKER_CONFIG")
+        let path = "${dir.path()}/docker.sock"
+        std.sys.Env.Test.set("DOCKER_HOST", "unix://${path}")
+        scope {
+            let listener = std.sys.Unix.listen(path, 16)?
+            let task = fork { socket_test_server(listener, 51u64, 7u64) }
+            let collector = SocketDockerCollector.new()
+            collector.stats_deadline_ns = 120_000_000
+            let m0 = collector.collect(0)
+            assert m0.source.status is .Ok && m0.containers.len() == 2
+            // First stats attempt times out; scheduler then retries after 10s/20s
+            // backoff while inventory periods remain shorter than the gap.
+            let m1 = collector.collect(5_000_000_000)
+            assert m1.source.status is .Stale && m1.reason == .Some("timeout")
+            let m2 = collector.collect(19_000_000_000)
+            assert m2.source.status is .Stale && m2.reason == .Some("timeout")
+            let m3 = collector.collect(39_000_000_000)
+            let m4 = collector.collect(45_000_000_000)
+            let requests = std.tasks.Task.join_ok(move task)
+            std.sys.Net.close_quiet(move listener)
+            assert requests.len() == 7
+            assert requests[4].contains("/stats?")
+            assert m3.source.status is .Ok && m3.reason.is_none()
+            let row = socket_find_container(m4.containers, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") ?? DockerContainer { id: "", name: "", state: "", status: "", health: .Unknown, restart_count: .None, cpu_percent: .None, memory_usage_bytes: .None, memory_limit_bytes: .None, captured_ns: .None, stats_captured_ns: .None, inspect_captured_ns: .None }
+            assert row.stats_captured_ns == .Some(39_000_000_000)
+        }
+    }
+}
+
+test "socket prototype 256 row cap reports partial coverage explicitly" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
+        std.sys.Clock.Live,
+        std.sys.Env.Test,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Unix.Live,
+        std.os.Libc,
+        std.tasks.PoolTasks
+    } {
+        std.sys.Env.Test.set("TMPDIR", "/tmp")
+        let dir = std.test.TempDir.with_prefix("bsockcap")?
+        defer std.test.TempDir.close_quiet(move dir)
+        std.sys.Env.Test.unset("DOCKER_CONTEXT")
+        std.sys.Env.Test.unset("DOCKER_CONFIG")
+        let path = "${dir.path()}/docker.sock"
+        std.sys.Env.Test.set("DOCKER_HOST", "unix://${path}")
+        scope {
+            let listener = std.sys.Unix.listen(path, 8)?
+            let task = fork { socket_test_server(listener, 37u64, 2u64) }
+            let collector = SocketDockerCollector.new()
+            let m = collector.collect(0)
+            assert m.source.status is .Ok && m.containers.len() == 256
+            assert m.reason == .Some("partial_coverage")
+            let requests = std.tasks.Task.join_ok(move task)
+            std.sys.Net.close_quiet(move listener)
+            assert requests.len() == 2
+        }
+    }
+}
+
+test "socket prototype chunked fragmented response and outer deadlines are bounded" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
+        std.sys.Clock.Live,
+        std.sys.Env.Test,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Unix.Live,
+        std.os.Libc,
+        std.tasks.PoolTasks
+    } {
+        std.sys.Env.Test.set("TMPDIR", "/tmp")
+        let dir = std.test.TempDir.with_prefix("bsockfrag")?
+        defer std.test.TempDir.close_quiet(move dir)
+        std.sys.Env.Test.unset("DOCKER_CONTEXT")
+        std.sys.Env.Test.unset("DOCKER_CONFIG")
+        let path = "${dir.path()}/docker.sock"
+        std.sys.Env.Test.set("DOCKER_HOST", "unix://${path}")
+        scope {
+            let listener = std.sys.Unix.listen(path, 8)?
+            let task = fork { socket_test_server(listener, 41u64, 2u64) }
+            let collector = SocketDockerCollector.new()
+            let m = collector.collect(0)
+            assert m.source.status is .Ok && m.containers.len() == 0
+            let requests = std.tasks.Task.join_ok(move task)
+            std.sys.Net.close_quiet(move listener)
+            assert requests.len() == 2
+        }
+
+        let dir2 = std.test.TempDir.with_prefix("bsockouter")?
+        defer std.test.TempDir.close_quiet(move dir2)
+        let path2 = "${dir2.path()}/docker.sock"
+        std.sys.Env.Test.set("DOCKER_HOST", "unix://${path2}")
+        scope {
+            let listener2 = std.sys.Unix.listen(path2, 8)?
+            let task2 = fork { socket_test_server(listener2, 1u64, 1u64) }
+            let collector2 = SocketDockerCollector.new()
+            collector2.discovery_deadline_ns = 4_000_000_000
+            collector2.attempt_deadline_ns = 120_000_000
+            let started = std.sys.Clock.now()
+            let m = collector2.collect(0)
+            let elapsed = std.sys.Clock.now() - started
+            assert m.source.status is .Unavailable && m.reason == .Some("timeout")
+            assert elapsed < 1_000_000_000u64
+            let _ = std.tasks.Task.join_ok(move task2)
+            std.sys.Net.close_quiet(move listener2)
+        }
+
+        let dir3 = std.test.TempDir.with_prefix("bsockinv")?
+        defer std.test.TempDir.close_quiet(move dir3)
+        let path3 = "${dir3.path()}/docker.sock"
+        std.sys.Env.Test.set("DOCKER_HOST", "unix://${path3}")
+        scope {
+            let listener3 = std.sys.Unix.listen(path3, 8)?
+            let task3 = fork { socket_test_server(listener3, 40u64, 2u64) }
+            let collector3 = SocketDockerCollector.new()
+            collector3.inventory_deadline_ns = 120_000_000
+            let started = std.sys.Clock.now()
+            let m = collector3.collect(0)
+            let elapsed = std.sys.Clock.now() - started
+            assert m.source.status is .Unavailable && m.reason == .Some("timeout")
+            assert elapsed < 1_000_000_000u64
+            let _ = std.tasks.Task.join_ok(move task3)
+            std.sys.Net.close_quiet(move listener3)
+        }
+    }
+}
+
+test "socket prototype off mode never contacts a recording socket" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
+        std.sys.Clock.Live,
+        std.sys.Env.Test,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Unix.Live,
+        std.os.Libc,
+        std.tasks.PoolTasks
+    } {
+        std.sys.Env.Test.set("TMPDIR", "/tmp")
+        let dir = std.test.TempDir.with_prefix("bsockoff")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = "${dir.path()}/docker.sock"
+        std.sys.Env.Test.set("DOCKER_HOST", "unix://${path}")
+        scope {
+            let listener = std.sys.Unix.listen(path, 8)?
+            // No server task is started: any contact would block until timeout.
+            let config = default_config()
+            config.docker = .Off
+            let collector = SocketDockerCollector.from_config(config)
+            let started = std.sys.Clock.now()
+            let m = collector.collect(0)
+            let elapsed = std.sys.Clock.now() - started
+            assert m.source.status is .Disabled && elapsed < 100_000_000u64
+            std.sys.Net.close_quiet(move listener)
+        }
+        std.sys.Env.Test.unset("DOCKER_HOST")
     }
 }
