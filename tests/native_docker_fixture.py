@@ -716,6 +716,7 @@ def bwrap_argv(default_socket: Path | str, argv: list[str]) -> list[str]:
         raise AssertionError("bwrap is required to bind the synthetic default Docker socket")
     return [
         bwrap,
+        "--unshare-user",
         "--dev-bind", "/", "/",
         "--bind", str(default_socket), "/run/docker.sock",
         "--",

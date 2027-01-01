@@ -200,7 +200,7 @@ jobs:
           listener.bind(sock)
           listener.close()
           subprocess.run([
-              "/usr/bin/bwrap", "--dev-bind", "/", "/",
+              "/usr/bin/bwrap", "--unshare-user", "--dev-bind", "/", "/",
               "--bind", sock, "/run/docker.sock",
               "--", "test", "-S", "/run/docker.sock",
           ], check=True)
