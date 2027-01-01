@@ -45,12 +45,13 @@ jobs:
       - name: Ensure bubblewrap and sandbox prerequisites
         run: |
           set -euo pipefail
-          if [ ! -x /usr/bin/bwrap ]; then
+          if [ ! -x /usr/bin/bwrap ] || [ ! -x /usr/sbin/ip ] || [ ! -x /usr/bin/setpriv ]; then
             sudo apt-get update
-            sudo apt-get install -y --no-install-recommends bubblewrap
+            sudo apt-get install -y --no-install-recommends bubblewrap iproute2 util-linux
           fi
           test -x /usr/bin/bwrap
-          command -v setpriv >/dev/null 2>&1
+          test -x /usr/sbin/ip
+          test -x /usr/bin/setpriv
           if [ "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || true)" = "1" ]; then
             printf '%s\n' \
               'abi <abi/4.0>,' \
@@ -140,6 +141,7 @@ jobs:
             --unshare-cgroup-try
             --hostname bloodstat-ci
             --cap-drop ALL
+            --cap-add CAP_NET_ADMIN
             --clearenv
             --ro-bind / /
             --proc /proc
@@ -164,7 +166,17 @@ jobs:
             --setenv TERM dumb
             --setenv BLOOD_TOOLCHAIN_AUTO 0
           )
-          exec /usr/bin/bwrap "${args[@]}" setpriv --no-new-privs -- "$@"
+          if [ -d /boot ]; then
+            args+=(--tmpfs /boot)
+          fi
+          if [ -d /snap ]; then
+            args+=(--tmpfs /snap)
+          fi
+          exec /usr/bin/bwrap "${args[@]}" /bin/sh -ec '
+            /usr/sbin/ip link add eth0 type dummy
+            /usr/sbin/ip link set eth0 up
+            exec /usr/bin/setpriv --no-new-privs --ambient-caps=-all --inh-caps=-all -- "$@"
+          ' sh "$@"
           WRAPPER
           chmod 0755 "$wrapper"
           "$wrapper" python3 - <<'PREFLIGHT'
@@ -173,6 +185,25 @@ jobs:
           import socket
           import subprocess
           import tempfile
+
+          cap_fields = ("CapInh", "CapPrm", "CapEff", "CapAmb")
+          caps = {}
+          with open("/proc/self/status", encoding="utf-8") as status_handle:
+              for line in status_handle:
+                  name, _, value = line.partition(":")
+                  if name in cap_fields:
+                      caps[name] = int(value.strip(), 16)
+          for name in cap_fields:
+              assert caps.get(name) == 0, f"{name} nonzero: {caps.get(name)!r}"
+
+          interfaces = {name for _, name in socket.if_nameindex()}
+          assert interfaces == {"lo", "eth0"}, f"unexpected sandbox links: {sorted(interfaces)}"
+          eth0_output = subprocess.run(
+              ["/usr/sbin/ip", "-o", "link", "show", "dev", "eth0"],
+              check=True, capture_output=True, text=True,
+          ).stdout
+          eth0_flags = eth0_output.partition("<")[2].partition(">")[0].split(",")
+          assert "UP" in eth0_flags, f"eth0 is not up: {eth0_output!r}"
 
           assert not os.path.exists("/run/docker.sock"), "host /run/docker.sock visible"
           assert not os.path.exists("/var/run/docker.sock"), "host /var/run/docker.sock visible"
@@ -204,7 +235,7 @@ jobs:
               "--bind", sock, "/run/docker.sock",
               "--", "test", "-S", "/run/docker.sock",
           ], check=True)
-          print("sandbox preflight ok: private /run, PTY, cache and nested bind")
+          print("sandbox preflight ok: private /run, PTY, cache, nested bind, dummy eth0 and zero capabilities")
           PREFLIGHT
 
       - name: Check .blood formatting

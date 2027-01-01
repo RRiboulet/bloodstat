@@ -114,29 +114,42 @@ and run `tests/acceptance_cli.py --candidate target/bloodstat-docker-socket
 target/bloodstat-docker-socket --native-docker` against the recording synthetic
 Unix-socket fixture only (`tests/native_docker_fixture.py`).
 
-After checkout and trusted tool installation (bubblewrap, Clang and the pinned
-Blood 0.0.26 archive), every repo-controlled command in both native jobs runs
-through one generated `bwrap` wrapper: formatting, `blood check`/`lint`/`test`,
-release and staged builds, Python unit tests, harness self-check, CLI/PTY
-`--native-docker` fixture acceptance and the legacy `./bloodstat` smoke. The
-wrapper mounts the host root read-only, unshares user/pid/network/ipc/uts
-namespaces, uses a private `/proc`, private writable tmpfs `/tmp` and `/run`
-(hiding host `/run/docker.sock` and `/var/run/docker.sock`), drops all
-capabilities, runs with no-new-privs, clears and sets a minimal environment
-(no Docker host/context config), masks `sudo`/`su`, and limits writable mounts
-to the workspace, a private home/tmpfs under `/tmp` (including the compiler
-cache at `/tmp/home/.cache`), private `/run` and the device/PTY mounts needed
-by the PTY tests (private devpts from `--dev /dev`, not host `/dev/pts`). A
-preflight inside that wrapper verifies private `/run`, cache/home/tmp writes,
-PTY allocation and the exact nested `bwrap` fixture bind of a temporary
-synthetic Unix socket over `/run/docker.sock`; a failure stops CI before repo
-code runs. No hosted Docker service is stopped or masked by the workflow.
+After checkout and trusted tool installation (bubblewrap, iproute2, Clang and
+the pinned Blood 0.0.26 archive), every repo-controlled command in both native
+jobs runs through one generated `bwrap` wrapper: formatting, `blood
+check`/`lint`/`test`, release and staged builds, Python unit tests, harness
+self-check, CLI/PTY `--native-docker` fixture acceptance and the legacy
+`./bloodstat` smoke. The wrapper mounts the host root read-only, unshares
+user/pid/network/ipc/uts namespaces, uses a private `/proc`, private writable
+tmpfs `/tmp` and `/run` (hiding host `/run/docker.sock` and
+`/var/run/docker.sock`), masks `/boot` and `/snap` with tmpfs when present on
+the host (so unrelated host mounts such as `/boot/efi` do not crowd the
+sandbox storage view), clears and sets a minimal environment (no Docker
+host/context config), masks `sudo`/`su`, and limits writable mounts to the
+workspace, a private home/tmpfs under `/tmp` (including the compiler cache at
+`/tmp/home/.cache`), private `/run` and the device/PTY mounts needed by the PTY
+tests (private devpts from `--dev /dev`, not host `/dev/pts`). It keeps
+`--unshare-net` and the non-root runner: `bwrap` grants only `CAP_NET_ADMIN`
+during trusted setup so `/usr/sbin/ip` can create and bring up an isolated
+dummy `eth0` inside the private network namespace (giving the PTY P1 and
+palette checks a non-loopback interface with no external links); the setup
+shell then execs `/usr/bin/setpriv --no-new-privs --ambient-caps=-all --inh-caps=-all`
+before repo commands, leaving effective, permitted, inheritable and ambient
+capabilities empty. A preflight inside that wrapper
+verifies effective/permitted/inheritable/ambient capabilities are zero in
+`/proc/self/status`, that only `lo` and the up dummy `eth0` exist, private
+`/run`, cache/home/tmp writes, PTY allocation and the exact nested `bwrap`
+fixture bind of a temporary synthetic Unix socket over `/run/docker.sock`; a
+failure stops CI before repo code runs. No hosted Docker service is stopped or
+masked by the workflow.
 
 This is a defense-in-depth fixture boundary, not an absolute security guarantee:
 the sandbox shares the host kernel and device/PTY support, the workspace and private
 tmp/cache mounts are writable by untrusted code, tool installation occurs outside the
-sandbox, and nested `bwrap` depends on the runner permitting unprivileged user
-namespaces (verified by the preflight, which fails closed). Fixture runs set a
+sandbox, the brief `CAP_NET_ADMIN` setup is limited to the private user and
+network namespaces and is dropped before repo code, and nested `bwrap` depends
+on the runner permitting unprivileged user namespaces (verified by the
+preflight, which fails closed). Fixture runs set a
 temporary recording `DOCKER_HOST` with Docker config/context removed, CI does
 not run live-daemon measurement or `measure_performance.py --docker auto`, and
 a green CI run is build/fixture acceptance only, never release evidence, using
