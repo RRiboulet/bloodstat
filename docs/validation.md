@@ -22,8 +22,8 @@ acceptance/V2 and the 24-hour soak are still required.
 | `tests/acceptance_cli.py` | Candidate executable checks for CLI invocation/channels/exit behavior, config precedence and errors, schema-v1 JSON scoped/streamed records, same-fixture storage/diagnose/plain parity, and synthetic secret/remote-Docker privacy probes. With `--native-docker` (alias `--native-socket`) it drives the native socket collector against a recording synthetic Unix socket and adds `N1.endpoint-matrix`, `N1.config-matrix` and `N3.parity`. |
 | `tests/acceptance_pty.py` | Real Linux pseudo-terminal checks for TTY mode selection, 80×24 pressure warning/inspect/return and JSON parity, hostile/duplicate container rendering with `NO_COLOR`, resize sequence, six views and full-screen inspection, search/sort/pause/identity disappearance, lifecycle restoration on quit/Ctrl+C/signals/disconnect, the Docker-stall + bounded-CPU + resize failure drill, and prompt shutdown/cancellation of hung Docker helpers. With `--native-docker` it adds `N3.pty-parity` and `N4.recovery-drill` and asserts stalled socket requests are cancelled. |
 | `tests/native_docker_fixture.py` | Recording synthetic Unix-socket HTTP/1.1 server for versioned `/version`, inventory, inspect and one-shot stats responses; drives deterministic data files and records sanitized request metadata without contacting real Docker. |
-| `scripts/measure_performance.py` | Installed-candidate overhead probe for V2: binary size, host profile, isolated no-write check, PTY first-useful-frame and input latencies, idle CPU/RSS with application and child helpers reported separately, `/proc` tree and `wait4` subprocess accounting, FDs/writable FDs, Docker off/available mode probes, optional bounded soak with leak flags, and raw sample evidence. `--native-docker-observer` adds a bounded read-only local proxy for native activity evidence (N5). |
-| `tests/test_native_performance.py` | Unit/synthetic integration tests for observer bounds and fail-closed upstream resolution, native N5 activity evaluation, and soak requirement behavior; uses temporary fixtures only. |
+| `scripts/measure_performance.py` | Installed-candidate overhead probe for V2: binary size, host profile, isolated no-write check, PTY first-useful-frame and input latencies, idle CPU/RSS with application and child helpers reported separately, `/proc` tree and `wait4` subprocess accounting, FDs/writable FDs, Docker off/available mode probes, optional bounded soak with anchored slot scheduling, measured monotonic duration, invalid-time/gap/truncation/early-exit/interval/write guards and leak flags, and raw sample evidence. `--native-docker-observer` adds a bounded read-only local proxy for native activity evidence (N5). |
+| `tests/test_native_performance.py` | Unit/synthetic integration tests for observer bounds and fail-closed upstream resolution, native N5 activity evaluation, and soak evidence behavior (anchored slots/drift, invalid times, sparse/gapped including both ends, missed slots, truncated, early exit, raw sample writes, release interval and retained guards); uses temporary fixtures only. |
 
 All scripts use only the Python standard library and the public executable
 surface. They do not import Blood implementation modules or require the Blood
@@ -41,6 +41,12 @@ python3 tests/acceptance_common.py
 python3 tests/acceptance_cli.py --self-check
 python3 tests/acceptance_pty.py --self-check
 python3 scripts/measure_performance.py --self-check
+
+# Isolated staged native socket build, staged Blood tests and harness tests
+python3 scripts/build-docker-socket-prototype.py
+(cd target/docker-socket-prototype-src && blood test)
+python3 -m unittest tests.test_docker_socket_prototype tests.test_native_performance
+python3 tests/native_docker_fixture.py
 
 # Legacy CLI candidate acceptance (production-authoritative path)
 python3 tests/acceptance_cli.py --candidate /path/to/bloodstat \
@@ -93,6 +99,63 @@ and must be invoked without native options. With an explicit host, for example
 Any `FAIL` or `SKIP` in an acceptance suite makes the script exit nonzero.
 Measurement exits nonzero when a measured gate fails or a mandatory Docker mode
 has incomplete evidence. Every report sets `"release_claim": false`.
+
+## CI fixture checks and trusted long-running validation
+
+Every pull request and push to `dev`/`main` runs both native jobs (ARM64 on
+`ubuntu-24.04-arm` and x86-64 on `ubuntu-24.04`). The pinned Blood 0.0.26
+archive checksum and the legacy format, `blood check`, `blood lint`, `blood
+test`, release build, `--help` and one-shot gates are preserved. Both jobs also
+run the Python staging/harness unit tests and native fixture self-check, stage
+the isolated socket prototype and run `blood test` inside
+`target/docker-socket-prototype-src`, build `target/bloodstat-docker-socket`,
+and run `tests/acceptance_cli.py --candidate target/bloodstat-docker-socket
+--native-docker` plus `tests/acceptance_pty.py --candidate
+target/bloodstat-docker-socket --native-docker` against the recording synthetic
+Unix-socket fixture only (`tests/native_docker_fixture.py`).
+
+After checkout and trusted tool installation (bubblewrap, Clang and the pinned
+Blood 0.0.26 archive), every repo-controlled command in both native jobs runs
+through one generated `bwrap` wrapper: formatting, `blood check`/`lint`/`test`,
+release and staged builds, Python unit tests, harness self-check, CLI/PTY
+`--native-docker` fixture acceptance and the legacy `./bloodstat` smoke. The
+wrapper mounts the host root read-only, unshares user/pid/network/ipc/uts
+namespaces, uses a private `/proc`, private writable tmpfs `/tmp` and `/run`
+(hiding host `/run/docker.sock` and `/var/run/docker.sock`), drops all
+capabilities, runs with no-new-privs, clears and sets a minimal environment
+(no Docker host/context config), masks `sudo`/`su`, and limits writable mounts
+to the workspace (including a `target/.blood-cache` compiler cache), a private
+home/tmpfs under `/tmp`, private `/run` and the device/PTY mounts needed by the
+PTY tests. A
+preflight inside that wrapper verifies private `/run`, cache/home/tmp writes,
+PTY allocation and the exact nested `bwrap` fixture bind of a temporary
+synthetic Unix socket over `/run/docker.sock`; a failure stops CI before repo
+code runs. No hosted Docker service is stopped or masked by the workflow.
+
+This is a defense-in-depth fixture boundary, not an absolute security guarantee:
+the sandbox shares the host kernel and device/PTY support, the workspace and private
+tmp/cache mounts are writable by untrusted code, tool installation occurs outside the
+sandbox, and nested `bwrap` depends on the runner permitting unprivileged user
+namespaces (verified by the preflight, which fails closed). Fixture runs set a
+temporary recording `DOCKER_HOST` with Docker config/context removed, CI does
+not run live-daemon measurement or `measure_performance.py --docker auto`, and
+a green CI run is build/fixture acceptance only, never release evidence, using
+only read permissions and no secrets.
+
+Trusted long-running native validation is separate and is not dispatched by PR
+CI. Once authorized long-lived ARM64 and x86-64 hosts are approved (no x86-64
+host is approved yet) and a controlled nonempty Docker workload is defined, an
+operator on the trusted host runs the installed/staged candidate with an
+explicit trusted local endpoint (`DOCKER_CONTEXT=default` or validated
+`DOCKER_HOST=unix:///...`) and `--native-docker-observer` for the 30s warmup +
+600s V2 modes and the 24h soak. Keep native architectures separate, record the
+exact candidate digest/inputs, host profile, raw samples, sanitized observer
+activity evidence, leak flags, writes, measured monotonic duration, sample
+continuity, exit behavior and responsive shutdown. Reconcile the manifest,
+samples, activity, leaks, writes and exit before review; never splice runs,
+count emulation or joined short jobs as native 24h evidence, or treat a live
+PID/timer as success. Missing, truncated, gapped or early-exit evidence stays
+blocked.
 
 ## Fixtures and independence
 
@@ -147,7 +210,7 @@ has incomplete evidence. Every report sets `"release_claim": false`.
 | U3 | `U3.six-views` | Keys 1–6 show required Overview/Processes/Docker/Network/Storage/System content; process inspection is full-screen at 120 columns and Esc returns. |
 | U4 | `U4.input-identity` | Search/filter/reverse/pause/resume; frame frozen while paused and advance after resume; inspection returns with filter intact; removed inspected identity reports disappearance instead of retargeting. Exact PID-reuse unit fixture remains in `navigation` tests. |
 | U5 | `U5.lifecycle`, `C1.tty` | `stty -g`/echo/canonical/ISIG/alternate-screen/cursor restored after quit, Ctrl+C key, external SIGINT/SIGTERM/SIGHUP and PTY disconnect; no process/process-group survivors; plain modes do not touch the terminal. Uncathable signals are documented in `docs/terminal.md`. |
-| M4/V1 soak | `scripts/measure_performance.py` soak mode | Bounded/in-memory soak samples FDs, child count, RSS and writes and flags trends; short soak is labeled not-24h. Native soak also requires complete activity evidence. Actual 24-hour run is still required. |
+| M4/V1 soak | `scripts/measure_performance.py` soak mode | Bounded/in-memory soak samples FDs, child count, RSS and raw sample writes and flags trends. Sampling uses absolute slots anchored at start (no polling-latency drift); missed slots are skipped without bursts and fail closed, while an in-tolerance due slot is still sampled. Duration is measured monotonic time excluding shutdown; invalid (nonfinite/negative/duplicate/out-of-window) sample times, sparse samples, internal or leading/trailing gaps, missing sample reads, truncated windows, early exit, non-sane release intervals, missing/malformed raw write evidence (including `app_fds` null), raw `write_bytes`/writable-FD writes and existing leak/FD/child/exit guards fail closed with explicit `evidence_reasons`. `evidence_complete_for_24h` is true only when `is_24h` and `evidence_reasons` is empty. Short soak is labeled not-24h. Native soak also requires complete activity evidence. Actual 24-hour run is still required. |
 | V2 | `scripts/measure_performance.py` | Binary size (<2,000,000 bytes), host profile/revision/compiler, idle CPU (<1% of one core, app/children/total), RSS (<20,000,000 bytes app and concurrent tree peak), first useful frame (<300ms, p95 plus every miss flagged), input (<100ms, p95 plus every miss flagged), responsive exit, no writes, Docker off/available, subprocess helper costs, raw samples. |
 | N1 | `acceptance_cli.py --native-docker` (`N1.endpoint-matrix`, `N1.config-matrix`) | Explicit `DOCKER_HOST` precedence, off bypass, empty inventory, rejected/missing/denied/regular sockets, empty CLI PATH, exact versioned fixture requests and no CLI trap; config file/FIFO/symlink/dangling/dir fail closed without contact or blocking, explicit default and provably absent implicit default work. |
 | N3 | `N3.parity` (CLI), `N3.pty-parity` (PTY) | Deterministic JSON/plain/PTY parity on identity, health/restart fields, second-sample CPU/memory and observed ages; stopped rows receive no stats requests; versioned socket targets are asserted. |
@@ -184,9 +247,27 @@ has incomplete evidence. Every report sets `"release_claim": false`.
   snapshots catch application files in the isolated trees; kernel trace-level
   I/O audit is still required for full release confidence.
 - **Soak:** default `--soak-seconds 0` performs no soak. A nonzero shorter run
-  is explicitly marked bounded and not 24h evidence; leak flags compare early
-  and late medians of memory, tree memory, FDs, tree FDs and children. The
-  actual 24-hour run and its review are still required.
+  is explicitly marked bounded and not 24h evidence. `duration_seconds` reports
+  the measured monotonic sampling window excluding quit/shutdown and
+  `requested_duration_seconds` keeps the request. Sampling is scheduled on
+  absolute slots anchored at start; a slot missed beyond tolerance is skipped
+  without catch-up bursts and recorded in `missed_slots` as a failure. Release-
+  eligible 24h evidence requires measured duration >= 86,400 s, `is_24h`, empty
+  `evidence_reasons`, sample continuity for the configured interval with valid
+  monotonic in-window times (rejecting nonfinite, negative, duplicate,
+  out-of-window, sparse, internal or leading/trailing gaps, missing
+  `sample_tree` reads, truncated windows or early exit), a sane sampling
+  interval (1–60 s; default 5 s), clean responsive exit, no leak/file flags,
+  complete readable raw write evidence for every sample (`app_io.write_bytes`,
+  `app_fds` and `app_writable_regular_fds`; missing `app_fds`/I/O or malformed
+  keys fail closed as `missing_raw_write_evidence`, not only isolated directory
+  snapshots), no writes observed in those raw keys, and complete observer
+  activity evidence. `evidence_complete_for_24h` is exactly
+  `is_24h and not evidence_reasons`. Leak flags compare early and late medians
+  of memory, tree memory, FDs, tree FDs and children. Records produced by the
+  older harness (requested duration and only two samples) remain historical and
+  cannot be treated as current 24h evidence. The actual 24-hour run and its
+  review are still required.
 - **Docker modes and activity evidence:** the harness runs a `docker --json`
   probe in `off` and `auto` modes. For legacy CLI candidates, `off` must not
   spawn a helper and `auto` needs correlated interactive helper/request
@@ -321,6 +402,14 @@ limitations are in [docker-socket-prototype.md](docker-socket-prototype.md).
   complete only for advancing same-process inventory/stats/inspect requests for
   a nonempty running workload; off must show no traffic or child and legacy
   CLI runs stay direct.
+- **CI isolation and trusted long-run plan:** both hosted native CI jobs run
+  only fixture-based staged/native CLI and PTY checks (`--native-docker`)
+  against temporary synthetic Unix sockets, with no real daemon/socket and no
+  secrets, while preserving pinned Blood 0.0.26 and the legacy gates. Live
+  daemon and 24h native validation is a separate trusted, long-lived runner
+  task on approved ARM64 and x86-64 hosts with a controlled nonempty workload;
+  no x86-64 host is approved yet. See
+  [CI fixture checks and trusted long-running validation](#ci-fixture-checks-and-trusted-long-running-validation).
 - **Current limitations / remaining gates:** independent security review of
   the exact candidate (ticket 07) is not done and the earlier prototype review
   does not satisfy it. Both native architectures (ARM64 and x86-64), full

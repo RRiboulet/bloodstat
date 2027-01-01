@@ -42,6 +42,16 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Ensure bubblewrap and sandbox prerequisites
+        run: |
+          set -euo pipefail
+          if ! command -v bwrap >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends bubblewrap
+          fi
+          command -v setpriv >/dev/null 2>&1
+          bwrap --version | head -n 1
+
       - name: Ensure Clang 16+
         run: |
           set -euo pipefail
@@ -97,23 +107,161 @@ jobs:
           echo "C compiler: $(clang --version | awk 'NR==1')"
           echo "Blood compiler: $version_output"
 
+      - name: Create sandbox wrapper and preflight PTY/cache/nested socket bind
+        run: |
+          set -euo pipefail
+          wrapper="$RUNNER_TEMP/run-in-sandbox.sh"
+          cat > "$wrapper" <<'WRAPPER'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          workspace="${GITHUB_WORKSPACE:-$PWD}"
+          workspace="$(cd "$workspace" && pwd -P)"
+          sandbox_path="$PATH"
+          args=(
+            --die-with-parent
+            --new-session
+            --unshare-user --uid 0 --gid 0
+            --unshare-pid
+            --unshare-net
+            --unshare-ipc
+            --unshare-uts
+            --unshare-cgroup-try
+            --hostname bloodstat-ci
+            --cap-drop ALL
+            --clearenv
+            --ro-bind / /
+            --proc /proc
+            --dev /dev
+            --dir /dev/pts
+            --dev-bind /dev/pts /dev/pts
+            --tmpfs /tmp
+            --dir /tmp/home
+            --dir /tmp/run
+            --tmpfs /run
+            --bind "$workspace" "$workspace"
+            --ro-bind /etc/hostname /usr/bin/sudo
+            --ro-bind /etc/hostname /usr/bin/su
+            --chdir "$workspace"
+            --setenv PATH "$sandbox_path"
+            --setenv HOME /tmp/home
+            --setenv XDG_CACHE_HOME "$workspace/target/.blood-cache"
+            --setenv XDG_CONFIG_HOME /tmp/home/.config
+            --setenv XDG_RUNTIME_DIR /tmp/run
+            --setenv TMPDIR /tmp
+            --setenv LANG C.UTF-8
+            --setenv LC_ALL C.UTF-8
+            --setenv TERM dumb
+            --setenv BLOOD_TOOLCHAIN_AUTO 0
+          )
+          exec bwrap "${args[@]}" setpriv --no-new-privs -- "$@"
+          WRAPPER
+          chmod 0755 "$wrapper"
+          "$wrapper" python3 - <<'PREFLIGHT'
+          import os
+          import pty
+          import socket
+          import subprocess
+          import tempfile
+
+          assert not os.path.exists("/run/docker.sock"), "host /run/docker.sock visible"
+          assert not os.path.exists("/var/run/docker.sock"), "host /var/run/docker.sock visible"
+          for probe_dir in (os.environ["XDG_CACHE_HOME"], os.environ["HOME"], os.environ["TMPDIR"]):
+              os.makedirs(probe_dir, exist_ok=True)
+              probe = os.path.join(probe_dir, "sandbox-write-probe")
+              with open(probe, "w", encoding="utf-8") as handle:
+                  handle.write("ok")
+              os.unlink(probe)
+
+          master, slave = pty.openpty()
+          os.write(master, b"ok\n")
+          data = b""
+          while len(data) < 3:
+              chunk = os.read(slave, 3 - len(data))
+              assert chunk, "PTY read closed"
+              data += chunk
+          assert data == b"ok\n", data
+          os.close(master)
+          os.close(slave)
+
+          probe_dir = tempfile.mkdtemp(prefix="bwrap-preflight-")
+          sock = os.path.join(probe_dir, "synthetic.sock")
+          listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+          listener.bind(sock)
+          listener.close()
+          subprocess.run([
+              "bwrap", "--dev-bind", "/", "/",
+              "--bind", sock, "/run/docker.sock",
+              "--", "test", "-S", "/run/docker.sock",
+          ], check=True)
+          print("sandbox preflight ok: private /run, PTY, cache and nested bind")
+          PREFLIGHT
+
       - name: Check .blood formatting
-        run: ./scripts/check-blood-format.sh
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/run-in-sandbox.sh" ./scripts/check-blood-format.sh
 
       - name: Type-check
-        run: blood check
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/run-in-sandbox.sh" blood check
 
       - name: Lint
-        run: blood lint
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/run-in-sandbox.sh" blood lint
 
       - name: Test
-        run: blood test
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/run-in-sandbox.sh" blood test
 
       - name: Build release binary
-        run: blood build --release -o bloodstat
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/run-in-sandbox.sh" blood build --release -o bloodstat
+
+      - name: Test Docker socket staging safeguards and performance harness
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/run-in-sandbox.sh" bash -euo pipefail -c '
+            python3 tests/native_docker_fixture.py
+            python3 -m unittest tests.test_docker_socket_prototype tests.test_native_performance
+            python3 scripts/measure_performance.py --self-check
+          '
+
+      - name: Build and test isolated staged native Docker socket candidate
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/run-in-sandbox.sh" bash -euo pipefail -c '
+            python3 scripts/build-docker-socket-prototype.py
+            (
+              cd target/docker-socket-prototype-src
+              blood test
+            )
+            test -x target/bloodstat-docker-socket
+          '
+
+      - name: Run synthetic native-socket CLI acceptance
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/run-in-sandbox.sh" python3 tests/acceptance_cli.py \
+            --candidate target/bloodstat-docker-socket \
+            --native-docker \
+            --report-json target/acceptance-cli-native.json
+
+      - name: Run synthetic native-socket PTY acceptance
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/run-in-sandbox.sh" python3 tests/acceptance_pty.py \
+            --candidate target/bloodstat-docker-socket \
+            --native-docker \
+            --report-json target/acceptance-pty-native.json
 
       - name: Run built binary
         run: |
           set -euo pipefail
-          ./bloodstat --help
-          ./bloodstat
+          "$RUNNER_TEMP/run-in-sandbox.sh" bash -euo pipefail -c '
+            ./bloodstat --help
+            ./bloodstat
+          '
