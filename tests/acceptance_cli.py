@@ -28,6 +28,7 @@ if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
 import acceptance_common as ac  # noqa: E402
+import native_docker_fixture as ndf  # noqa: E402
 
 
 @dataclasses.dataclass
@@ -35,16 +36,29 @@ class CliContext:
     candidate: Path
     repo: Path
     tmp_root: Path | None = None
+    native_docker: bool = False
 
     @contextlib.contextmanager
     def fixture(self, **kwargs: Any) -> Iterator[ac.Fixture]:
         prefix = "bloodstat-accept-cli-"
+        kwargs.setdefault("native_docker", self.native_docker)
         with tempfile.TemporaryDirectory(prefix=prefix, dir=self.tmp_root) as tmp:
             fixture = ac.make_fixture(Path(tmp), **kwargs)
             try:
                 yield fixture
             finally:
-                fixture.kill_stub_pids()
+                fixture.close()
+
+
+def _merge_env(base: dict[str, str], extra: Optional[dict[str, Optional[str]]]) -> dict[str, str]:
+    env = base.copy()
+    if extra:
+        for key, value in extra.items():
+            if value is None:
+                env.pop(key, None)
+            else:
+                env[key] = value
+    return env
 
 
 def run_candidate(
@@ -53,12 +67,10 @@ def run_candidate(
     args: list[str],
     *,
     timeout: float = 5.0,
-    env_extra: Optional[dict[str, str]] = None,
+    env_extra: Optional[dict[str, Optional[str]]] = None,
     stdin_bytes: Optional[bytes] = None,
 ) -> ac.ProcResult:
-    env = fixture.env.copy()
-    if env_extra:
-        env.update(env_extra)
+    env = _merge_env(fixture.env, env_extra)
     return ac.run_proc([str(ctx.candidate), *args], env=env, cwd=fixture.work, timeout=timeout, stdin_bytes=stdin_bytes)
 
 
@@ -67,11 +79,9 @@ def start_candidate(
     fixture: ac.Fixture,
     args: list[str],
     *,
-    env_extra: Optional[dict[str, str]] = None,
+    env_extra: Optional[dict[str, Optional[str]]] = None,
 ) -> subprocess.Popen:
-    env = fixture.env.copy()
-    if env_extra:
-        env.update(env_extra)
+    env = _merge_env(fixture.env, env_extra)
     return subprocess.Popen(
         [str(ctx.candidate), *args],
         stdin=subprocess.DEVNULL,
@@ -192,6 +202,7 @@ def check_help(ctx: CliContext) -> tuple[str, dict[str, Any]]:
             ac.check(token in text, f"--help output missing {token!r}")
         ac.check("source" in text.lower(), "--help output should name data sources")
         ac.check(not fx.docker_calls(), "--help invoked docker")
+        ac.check(not fx.socket_connections(), "--help contacted the Docker socket")
         ac.check(not fx.df_calls(), "--help invoked df")
         ac.check(not [p for p in fx.xdg.rglob("*") if p.is_file()], "--help created files in XDG config dir")
         return "help exits 0 without collection or config writes", {"help_bytes": len(res.stdout)}
@@ -213,6 +224,9 @@ def check_plain_modes(ctx: CliContext) -> tuple[str, dict[str, Any]]:
         ac.assert_machine_clean(bare.stdout, "bare non-TTY stdout")
         ac.check(len(bare.stdout.splitlines()) >= 2, "non-TTY bare invocation produced no snapshot")
 
+        if ctx.native_docker:
+            ac.check(fx.socket_requests(), "native --once did not contact the recording Docker socket")
+            ac.check(not fx.docker_calls(), "native --once invoked the docker CLI trap")
         after = {name: ac.snapshot_tree(root) for name, root in (("xdg", fx.xdg), ("home", fx.home), ("work", fx.work))}
         ac.check(before == after, f"monitoring created files in isolated dirs: {before} != {after}")
         return "non-TTY bare and --once emit one plain ANSI-free snapshot", {"once_bytes": len(once.stdout)}
@@ -260,24 +274,36 @@ def check_watch_plain_and_broken_pipe(ctx: CliContext) -> tuple[str, dict[str, A
 def check_hung_docker_broken_pipe(ctx: CliContext) -> tuple[str, dict[str, Any]]:
     with ctx.fixture() as fx:
         fx.set_docker_mode("hang-ps")
+        env_extra = None if ctx.native_docker else {"DOCKER_HOST": "unix:///var/run/docker.sock"}
         proc = start_candidate(
             ctx, fx,
             ["--watch", "--refresh", "100ms"],
-            env_extra={"DOCKER_HOST": "unix:///var/run/docker.sock"},
+            env_extra=env_extra,
         )
         try:
             initial = read_bytes_until(proc, lambda b: len(b) > 0, timeout=2.0)
             ac.check(len(initial) > 0, "watch produced no output before hung-Docker pipe test")
             deadline = time.monotonic() + 3.0
-            ps_started = False
-            while time.monotonic() < deadline:
-                if any((call.get("argv") or [""])[0] == "ps" for call in fx.docker_calls()):
-                    ps_started = True
-                    break
-                if proc.poll() is not None:
-                    break
-                time.sleep(0.02)
-            ac.check(ps_started, f"hung Docker ps helper never started: {fx.docker_calls()!r}")
+            if ctx.native_docker:
+                request_started = False
+                while time.monotonic() < deadline:
+                    if any(item.get("kind") == "inventory" and item.get("stalled") for item in fx.socket_requests()):
+                        request_started = True
+                        break
+                    if proc.poll() is not None:
+                        break
+                    time.sleep(0.02)
+                ac.check(request_started, f"hung Docker socket inventory request never started: {fx.socket_requests()!r}")
+            else:
+                ps_started = False
+                while time.monotonic() < deadline:
+                    if any((call.get("argv") or [""])[0] == "ps" for call in fx.docker_calls()):
+                        ps_started = True
+                        break
+                    if proc.poll() is not None:
+                        break
+                    time.sleep(0.02)
+                ac.check(ps_started, f"hung Docker ps helper never started: {fx.docker_calls()!r}")
             assert proc.stdout is not None
             started = time.monotonic()
             proc.stdout.close()
@@ -288,6 +314,13 @@ def check_hung_docker_broken_pipe(ctx: CliContext) -> tuple[str, dict[str, Any]]
                 broken_code = None
             elapsed = time.monotonic() - started
             ac.check(broken_code is not None, "watch kept sampling/waiting for hung Docker after stdout pipe closed")
+            if ctx.native_docker:
+                deadline = time.monotonic() + 0.5
+                while time.monotonic() < deadline and fx.native_server.active_connections() > 0:
+                    time.sleep(0.02)
+                ac.check(fx.native_server.active_connections() == 0,
+                         "stalled Docker socket request was not cancelled promptly")
+                ac.check(not fx.docker_calls(), "native watch invoked the docker CLI trap")
             stub_pids = fx.stub_pids()
             deadline = time.monotonic() + 0.5
             alive = sorted(pid for pid in stub_pids if Path(f"/proc/{pid}").exists())
@@ -332,7 +365,7 @@ def check_errors(ctx: CliContext) -> tuple[str, dict[str, Any]]:
             ac.check(res.stderr.strip() != b"", f"{args}: missing stderr message")
             ac.assert_no_ansi(res.stderr, f"{args} stderr")
             ac.check(b"Traceback" not in res.stderr, f"{args}: stderr leaked crash traceback")
-            ac.check(not fx.docker_calls(), f"{args}: invalid invocation invoked docker")
+            ac.check(fx.docker_activity_count() == 0, f"{args}: invalid invocation contacted Docker: {fx.socket_requests()!r} {fx.docker_calls()!r}")
             ac.check(not fx.df_calls(), f"{args}: invalid invocation invoked df")
             observed.append({"args": args, "code": res.returncode, "stderr_bytes": len(res.stderr)})
         # Each message should name the offending option/limit/conflict where applicable.
@@ -348,6 +381,15 @@ def check_missing_docker(ctx: CliContext) -> tuple[str, dict[str, Any]]:
         record = parse_single_record(res, "missing-docker --json")
         ac.check("docker" in record["sources"], "docker source missing from report")
         docker = record["sources"]["docker"]
+        if ctx.native_docker:
+            ac.check(not (fx.bin_dir / "docker").exists(), "native fixture unexpectedly provided a docker CLI stub")
+            ac.check(docker["status"] == "ok", f"missing CLI alone made native Docker source {docker['status']!r}: {docker}")
+            ac.check(docker["fresh"] is True, "missing CLI native Docker source is not fresh")
+            names = [c["name"] for c in record.get("docker", {}).get("containers", [])]
+            ac.check("prod-alpha-0001" in names, f"missing CLI native Docker inventory missing: {names}")
+            ac.check(fx.socket_requests(), "missing CLI native Docker did not use the recording socket")
+            ac.check(not fx.docker_calls(), "missing CLI native Docker invoked a helper")
+            return "missing Docker CLI alone is not an error for the native socket collector", {"docker": docker, "names": names}
         ac.check(docker["status"] in ("unavailable", "collecting"), f"missing Docker status {docker['status']!r}")
         ac.check(docker["last_success"] is None and docker["age_seconds"] is None, "missing Docker fabricated success/age")
         ac.check(docker["fresh"] is False, "missing Docker reported fresh")
@@ -375,6 +417,7 @@ def check_config_absent(ctx: CliContext) -> tuple[str, dict[str, Any]]:
             a = {k: v for k, v in after.items() if k.startswith(sub + "/")}
             ac.check(b == a, f"absent config launch created files under {sub}: {a.keys() - b.keys()}")
         ac.check(not (fx.xdg / "bloodstat" / "config.toml").exists(), "candidate generated a config file")
+        ac.check(fx.docker_activity_count() == 0, "--docker off contacted Docker despite disabled config")
         return "missing config is normal and no config file is generated", {}
 
 
@@ -406,7 +449,8 @@ def check_config_valid_and_precedence(ctx: CliContext) -> tuple[str, dict[str, A
         docker = record["sources"]["docker"]
         ac.check(docker["status"] == "disabled", f"config docker=off not honored: {docker}")
         ac.check(docker["last_success"] is None and docker["age_seconds"] is None, "disabled docker has timestamps")
-        ac.check(not fx.docker_calls(), "docker=off invoked the recording docker stub")
+        ac.check(fx.docker_activity_count() == 0,
+                 f"docker=off contacted Docker: socket={fx.socket_requests()!r} cli={fx.docker_calls()!r}")
 
         diag_res = run_candidate(ctx, fx, ["diagnose", "--json"], timeout=6.0)
         ac.check(diag_res.returncode == 0, f"diagnose with valid config failed: {diag_res.stderr!r}")
@@ -425,7 +469,11 @@ def check_config_valid_and_precedence(ctx: CliContext) -> tuple[str, dict[str, A
         override_record = parse_single_record(override, "config-precedence --json")
         ac.check(override_record["sources"]["docker"]["status"] == "ok",
                  f"CLI --docker auto did not override config docker=off: {override_record['sources']['docker']}")
-        ac.check(bool(fx.docker_calls()), "CLI --docker auto did not invoke the docker stub")
+        if ctx.native_docker:
+            ac.check(bool(fx.socket_requests()), "CLI --docker auto did not contact the recording Docker socket")
+            ac.check(not fx.docker_calls(), "CLI --docker auto invoked the docker CLI trap")
+        else:
+            ac.check(bool(fx.docker_calls()), "CLI --docker auto did not invoke the docker stub")
         names = [c["name"] for c in override_record.get("docker", {}).get("containers", [])]
         ac.check("prod-alpha-0001" in names, f"docker container fixture missing: {names}")
 
@@ -436,7 +484,8 @@ def check_config_valid_and_precedence(ctx: CliContext) -> tuple[str, dict[str, A
         ac.check(off.returncode == 0, f"CLI --docker off override failed: {off.stderr!r}")
         off_record = parse_single_record(off, "config-precedence-off --json")
         ac.check(off_record["sources"]["docker"]["status"] == "disabled", "CLI --docker off did not override config")
-        ac.check(not fx.docker_calls(), "CLI --docker off invoked the recording docker stub")
+        ac.check(fx.docker_activity_count() == 0,
+                 f"CLI --docker off contacted Docker: socket={fx.socket_requests()!r} cli={fx.docker_calls()!r}")
         return "valid TOML applies thresholds/collectors; CLI overrides file; XDG wins over HOME", {
             "xdg_config": str(xdg_cfg),
             "disk_diagnostic": finding,
@@ -473,7 +522,7 @@ def check_config_errors(ctx: CliContext) -> tuple[str, dict[str, Any]]:
                          f"{name}: stderr does not explain threshold ordering: {err_text!r}")
             for token in must_not_contain:
                 ac.check(token not in err_text, f"{name}: stderr echoed raw secret {token!r}: {err_text!r}")
-            ac.check(not fx.docker_calls() and not fx.df_calls(), f"{name}: invalid config collected data")
+            ac.check(fx.docker_activity_count() == 0 and not fx.df_calls(), f"{name}: invalid config collected data")
             observed.append({"case": name, "code": res.returncode, "stderr_bytes": len(res.stderr)})
 
         # Invalid CLI override with a secret value: fail safely and name the override.
@@ -486,7 +535,7 @@ def check_config_errors(ctx: CliContext) -> tuple[str, dict[str, Any]]:
         err_text = bad_cli.stderr.decode("utf-8", "replace")
         ac.check("--refresh" in err_text, f"invalid override stderr did not name --refresh: {err_text!r}")
         ac.check(cli_secret not in err_text, f"invalid override echoed raw value {cli_secret!r}")
-        ac.check(not fx.docker_calls() and not fx.df_calls(), "invalid override collected data")
+        ac.check(fx.docker_activity_count() == 0 and not fx.df_calls(), "invalid override collected data")
         return f"{len(cases) + 1} malformed/invalid configs fail safely without secret echo", {"cases": observed}
 
 
@@ -515,6 +564,11 @@ def check_json_monitor(ctx: CliContext) -> tuple[str, dict[str, Any]]:
         root = [m for m in mounts if m.get("mount_point") == "/"]
         ac.check(bool(root), f"root mount missing: {[m.get('mount_point') for m in mounts]}")
         ac.check(abs(float(root[0]["used_percent"]) - 60.0) <= 0.1, f"root used_percent {root[0]['used_percent']}")
+        if ctx.native_docker:
+            targets = fx.native_server.targets()
+            ac.check("/version" in targets, f"native monitor JSON skipped discovery: {targets}")
+            ac.check("/v1.56/containers/json?all=1" in targets, f"native monitor JSON skipped versioned inventory: {targets}")
+            ac.check(not fx.docker_calls(), "native monitor JSON invoked the docker CLI trap")
         return "monitor --json is one schema-v1 line with all sources and sections", {
             "sources": sorted(record["sources"].keys()),
             "process_total": procs["total"],
@@ -547,6 +601,7 @@ def check_watch_json(ctx: CliContext) -> tuple[str, dict[str, Any]]:
         finally:
             if proc.poll() is None:
                 stop_group(proc, signal.SIGKILL, timeout=1.0)
+        ac.check(fx.docker_activity_count() == 0, "watch --json --docker off contacted Docker")
         return "watch --json emits independently valid NDJSON lines and stops on SIGINT", {
             "lines": len(lines),
             "sampled_at": timestamps,
@@ -624,7 +679,8 @@ def check_docker_json(ctx: CliContext) -> tuple[str, dict[str, Any]]:
         ac.check(dis_rec["sources"]["docker"]["status"] == "disabled", f"disabled status {dis_rec['sources']['docker']}")
         ac.check(dis_rec["sources"]["docker"]["last_success"] is None, "disabled docker has last_success")
         ac.check(dis_rec["sources"]["docker"]["age_seconds"] is None, "disabled docker has age_seconds")
-        ac.check(not fx.docker_calls(), "disabled docker invoked docker stub")
+        ac.check(fx.docker_activity_count() == 0,
+                 f"disabled docker contacted Docker: socket={fx.socket_requests()!r} cli={fx.docker_calls()!r}")
 
         fx.set_docker_mode("hostile")
         hostile = run_candidate(ctx, fx, ["docker", "--json"], timeout=6.0)
@@ -633,6 +689,14 @@ def check_docker_json(ctx: CliContext) -> tuple[str, dict[str, Any]]:
         hostile_rec = parse_single_record(hostile, "docker hostile --json")
         for c in hostile_rec["docker"]["containers"]:
             ac.check("\x1b" not in c["name"] and "\x1b" not in c["status"], f"hostile text not sanitized: {c!r}")
+        ac.assert_no_markers(hostile.stdout, [ndf.SOCKET_LABEL_MARKER, ndf.SOCKET_PAYLOAD_MARKER,
+                                              ndf.SOCKET_ENV_MARKER, ndf.SOCKET_ARG_MARKER], "hostile docker stdout")
+        if ctx.native_docker:
+            ac.check(not fx.docker_calls(), "native docker JSON invoked the docker CLI trap")
+            for item in fx.socket_requests():
+                ac.check(item["method"] == "GET", f"non-GET Docker socket request: {item!r}")
+                ac.check(item["kind"] in ("version", "inventory", "inspect", "stats"),
+                         f"unexpected Docker socket target: {item!r}")
         return "docker reports distinguish ok/empty/denied/disabled and strip hostile text", {
             "ok_names": names,
             "denied_status": ds["status"],
@@ -690,6 +754,7 @@ def check_diagnose_cold(ctx: CliContext) -> tuple[str, dict[str, Any]]:
         ac.check(rec["scope"]["command"] == "diagnose" and rec["scope"]["limit"] is None, f"wrong scope: {rec['scope']}")
         ac.check(set(rec["sources"]) == set(ac.SOURCE_KEYS), f"diagnose source set: {sorted(rec['sources'])}")
         ac.check(rec["sources"]["docker"]["status"] == "disabled", "diagnose did not report disabled Docker")
+        ac.check(fx.docker_activity_count() == 0, "cold diagnose --docker off contacted Docker")
         coverage = rec["coverage"]
         ac.check(isinstance(coverage, list) and len(coverage) > 0, "cold diagnose returned no coverage")
         sustained_codes = {"CPU_USAGE_HIGH", "LOAD_PER_CORE_HIGH"}
@@ -750,6 +815,10 @@ def check_privacy_markers(ctx: CliContext) -> tuple[str, dict[str, Any]]:
                 if ds["status"] != "ok":
                     ac.check(ds["fresh"] is False, f"{label}: remote docker reported fresh")
                 ac.assert_no_markers(json.dumps(rec, sort_keys=True), markers, f"{label} parsed record")
+        if ctx.native_docker:
+            ac.check(not fx.socket_connections(),
+                     f"remote/mismatched Docker env contacted the recording socket: {fx.socket_requests()!r}")
+            ac.check(not fx.docker_calls(), "native candidate invoked the docker CLI trap")
         for call in fx.docker_calls():
             args = call.get("argv") or []
             if args and args[0] == "context":
@@ -772,6 +841,7 @@ def check_privacy_markers(ctx: CliContext) -> tuple[str, dict[str, Any]]:
         fx.clear_logs()
         context_env = {
             "BLOODSTAT_ACCEPTANCE_ENV_SECRET": env_marker,
+            "DOCKER_HOST": None,
             "DOCKER_CONTEXT": remote_marker,
         }
         context_markers = markers + ["REMOTE_SECRET"]
@@ -782,6 +852,12 @@ def check_privacy_markers(ctx: CliContext) -> tuple[str, dict[str, Any]]:
         ac.assert_no_markers(remote.stderr, context_markers, "remote-context stderr")
         rec = ac.parse_json_strict(remote.stdout)
         ac.validate_schema_or_raise(rec)
+        if ctx.native_docker:
+            ac.check(not fx.socket_connections(),
+                     f"named remote context contacted the recording socket: {fx.socket_requests()!r}")
+            ac.check(not fx.docker_calls(), "named remote context invoked the docker CLI trap")
+            ac.check(rec["sources"]["docker"]["status"] == "unavailable",
+                     f"named context should be unavailable: {rec['sources']['docker']}")
         for call in fx.docker_calls():
             args = call.get("argv") or []
             if args and args[0] == "context":
@@ -855,6 +931,644 @@ def run_self_check() -> int:
         return suite.exit_code()
 
 
+
+
+# ---------------------------------------------------------------------------
+# Native Docker socket acceptance: N1 endpoint/config matrix and N3 parity
+# ---------------------------------------------------------------------------
+
+
+def _native_env(fx: ac.Fixture, extra: Optional[dict[str, Optional[str]]] = None) -> dict[str, str]:
+    return _merge_env(fx.env, extra)
+
+
+def _run_native_wrapped(
+    ctx: CliContext,
+    fx: ac.Fixture,
+    args: list[str],
+    *,
+    env_extra: Optional[dict[str, Optional[str]]] = None,
+    default_socket: Path,
+    timeout: float = 3.0,
+) -> ac.ProcResult:
+    env = _native_env(fx, env_extra)
+    argv = ndf.bwrap_argv(default_socket, [str(ctx.candidate), *args])
+    return ac.run_proc(argv, env=env, cwd=fx.work, timeout=timeout)
+
+
+def _assert_native_unavailable(result: ac.ProcResult, label: str, markers: list[str]) -> dict[str, Any]:
+    ac.check(not result.timed_out, f"{label}: blocked/timed out ({result.elapsed_ms:.0f} ms)")
+    ac.check(result.returncode == 0, f"{label}: exit {result.returncode} stderr={result.stderr!r}")
+    ac.assert_machine_clean(result.stdout, f"{label} stdout")
+    ac.assert_no_markers(result.stdout, markers, f"{label} stdout")
+    ac.assert_no_markers(result.stderr, markers, f"{label} stderr")
+    record = parse_single_record(result, label)
+    docker = record["sources"]["docker"]
+    ac.check(docker["status"] == "unavailable", f"{label}: expected unavailable, got {docker}")
+    ac.check(docker["fresh"] is False and docker["last_success"] is None and docker["age_seconds"] is None,
+             f"{label}: unavailable source fabricated timestamps: {docker}")
+    ac.check(record.get("docker", {}).get("containers", []) == [], f"{label}: unavailable returned containers")
+    return record
+
+
+def check_native_n1_endpoint_matrix(ctx: CliContext) -> tuple[str, dict[str, Any]]:
+    remote_marker = ac.make_secret_marker("N1HOST")
+    context_marker = ac.make_secret_marker("N1CTX")
+    markers = [remote_marker, context_marker]
+    with ctx.fixture() as fx:
+        ac.check(fx.native_server is not None and fx.socket_path is not None, "native fixture not enabled")
+        decoy = ndf.NativeDockerServer(fx.state_dir / "decoy.sock", fixed_mode="empty").start()
+        try:
+            outputs: list[bytes] = []
+            cases: list[dict[str, Any]] = []
+
+            # Explicit DOCKER_HOST wins over named context; exact versioned targets.
+            fx.clear_logs(); decoy.clear_events()
+            res = _run_native_wrapped(
+                ctx, fx, ["docker", "--json"],
+                env_extra={"DOCKER_HOST": f"unix://{fx.socket_path}", "DOCKER_CONTEXT": context_marker},
+                default_socket=decoy.socket_path,
+            )
+            ac.check(not res.timed_out and res.returncode == 0, f"valid DOCKER_HOST failed: {res.stderr!r}")
+            ac.assert_no_markers(res.stdout, markers, "valid host stdout")
+            ac.assert_no_markers(res.stderr, markers, "valid host stderr")
+            outputs.extend([res.stdout, res.stderr])
+            rec = parse_single_record(res, "N1 valid-host")
+            ac.check(rec["sources"]["docker"]["status"] == "ok", f"valid DOCKER_HOST status {rec['sources']['docker']}")
+            names = [c["name"] for c in rec["docker"]["containers"]]
+            ac.check(names == ["prod-alpha-0001", "prod-alpha-0002"], f"valid host inventory {names}")
+            reqs = fx.socket_requests()
+            ac.check(reqs, "valid DOCKER_HOST did not contact the recording socket")
+            ac.check([item["target"] for item in reqs] == [
+                "/version", "/v1.56/containers/json?all=1",
+            ], f"unexpected request targets: {[item['target'] for item in reqs]}")
+            for item in reqs:
+                ac.check(item["method"] == "GET", f"non-GET request: {item}")
+            ac.check(decoy.connection_count() == 0, f"valid host fell back to default socket: {decoy.requests()!r}")
+            ac.check(not fx.docker_calls(), "native valid host invoked docker CLI trap")
+            cases.append({"case": "explicit-host-precedence", "requests": len(reqs)})
+
+            # Off bypasses discovery even with valid/remote overrides.
+            for label, args, extra in (
+                ("cli-off", ["docker", "--json", "--docker", "off"],
+                 {"DOCKER_HOST": f"unix://{fx.socket_path}", "DOCKER_CONTEXT": context_marker}),
+                ("cli-off-remote", ["docker", "--json", "--docker", "off"],
+                 {"DOCKER_HOST": f"tcp://user:{remote_marker}@127.0.0.1:9"}),
+            ):
+                fx.clear_logs(); decoy.clear_events()
+                off = _run_native_wrapped(ctx, fx, args, env_extra=extra, default_socket=decoy.socket_path)
+                ac.check(not off.timed_out and off.returncode == 0, f"{label} failed: {off.stderr!r}")
+                outputs.extend([off.stdout, off.stderr])
+                ac.assert_no_markers(off.stdout, markers, f"{label} stdout")
+                ac.assert_no_markers(off.stderr, markers, f"{label} stderr")
+                off_rec = parse_single_record(off, f"N1 {label}")
+                ds = off_rec["sources"]["docker"]
+                ac.check(ds["status"] == "disabled" and ds["last_success"] is None and ds["age_seconds"] is None,
+                         f"{label}: bad disabled source {ds}")
+                ac.check(fx.docker_activity_count() == 0 and decoy.connection_count() == 0,
+                         f"{label}: off mode contacted Docker fixture/decoy {fx.socket_requests()} {decoy.requests()}")
+                cases.append({"case": label, "status": ds["status"]})
+
+            # Successful empty inventory is distinct from unavailable.
+            fx.set_docker_mode("empty")
+            fx.clear_logs(); decoy.clear_events()
+            empty = _run_native_wrapped(
+                ctx, fx, ["docker", "--json"],
+                env_extra={"DOCKER_HOST": f"unix://{fx.socket_path}"},
+                default_socket=decoy.socket_path,
+            )
+            ac.check(not empty.timed_out and empty.returncode == 0, f"empty inventory failed: {empty.stderr!r}")
+            outputs.extend([empty.stdout, empty.stderr])
+            empty_rec = parse_single_record(empty, "N1 empty")
+            ac.check(empty_rec["sources"]["docker"]["status"] == "ok",
+                     f"empty inventory not ok: {empty_rec['sources']['docker']}")
+            ac.check(empty_rec["docker"]["containers"] == [], "empty inventory returned rows")
+            ac.check(fx.socket_requests() and decoy.connection_count() == 0 and not fx.docker_calls(),
+                     "empty inventory contacted wrong endpoint or CLI")
+            cases.append({"case": "empty-inventory", "status": "ok"})
+            fx.set_docker_mode("ok")
+
+            # Reject remote, unsupported and malformed endpoints without fallback or secret echo.
+            long_path = "unix:///" + ("a" * 110)
+            rejected = [
+                ("tcp-remote", f"tcp://user:{remote_marker}@203.0.113.10:2375"),
+                ("ssh-remote", f"ssh://user:{remote_marker}@203.0.113.10:22"),
+                ("http-remote", f"http://user:{remote_marker}@203.0.113.10:2375"),
+                ("https-remote", f"https://user:{remote_marker}@example.invalid"),
+                ("unsupported-npipe", "npipe:////./pipe/docker_engine"),
+                ("unsupported-fd", "fd://3"),
+                ("relative-unix", "unix://relative.sock"),
+                ("space-path", f"unix:///tmp/bad path {remote_marker}"),
+                ("long-path", long_path),
+                ("empty-host", ""),
+                ("whitespace-host", "   "),
+            ]
+            for label, value in rejected:
+                fx.clear_logs(); decoy.clear_events()
+                env_extra = {"DOCKER_HOST": value, "DOCKER_CONTEXT": "default"}
+                res = _run_native_wrapped(
+                    ctx, fx, ["docker", "--json"], env_extra=env_extra,
+                    default_socket=decoy.socket_path, timeout=2.5,
+                )
+                outputs.extend([res.stdout, res.stderr])
+                _assert_native_unavailable(res, f"N1 reject {label}", markers)
+                ac.check(fx.socket_requests() == [] and decoy.connection_count() == 0,
+                         f"{label}: rejected endpoint contacted a socket: fixture={fx.socket_requests()} default={decoy.requests()}")
+                ac.check(not fx.docker_calls(), f"{label}: rejected endpoint invoked docker CLI")
+                cases.append({"case": label, "elapsed_ms": round(res.elapsed_ms, 1)})
+
+            # Named context without explicit host rejects without using default or config.
+            fx.clear_logs(); decoy.clear_events()
+            ctx_res = _run_native_wrapped(
+                ctx, fx, ["docker", "--json"],
+                env_extra={"DOCKER_HOST": None, "DOCKER_CONTEXT": context_marker},
+                default_socket=decoy.socket_path,
+            )
+            outputs.extend([ctx_res.stdout, ctx_res.stderr])
+            _assert_native_unavailable(ctx_res, "N1 named-context", markers)
+            ac.check(decoy.connection_count() == 0 and not fx.docker_calls(),
+                     "named context contacted default socket or docker CLI")
+            cases.append({"case": "named-context"})
+
+            # Missing path and regular-file endpoint do not substitute the default socket.
+            missing_path = fx.state_dir / "missing.sock"
+            regular_path = fx.state_dir / "regular.sock"
+            regular_path.write_bytes(b"synthetic-regular-file")
+            for label, path in (("missing-socket", missing_path), ("regular-file-socket", regular_path)):
+                fx.clear_logs(); decoy.clear_events()
+                res = _run_native_wrapped(
+                    ctx, fx, ["docker", "--json"],
+                    env_extra={"DOCKER_HOST": f"unix://{path}"},
+                    default_socket=decoy.socket_path,
+                )
+                outputs.extend([res.stdout, res.stderr])
+                _assert_native_unavailable(res, f"N1 {label}", markers)
+                ac.check(decoy.connection_count() == 0 and not fx.docker_calls(),
+                         f"{label}: fell back to default socket or CLI")
+                cases.append({"case": label})
+
+            # Inaccessible socket returns unavailable without contacting default or leaking.
+            denied = ndf.NativeDockerServer(fx.state_dir / "denied.sock", fixed_mode="ok").start()
+            try:
+                os.chmod(denied.socket_path, 0)
+                fx.clear_logs(); decoy.clear_events()
+                res = _run_native_wrapped(
+                    ctx, fx, ["docker", "--json"],
+                    env_extra={"DOCKER_HOST": f"unix://{denied.socket_path}"},
+                    default_socket=decoy.socket_path,
+                )
+                outputs.extend([res.stdout, res.stderr])
+                _assert_native_unavailable(res, "N1 denied-socket", markers)
+                ac.check(decoy.connection_count() == 0 and denied.connection_count() == 0,
+                         f"denied socket contacted unexpected endpoint: default={decoy.connections()} denied={denied.connections()}")
+                ac.check(not fx.docker_calls(), "denied socket invoked docker CLI")
+                cases.append({"case": "denied-socket"})
+            finally:
+                try:
+                    os.chmod(denied.socket_path, 0o600)
+                except OSError:
+                    pass
+                denied.close()
+
+            # Missing CLI / empty PATH still succeeds through the socket, valid host output.
+            empty_bin = fx.root / "empty-bin"
+            empty_bin.mkdir()
+            fx.clear_logs(); decoy.clear_events()
+            no_cli = run_candidate(
+                ctx, fx, ["docker", "--json"],
+                env_extra={"PATH": str(empty_bin), "DOCKER_HOST": f"unix://{fx.socket_path}"},
+                timeout=4.0,
+            )
+            ac.check(not no_cli.timed_out and no_cli.returncode == 0, f"empty PATH docker report failed: {no_cli.stderr!r}")
+            outputs.extend([no_cli.stdout, no_cli.stderr])
+            no_cli_rec = parse_single_record(no_cli, "N1 empty-PATH docker")
+            ac.check(no_cli_rec["sources"]["docker"]["status"] == "ok",
+                     f"empty PATH Docker source not ok: {no_cli_rec['sources']['docker']}")
+            ac.check([c["name"] for c in no_cli_rec["docker"]["containers"]] == ["prod-alpha-0001", "prod-alpha-0002"],
+                     "empty PATH socket inventory missing")
+            ac.check(fx.socket_requests() and not fx.docker_calls(), "empty PATH did not use socket only")
+
+            mask = run_candidate(
+                ctx, fx, ["--json"],
+                env_extra={"PATH": str(empty_bin), "DOCKER_HOST": f"unix://{fx.socket_path}"},
+                timeout=4.0,
+            )
+            ac.check(not mask.timed_out and mask.returncode == 0, f"empty PATH monitor failed: {mask.stderr!r}")
+            outputs.extend([mask.stdout, mask.stderr])
+            ac.assert_machine_clean(mask.stdout, "empty PATH monitor stdout")
+            monitor_rec = parse_single_record(mask, "N1 empty-PATH monitor")
+            ac.check(bool(monitor_rec.get("host", {}).get("hostname")), "valid host output missing hostname")
+            ac.check(monitor_rec["sources"]["host"]["status"] == "ok", f"host source not ok: {monitor_rec['sources']['host']}")
+            ac.check(monitor_rec["sources"]["docker"]["status"] == "ok", "monitor via socket not ok")
+
+            once = run_candidate(
+                ctx, fx, ["--once"],
+                env_extra={"PATH": str(empty_bin), "DOCKER_HOST": f"unix://{fx.socket_path}"},
+                timeout=4.0,
+            )
+            ac.check(not once.timed_out and once.returncode == 0, f"empty PATH --once failed: {once.stderr!r}")
+            outputs.extend([once.stdout, once.stderr])
+            ac.assert_machine_clean(once.stdout, "empty PATH --once stdout")
+            once_text = once.stdout.decode("utf-8", "replace")
+            ac.check("CPU" in once_text and "prod-alpha-0001" in once_text, "empty PATH plain output missing host/Docker")
+            ac.check(not (empty_bin / "docker").exists(), "synthetic empty PATH unexpectedly has docker")
+            ac.check(not fx.docker_calls(), "empty PATH invoked docker CLI trap")
+            cases.append({"case": "empty-path-host-output"})
+
+            for blob in outputs:
+                ac.assert_no_markers(blob, markers, "N1 endpoint matrix output")
+                ac.assert_no_markers(blob, [ndf.SOCKET_LABEL_MARKER, ndf.SOCKET_PAYLOAD_MARKER,
+                                            ndf.SOCKET_ENV_MARKER, ndf.SOCKET_ARG_MARKER,
+                                            ndf.SOCKET_DENIED_BODY_MARKER], "N1 endpoint matrix payload")
+            ac.check(decoy.connection_count() == 0, f"decoy default socket was contacted: {decoy.requests()!r}")
+            return (
+                "N1 explicit endpoint precedence, off bypass, empty inventory, rejected/missing/denied "
+                "sockets, empty CLI PATH and host output use only the intended recording socket",
+                {"cases": cases},
+            )
+        finally:
+            decoy.close()
+
+
+def check_native_n1_config_matrix(ctx: CliContext) -> tuple[str, dict[str, Any]]:
+    cfg_secret = ac.make_secret_marker("N1CFG")
+    ctx_secret = ac.make_secret_marker("N1CTX")
+    markers = [cfg_secret, ctx_secret]
+    payload_markers = [ndf.SOCKET_LABEL_MARKER, ndf.SOCKET_PAYLOAD_MARKER,
+                       ndf.SOCKET_ENV_MARKER, ndf.SOCKET_ARG_MARKER, ndf.SOCKET_DENIED_BODY_MARKER]
+    with ctx.fixture() as fx:
+        ac.check(fx.native_server is not None and fx.socket_path is not None, "native fixture not enabled")
+        decoy = ndf.NativeDockerServer(fx.state_dir / "config-decoy.sock", fixed_mode="empty").start()
+        try:
+            cases_dir = fx.root / "n1-config-cases"
+            cases_dir.mkdir()
+            outputs: list[bytes] = []
+            cases: list[dict[str, Any]] = []
+
+            def run_case(
+                label: str,
+                env_extra: dict[str, Optional[str]],
+                *,
+                mount_fixture: bool,
+                expect_ok: bool,
+            ) -> tuple[ac.ProcResult, list[dict[str, Any]], list[dict[str, Any]]]:
+                fx.clear_logs()
+                decoy.clear_events()
+                default_socket = fx.socket_path if mount_fixture else decoy.socket_path
+                res = _run_native_wrapped(
+                    ctx, fx, ["docker", "--json"], env_extra=env_extra,
+                    default_socket=default_socket, timeout=2.5,
+                )
+                outputs.extend([res.stdout, res.stderr])
+                ac.assert_no_markers(res.stdout, markers + payload_markers, f"{label} stdout")
+                ac.assert_no_markers(res.stderr, markers + payload_markers, f"{label} stderr")
+                fx_reqs = fx.socket_requests()
+                decoy_reqs = decoy.requests()
+                if expect_ok:
+                    ac.check(not res.timed_out and res.returncode == 0, f"{label} failed: {res.stderr!r}")
+                    rec = parse_single_record(res, f"N1 {label}")
+                    ac.check(rec["sources"]["docker"]["status"] == "ok", f"{label}: not ok: {rec['sources']['docker']}")
+                    ac.check([c["name"] for c in rec["docker"]["containers"]] == ["prod-alpha-0001", "prod-alpha-0002"],
+                             f"{label}: wrong inventory {rec['docker']['containers']}")
+                    if mount_fixture:
+                        ac.check(fx_reqs, f"{label}: fixture socket not contacted")
+                        ac.check(not decoy_reqs, f"{label}: decoy contacted unexpectedly")
+                    else:
+                        ac.check(fx_reqs, f"{label}: intended explicit socket not contacted")
+                        ac.check(not decoy_reqs, f"{label}: default decoy contacted instead of explicit host")
+                    for item in fx_reqs:
+                        ac.check(item["method"] == "GET", f"{label}: non-GET request")
+                        ac.check(item["kind"] in ("version", "inventory", "inspect", "stats"),
+                                 f"{label}: unexpected target {item['target']!r}")
+                else:
+                    ac.check(not res.timed_out, f"{label}: config read blocked ({res.elapsed_ms:.0f} ms)")
+                    ac.check(res.elapsed_ms < 2000.0, f"{label}: fail-closed resolution took {res.elapsed_ms:.0f} ms")
+                    _assert_native_unavailable(res, label, markers + payload_markers)
+                    ac.check(fx_reqs == [], f"{label}: fail-closed config contacted fixture socket: {fx_reqs}")
+                    ac.check(not decoy_reqs, f"{label}: fail-closed config contacted default decoy: {decoy_reqs}")
+                ac.check(not fx.docker_calls(), f"{label}: invoked docker CLI trap")
+                cases.append({
+                    "case": label,
+                    "ok": expect_ok,
+                    "elapsed_ms": round(res.elapsed_ms, 1),
+                    "fixture_requests": len(fx_reqs),
+                    "default_requests": len(decoy_reqs),
+                })
+                return res, fx_reqs, decoy_reqs
+
+            # Regular client config at DOCKER_CONFIG and HOME fails closed without reading secrets.
+            cfg_regular = cases_dir / "regular-config"
+            cfg_regular.mkdir()
+            (cfg_regular / "config.json").write_text(
+                json.dumps({"auths": {"example.invalid": {"auth": cfg_secret}}, "currentContext": "prod"}),
+                encoding="utf-8",
+            )
+            run_case(
+                "docker-config-regular",
+                {"DOCKER_HOST": None, "DOCKER_CONTEXT": None,
+                 "DOCKER_CONFIG": str(cfg_regular), "HOME": str(fx.home)},
+                mount_fixture=True, expect_ok=False,
+            )
+            home_cfg = cases_dir / "home-config"
+            (home_cfg / ".docker").mkdir(parents=True)
+            (home_cfg / ".docker" / "config.json").write_text(
+                json.dumps({"credsStore": cfg_secret}), encoding="utf-8"
+            )
+            run_case(
+                "home-docker-config-regular",
+                {"DOCKER_HOST": None, "DOCKER_CONTEXT": None,
+                 "DOCKER_CONFIG": None, "HOME": str(home_cfg)},
+                mount_fixture=True, expect_ok=False,
+            )
+
+            # FIFO client config must never be opened/read or block resolution.
+            cfg_fifo = cases_dir / "fifo-config"
+            cfg_fifo.mkdir()
+            fifo_path = ndf.write_fifo(cfg_fifo / "config.json")
+            res_fifo, _, _ = run_case(
+                "docker-config-fifo",
+                {"DOCKER_HOST": None, "DOCKER_CONTEXT": None,
+                 "DOCKER_CONFIG": str(cfg_fifo), "HOME": str(fx.home)},
+                mount_fixture=True, expect_ok=False,
+            )
+            ac.check(fifo_path.exists(), "FIFO config was removed")
+            res_fifo_elapsed = res_fifo.elapsed_ms
+
+            # Symlink to an existing secret config and dangling symlink both fail closed.
+            symlink_target = cases_dir / "secret-target.json"
+            symlink_target.write_text(json.dumps({"auth": cfg_secret}), encoding="utf-8")
+            cfg_symlink = cases_dir / "symlink-config"
+            cfg_symlink.mkdir()
+            (cfg_symlink / "config.json").symlink_to(symlink_target)
+            run_case(
+                "docker-config-symlink",
+                {"DOCKER_HOST": None, "DOCKER_CONTEXT": None,
+                 "DOCKER_CONFIG": str(cfg_symlink), "HOME": str(fx.home)},
+                mount_fixture=True, expect_ok=False,
+            )
+            cfg_dangling = cases_dir / "dangling-symlink-config"
+            cfg_dangling.mkdir()
+            dangling_target = cases_dir / "does-not-exist.json"
+            (cfg_dangling / "config.json").symlink_to(dangling_target)
+            run_case(
+                "docker-config-dangling-symlink",
+                {"DOCKER_HOST": None, "DOCKER_CONTEXT": None,
+                 "DOCKER_CONFIG": str(cfg_dangling), "HOME": str(fx.home)},
+                mount_fixture=True, expect_ok=False,
+            )
+            cfg_dir_entry = cases_dir / "dir-config"
+            (cfg_dir_entry / "config.json").mkdir(parents=True)
+            run_case(
+                "docker-config-directory",
+                {"DOCKER_HOST": None, "DOCKER_CONTEXT": None,
+                 "DOCKER_CONFIG": str(cfg_dir_entry), "HOME": str(fx.home)},
+                mount_fixture=True, expect_ok=False,
+            )
+
+            # Explicit default bypasses even a FIFO config and uses /var/run/docker.sock.
+            run_case(
+                "context-default-bypasses-fifo",
+                {"DOCKER_HOST": None, "DOCKER_CONTEXT": "default",
+                 "DOCKER_CONFIG": str(cfg_fifo), "HOME": str(fx.home)},
+                mount_fixture=True, expect_ok=True,
+            )
+
+            # Provably absent client config accepts the implicit default local socket.
+            cfg_absent = cases_dir / "absent-config-dir"
+            run_case(
+                "implicit-default-config-absent",
+                {"DOCKER_HOST": None, "DOCKER_CONTEXT": None,
+                 "DOCKER_CONFIG": str(cfg_absent), "HOME": str(fx.home)},
+                mount_fixture=True, expect_ok=True,
+            )
+            # No locatable config path is ambiguous and must fail closed.
+            run_case(
+                "implicit-default-no-config-path",
+                {"DOCKER_HOST": None, "DOCKER_CONTEXT": None,
+                 "DOCKER_CONFIG": "", "HOME": ""},
+                mount_fixture=True, expect_ok=False,
+            )
+
+            # Explicit DOCKER_HOST wins over config FIFO and named context and never touches default.
+            run_case(
+                "explicit-host-overrides-fifo-and-context",
+                {"DOCKER_HOST": f"unix://{fx.socket_path}", "DOCKER_CONTEXT": ctx_secret,
+                 "DOCKER_CONFIG": str(cfg_fifo), "HOME": str(fx.home)},
+                mount_fixture=False, expect_ok=True,
+            )
+
+            # Effective bloodstat config docker=off skips Docker discovery despite overrides.
+            fx.write_config('[collectors]\ndocker = "off"\n', "xdg")
+            fx.clear_logs(); decoy.clear_events()
+            res_off = _run_native_wrapped(
+                ctx, fx, ["docker", "--json"],
+                env_extra={"DOCKER_HOST": f"unix://{fx.socket_path}", "DOCKER_CONTEXT": ctx_secret,
+                           "DOCKER_CONFIG": str(cfg_fifo)},
+                default_socket=decoy.socket_path,
+            )
+            outputs.extend([res_off.stdout, res_off.stderr])
+            ac.check(not res_off.timed_out and res_off.returncode == 0, f"config off failed: {res_off.stderr!r}")
+            off_rec = parse_single_record(res_off, "N1 config-off")
+            ac.check(off_rec["sources"]["docker"]["status"] == "disabled",
+                     f"config docker=off not honored: {off_rec['sources']['docker']}")
+            ac.check(fx.socket_requests() == [] and decoy.connection_count() == 0 and not fx.docker_calls(),
+                     "config docker=off contacted Docker or blocked on FIFO config")
+            cases.append({"case": "config-docker-off", "elapsed_ms": round(res_off.elapsed_ms, 1)})
+
+            for blob in outputs:
+                ac.assert_no_markers(blob, markers + payload_markers, "N1 config matrix output")
+            return (
+                "N1 client config file/FIFO/symlink/dangling/dir fail closed without contact or blocking; "
+                "explicit default, absent-config implicit default, host precedence and config off use exact endpoints",
+                {"cases": cases, "fifo_elapsed_ms": round(res_fifo_elapsed, 1)},
+            )
+        finally:
+            try:
+                decoy.close()
+            except Exception:
+                pass
+
+
+def _read_json_lines_until(
+    proc: subprocess.Popen,
+    predicate: Callable[[dict[str, Any]], bool],
+    *,
+    timeout: float,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    assert proc.stdout is not None
+    fd = proc.stdout.fileno()
+    os.set_blocking(fd, False)
+    buffer = b""
+    records: list[dict[str, Any]] = []
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        ready, _, _ = select.select([fd], [], [], 0.1)
+        if not ready:
+            if proc.poll() is not None:
+                break
+            continue
+        try:
+            chunk = os.read(fd, 65536)
+        except BlockingIOError:
+            continue
+        except OSError:
+            break
+        if not chunk:
+            break
+        buffer += chunk
+        while b"\n" in buffer:
+            line, buffer = buffer.split(b"\n", 1)
+            if not line.strip():
+                continue
+            rec = ac.parse_json_strict(line)
+            records.append(rec)
+            if predicate(rec):
+                return records, rec
+    raise AssertionError(
+        f"timed out waiting for matching watch JSON record after {timeout:.1f}s; "
+        f"lines={len(records)} last={records[-1] if records else None!r}"
+    )
+
+
+def check_native_n3_parity(ctx: CliContext) -> tuple[str, dict[str, Any]]:
+    with ctx.fixture() as fx:
+        fx.set_docker_data(ps=ndf.N3_PS, stats=ndf.N3_STATS, inspect=ndf.N3_INSPECT)
+        proc = start_candidate(ctx, fx, ["--watch", "--json", "--refresh", "500ms"])
+        try:
+            def ready(rec: dict[str, Any]) -> bool:
+                docker = rec.get("docker", {})
+                containers = {item["name"]: item for item in docker.get("containers", [])}
+                if set(containers) != set(ndf.N3_EXPECTED):
+                    return False
+                alpha = containers["prod-alpha-0001"]
+                stopped = containers["prod-alpha-0003"]
+                return bool(
+                    alpha.get("inspect_observed_at")
+                    and alpha.get("stats_observed_at")
+                    and alpha.get("cpu_percent") is not None
+                    and stopped.get("inspect_observed_at")
+                    and stopped.get("stats_observed_at") is None
+                )
+
+            records, record = _read_json_lines_until(proc, ready, timeout=24.0)
+        finally:
+            code, stderr = stop_group(proc, signal.SIGINT, timeout=2.5)
+        ac.check(code is not None, "native N3 watch did not stop on SIGINT")
+        ac.check(b"Traceback" not in stderr, f"native N3 watch crashed: {stderr!r}")
+        for index, item in enumerate(records):
+            ac.validate_schema_or_raise(item)
+            ac.assert_source_invariants(item)
+            ac.assert_diagnostic_order(item)
+        containers = {item["name"]: item for item in record["docker"]["containers"]}
+        ac.check(set(containers) == set(ndf.N3_EXPECTED), f"N3 container identities: {sorted(containers)}")
+        sampled_at = datetime.fromisoformat(record["sampled_at"].replace("Z", "+00:00"))
+
+        def age(ts: Optional[str], label: str) -> Optional[float]:
+            if ts is None:
+                return None
+            parsed = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+            value = (sampled_at - parsed).total_seconds()
+            ac.check(value >= -0.01, f"{label}: observed timestamp is in the future by {value}s")
+            ac.check(value <= 30.0, f"{label}: observed age {value}s exceeds bounded test window")
+            return value
+
+        ages: dict[str, dict[str, Optional[float]]] = {}
+        for name, expected in ndf.N3_EXPECTED.items():
+            row = containers[name]
+            ac.check(row["resource_id"] == f"container:{name}", f"{name}: resource_id {row['resource_id']!r}")
+            ac.check(row["id"] == ndf.full_id(expected["raw_id"]), f"{name}: id {row['id']!r}")
+            ac.check(row["status"] == expected["status"], f"{name}: status {row['status']!r}")
+            ac.check(row["state"] == expected["state"], f"{name}: state {row['state']!r}")
+            ac.check(row["health"] == expected["health"], f"{name}: health {row['health']!r}")
+            ac.check(row["restart_count"] == expected["restart_count"], f"{name}: restarts {row['restart_count']!r}")
+            if expected["cpu_percent"] is None:
+                ac.check(row["cpu_percent"] is None and row["memory_usage_bytes"] is None
+                         and row["memory_limit_bytes"] is None,
+                         f"{name}: stopped container fabricated stats {row!r}")
+                ac.check(row["stats_observed_at"] is None, f"{name}: stopped container has stats timestamp")
+            else:
+                ac.check(row["cpu_percent"] is not None
+                         and abs(float(row["cpu_percent"]) - expected["cpu_percent"]) <= 0.02,
+                         f"{name}: cpu {row['cpu_percent']!r} != {expected['cpu_percent']}")
+                ac.check(row["memory_usage_bytes"] == expected["memory_usage_bytes"],
+                         f"{name}: memory usage {row['memory_usage_bytes']!r}")
+                ac.check(row["memory_limit_bytes"] == expected["memory_limit_bytes"],
+                         f"{name}: memory limit {row['memory_limit_bytes']!r}")
+                ac.check(row["stats_observed_at"] is not None, f"{name}: missing stats timestamp")
+            ac.check(row["inspect_observed_at"] is not None, f"{name}: missing inspect timestamp")
+            ac.check(row["captured_at"] is not None, f"{name}: missing inventory timestamp")
+            ages[name] = {
+                "captured": age(row["captured_at"], f"{name} captured_at"),
+                "stats": age(row["stats_observed_at"], f"{name} stats_observed_at"),
+                "inspect": age(row["inspect_observed_at"], f"{name} inspect_observed_at"),
+            }
+            if expected["cpu_percent"] is not None:
+                ac.check(ages[name]["stats"] is not None and ages[name]["inspect"] is not None,
+                         f"{name}: running row missing stats/inspect age")
+                stats_dt = datetime.fromisoformat(row["stats_observed_at"].replace("Z", "+00:00"))
+                captured_dt = datetime.fromisoformat(row["captured_at"].replace("Z", "+00:00"))
+                inspect_dt = datetime.fromisoformat(row["inspect_observed_at"].replace("Z", "+00:00"))
+                ac.check(stats_dt <= captured_dt <= inspect_dt <= sampled_at,
+                         f"{name}: observed timestamps not ordered stats<=inventory<=inspect: "
+                         f"{row['stats_observed_at']} {row['captured_at']} {row['inspect_observed_at']}")
+
+        reqs = fx.socket_requests()
+        targets = [item["target"] for item in reqs]
+        ac.check(sum(1 for item in reqs if item["kind"] == "version") == 1,
+                 f"N3 watch negotiated more than once: {targets}")
+        ac.check(all(item["method"] == "GET" for item in reqs), f"non-GET request in N3: {reqs!r}")
+        ac.check(all(item["kind"] != "unknown" for item in reqs), f"unexpected target in N3: {targets}")
+        ac.check("/v1.56/containers/json?all=1" in targets, f"versioned inventory missing: {targets}")
+        for name in ("prod-alpha-0001", "prod-alpha-0002"):
+            cid = ndf.full_id(ndf.N3_EXPECTED[name]["raw_id"])
+            ac.check(
+                f"/v1.56/containers/{cid}/stats?stream=false&one-shot=true" in targets,
+                f"{name}: exact stats target missing: {targets}",
+            )
+            ac.check(f"/v1.56/containers/{cid}/json" in targets, f"{name}: inspect target missing")
+        stopped_cid = ndf.full_id(ndf.N3_EXPECTED["prod-alpha-0003"]["raw_id"])
+        ac.check(f"/v1.56/containers/{stopped_cid}/json" in targets, "stopped inspect target missing")
+        ac.check(not any(f"/containers/{stopped_cid}/stats" in target for target in targets),
+                 f"stopped container received a stats request: {targets}")
+        ac.check(not fx.docker_calls(), "native N3 watch invoked docker CLI trap")
+        ac.check(fx.native_server.max_active_connections() <= 1,
+                 f"N3 watch overlapped {fx.native_server.max_active_connections()} socket requests")
+        payload_markers = [ndf.SOCKET_LABEL_MARKER, ndf.SOCKET_PAYLOAD_MARKER,
+                           ndf.SOCKET_ENV_MARKER, ndf.SOCKET_ARG_MARKER]
+        ac.assert_no_markers(json.dumps(record, sort_keys=True), payload_markers, "N3 JSON payload")
+        ac.assert_no_markers(stderr, payload_markers, "N3 watch stderr")
+
+        # Plain output from the same deterministic fixture agrees on identity/status.
+        plain = run_candidate(ctx, fx, ["--once"], timeout=6.0)
+        ac.check(not plain.timed_out and plain.returncode == 0, f"N3 plain --once failed: {plain.stderr!r}")
+        ac.assert_machine_clean(plain.stdout, "N3 plain --once")
+        ac.assert_no_markers(plain.stdout, payload_markers, "N3 plain payload")
+        plain_text = plain.stdout.decode("utf-8", "replace")
+        ac.check("Docker: 3 container(s)" in plain_text, f"N3 plain Docker count missing: {plain_text!r}")
+        for name, expected in ndf.N3_EXPECTED.items():
+            ac.check(f"  {name}  {expected['status']}" in plain_text,
+                     f"N3 plain row mismatch for {name}: {plain_text!r}")
+            ac.check(containers[name]["status"] == expected["status"],
+                     f"N3 JSON/plain status mismatch for {name}")
+        return (
+            "N3 watch JSON, plain snapshot and versioned socket requests agree on identity, "
+            "fields, health/restarts, second-sample values and observed ages without stopped stats",
+            {
+                "lines": len(records),
+                "containers": sorted(containers),
+                "ages": ages,
+                "requests": len(reqs),
+            },
+        )
+
+
+NATIVE_CHECKS = [
+    ("N1.endpoint-matrix", "native N1 endpoint precedence/rejection/off/empty/host-output matrix", check_native_n1_endpoint_matrix),
+    ("N1.config-matrix", "native N1 config file/FIFO/symlink/dangling/default matrix", check_native_n1_config_matrix),
+    ("N3.parity", "native N3 deterministic JSON/plain parity, timestamps and stopped-row stats", check_native_n3_parity),
+]
+
+
 CHECKS = [
     ("C1.help", "help lists modes, commands and sources without collection", check_help),
     ("C1.plain", "non-TTY bare and --once produce one plain snapshot", check_plain_modes),
@@ -881,6 +1595,10 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--candidate", help="candidate executable (default: ./bloodstat or $BLOODSTAT_CANDIDATE)")
     parser.add_argument("--report-json", help="write machine-readable evidence JSON")
     parser.add_argument("--self-check", action="store_true", help="verify harness helpers with temporary fixtures only")
+    parser.add_argument(
+        "--native-docker", "--native-socket", dest="native_docker", action="store_true",
+        help="drive the native socket collector against a recording synthetic Unix socket fixture",
+    )
     args = parser.parse_args(argv)
 
     if args.self_check:
@@ -888,10 +1606,11 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     candidate = ac.resolve_candidate(args.candidate)
     suite = ac.CheckSuite("acceptance_cli v0.1.0-22", candidate)
-    print(f"candidate: {candidate} ({candidate.stat().st_size} bytes)")
+    print(f"candidate: {candidate} ({candidate.stat().st_size} bytes, transport={'native-socket' if args.native_docker else 'legacy-cli'})")
     with tempfile.TemporaryDirectory(prefix="bloodstat-accept-cli-") as tmp:
-        ctx = CliContext(candidate=candidate, repo=ac.REPO, tmp_root=Path(tmp))
-        for check_id, name, func in CHECKS:
+        ctx = CliContext(candidate=candidate, repo=ac.REPO, tmp_root=Path(tmp), native_docker=args.native_docker)
+        selected = CHECKS + (NATIVE_CHECKS if ctx.native_docker else [])
+        for check_id, name, func in selected:
             suite.run(check_id, name, lambda f=func: f(ctx))
     report = suite.report(extra={
         "scope": "CLI/JSON/config/privacy acceptance; PTY/performance evidence lives in other harness scripts",

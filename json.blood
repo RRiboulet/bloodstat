@@ -753,13 +753,18 @@ priv fn json_sources(
     } else {
         .None
     }
+    // Docker's scheduler cadence is fixed at 5s, independent of display refresh.
+    // The scheduler marks a sample stale at age >= cadence * multiplier (10s);
+    // json_source marks overdue only when age > max_age_ns (strict >), so the
+    // last fresh age is 10s - 1ns to match scheduler/PTY freshness exactly.
+    let docker_last_fresh_ns = SCHED_CADENCE_DOCKER_NS * SCHED_STALE_MULTIPLIER - 1
     let docker: Option<JsonSource> = if all_sources || command == .Docker {
         .Some(json_source(
             live.snapshot.docker.status,
             live.snapshot.docker.captured_ns,
             frame_ns,
             sampled_at_ns,
-            max_age_ns,
+            docker_last_fresh_ns,
             .None
         ))
     } else {
@@ -790,6 +795,8 @@ pub fn json_record(
     sampled_at_ns: i64,
     config: Config
 ) -> str {
+    // Non-Docker sources keep the display-refresh freshness cutoff; Docker
+    // uses its fixed scheduler cadence in json_sources.
     let max_age_ns = config.refresh_ns.to_u64() * 2
     let frame_ns = live.snapshot.captured_ns
     let scope_limit: Option<u64> = if command == .Processes { limit } else { .None }
@@ -1240,6 +1247,107 @@ test "json partial and stale records use nulls, retain age and mark freshness" {
     let .Some(storage_source) = decoded.sources.storage_mounts else { assert false }
     assert storage_source.reason == .Some("df_unavailable")
     assert decoded.coverage[0].status == "unavailable" && !decoded.coverage[0].fresh
+}
+
+test "json Docker freshness follows fixed 5s cadence across refresh values" {
+    let at = 1_700_000_000_000_000_000
+    let cfg = default_config()
+    let live = json_test_full_live()
+
+    // 4.5s and 5s are fresh: the old refresh*2 cutoff (4s) falsely marked them
+    // sample_overdue even though Docker samples every 5s.
+    live.snapshot.docker.captured_ns = .Some(5_500_000_000)
+    let at_45: JsonEnvelope = std.json.decode<JsonEnvelope>(json_record(live, .Monitor, .None, at, cfg))?
+    let .Some(d45) = at_45.sources.docker else { assert false }
+    assert d45.status == "ok" && d45.fresh && d45.reason.is_none()
+    assert d45.age_seconds == .Some(4.5)
+    assert d45.last_success.is_some()
+
+    live.snapshot.docker.captured_ns = .Some(5_000_000_000)
+    let at_5: JsonEnvelope = std.json.decode<JsonEnvelope>(json_record(live, .Monitor, .None, at, cfg))?
+    let .Some(d5) = at_5.sources.docker else { assert false }
+    assert d5.status == "ok" && d5.fresh && d5.reason.is_none()
+    assert d5.age_seconds == .Some(5.0)
+    let .Some(container5) = at_5.docker else { assert false }
+    assert container5.containers[0].captured_at == .Some("2023-11-14T22:13:20Z")
+    assert container5.containers[0].stats_observed_at == .Some("2023-11-14T22:13:19Z")
+    assert container5.containers[0].inspect_observed_at == .Some("2023-11-14T22:13:20Z")
+
+    // Last fresh nanosecond is 9_999_999_999; exactly 10s is stale to match
+    // scheduler age_ns >= stale_after.
+    live.snapshot.docker.captured_ns = .Some(1)
+    let edge: JsonEnvelope = std.json.decode<JsonEnvelope>(json_record(live, .Monitor, .None, at, cfg))?
+    let .Some(edge_d) = edge.sources.docker else { assert false }
+    assert edge_d.status == "ok" && edge_d.fresh && edge_d.reason.is_none()
+    let .Some(edge_age) = edge_d.age_seconds else { assert false }
+    assert edge_age > 9.999 && edge_age < 10.0
+
+    live.snapshot.docker.captured_ns = .Some(0)
+    let at_10: JsonEnvelope = std.json.decode<JsonEnvelope>(json_record(live, .Monitor, .None, at, cfg))?
+    let .Some(d10) = at_10.sources.docker else { assert false }
+    assert d10.status == "stale" && !d10.fresh && d10.reason == .Some("sample_overdue")
+    assert d10.age_seconds == .Some(10.0)
+    assert d10.last_success.is_some()
+
+    // Refresh variation must not move Docker freshness: fast display refresh
+    // still keeps a 5s sample fresh, slow display refresh still marks 10s stale.
+    let fast_cfg = default_config()
+    fast_cfg.refresh_ns = 1_000_000_000
+    let slow_cfg = default_config()
+    slow_cfg.refresh_ns = 10_000_000_000
+    live.snapshot.docker.captured_ns = .Some(5_000_000_000)
+    let fast5: JsonEnvelope = std.json.decode<JsonEnvelope>(json_record(live, .Monitor, .None, at, fast_cfg))?
+    let .Some(fast5_d) = fast5.sources.docker else { assert false }
+    assert fast5_d.status == "ok" && fast5_d.fresh && fast5_d.reason.is_none()
+    assert fast5_d.age_seconds == .Some(5.0)
+    live.snapshot.docker.captured_ns = .Some(0)
+    let slow10: JsonEnvelope = std.json.decode<JsonEnvelope>(json_record(live, .Monitor, .None, at, slow_cfg))?
+    let .Some(slow10_d) = slow10.sources.docker else { assert false }
+    assert slow10_d.status == "stale" && !slow10_d.fresh
+    assert slow10_d.reason == .Some("sample_overdue")
+    assert slow10_d.age_seconds == .Some(10.0)
+
+    // The change is Docker-only: another source keeps the refresh*2 cutoff.
+    live.processes.captured_ns = .Some(5_000_000_000)
+    let fast_proc: JsonEnvelope = std.json.decode<JsonEnvelope>(json_record(live, .Monitor, .None, at, fast_cfg))?
+    let .Some(proc_src) = fast_proc.sources.processes else { assert false }
+    assert proc_src.status == "stale" && !proc_src.fresh
+    assert proc_src.reason == .Some("sample_overdue")
+    assert proc_src.age_seconds == .Some(5.0)
+}
+
+test "json Docker freshness preserves failures, missing and disabled states" {
+    let at = 1_700_000_000_000_000_000
+    let cfg = default_config()
+    let live = json_test_full_live()
+
+    // Explicit failure status remains stale with age and a safe reason.
+    live.snapshot.docker.status = .Stale
+    live.snapshot.docker.captured_ns = .Some(9_000_000_000)
+    let failed: JsonEnvelope = std.json.decode<JsonEnvelope>(json_record(live, .Monitor, .None, at, cfg))?
+    let .Some(failed_d) = failed.sources.docker else { assert false }
+    assert failed_d.status == "stale" && !failed_d.fresh
+    assert failed_d.reason == .Some("source_stale")
+    assert failed_d.age_seconds == .Some(1.0)
+    assert failed_d.last_success.is_some()
+
+    // Absent capture with an ok status is unavailable, not fresh or aged.
+    live.snapshot.docker.status = .Ok
+    live.snapshot.docker.captured_ns = .None
+    let missing: JsonEnvelope = std.json.decode<JsonEnvelope>(json_record(live, .Monitor, .None, at, cfg))?
+    let .Some(missing_d) = missing.sources.docker else { assert false }
+    assert missing_d.status == "unavailable" && !missing_d.fresh
+    assert missing_d.reason == .Some("source_unavailable")
+    assert missing_d.last_success.is_none() && missing_d.age_seconds.is_none()
+
+    // Disabled clears timestamps and age even if a stale capture is supplied.
+    live.snapshot.docker.status = .Disabled
+    live.snapshot.docker.captured_ns = .Some(9_000_000_000)
+    let disabled: JsonEnvelope = std.json.decode<JsonEnvelope>(json_record(live, .Monitor, .None, at, cfg))?
+    let .Some(disabled_d) = disabled.sources.docker else { assert false }
+    assert disabled_d.status == "disabled" && !disabled_d.fresh
+    assert disabled_d.reason == .Some("disabled")
+    assert disabled_d.last_success.is_none() && disabled_d.age_seconds.is_none()
 }
 
 test "json line and watch records are independent NDJSON lines without ANSI" {

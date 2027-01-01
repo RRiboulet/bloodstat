@@ -29,6 +29,7 @@ if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
 import acceptance_common as ac  # noqa: E402
+import native_docker_fixture as ndf  # noqa: E402
 
 
 @dataclasses.dataclass
@@ -36,15 +37,28 @@ class PtyContext:
     candidate: Path
     repo: Path
     tmp_root: Path | None = None
+    native_docker: bool = False
 
     @contextlib.contextmanager
     def fixture(self, **kwargs: Any) -> Iterator[ac.Fixture]:
+        kwargs.setdefault("native_docker", self.native_docker)
         with tempfile.TemporaryDirectory(prefix="bloodstat-accept-pty-", dir=self.tmp_root) as tmp:
             fixture = ac.make_fixture(Path(tmp), **kwargs)
             try:
                 yield fixture
             finally:
-                fixture.kill_stub_pids()
+                fixture.close()
+
+
+def _merge_env(base: dict[str, str], extra: Optional[dict[str, Optional[str]]]) -> dict[str, str]:
+    env = base.copy()
+    if extra:
+        for key, value in extra.items():
+            if value is None:
+                env.pop(key, None)
+            else:
+                env[key] = value
+    return env
 
 
 def start_session(
@@ -55,12 +69,10 @@ def start_session(
     rows: int = 24,
     args: Optional[list[str]] = None,
     term: str = "xterm-256color",
-    env_extra: Optional[dict[str, str]] = None,
+    env_extra: Optional[dict[str, Optional[str]]] = None,
     stdin_redirected: bool = False,
 ) -> ac.PtySession:
-    env = fixture.env.copy()
-    if env_extra:
-        env.update(env_extra)
+    env = _merge_env(fixture.env, env_extra)
     argv = [str(ctx.candidate), "--refresh", "250ms", *(args or [])]
     return ac.PtySession(
         argv,
@@ -174,6 +186,16 @@ def send_and_wait(
 def host_lines_fingerprint(screen: ac.VirtualScreen) -> str:
     lines = screen.lines()
     picked = [line for line in lines if any(token in line for token in ("Host", "CPU", "Mem", "Memory", "RAM", "Disk", "Load"))]
+    return "\n".join(picked)
+
+
+def docker_source_text(screen: ac.VirtualScreen) -> str:
+    """Return only Docker source rows, excluding warnings that mention Docker."""
+    picked: list[str] = []
+    for line in screen.lines():
+        stripped = line.strip()
+        if re.match(r"^(?:>\s*)?Docker\b", stripped):
+            picked.append(stripped)
     return "\n".join(picked)
 
 
@@ -652,6 +674,28 @@ def selected_container_name(screen: ac.VirtualScreen) -> Optional[str]:
     return None
 
 
+PHONE_PROCESS_ROW_RE = re.compile(r"PID (\d+) · user")
+
+
+def phone_process_pids(screen: ac.VirtualScreen) -> list[str]:
+    return PHONE_PROCESS_ROW_RE.findall(screen.text())
+
+
+def phone_process_page_complete(
+    screen: ac.VirtualScreen, range_text: str, rows: int = 6
+) -> bool:
+    text = screen.text()
+    return (
+        range_text in text
+        and len(PHONE_PROCESS_ROW_RE.findall(text)) == rows
+        and "q quit" in footer_line(screen)
+    )
+
+
+def phone_docker_page_names(screen: ac.VirtualScreen) -> list[str]:
+    return sorted(set(re.findall(r"page-ctr-\d{2}", screen.text())))
+
+
 def assert_phone_bounds(screen: ac.VirtualScreen, label: str) -> int:
     lines = screen.lines()
     ac.check(len(lines) == 26, f"{label}: expected 26 visible rows at 48x26, got {len(lines)}")
@@ -802,19 +846,22 @@ def check_phone_paging(ctx: PtyContext) -> tuple[str, dict[str, Any]]:
                 session.wait_until(lambda s: probe_comm[:9] in s.text(), timeout=2.0,
                                    desc="phone paging typed probe filter")
                 send_and_wait(session, b"\r",
-                              lambda s: "Enter accept" not in footer_line(s) and "rows 1-6 of 9" in s.text(),
+                              lambda s: "Enter accept" not in footer_line(s)
+                              and phone_process_page_complete(s, "rows 1-6 of 9"),
                               timeout=3.0, desc="phone paging filtered long process list")
-                before_pids = re.findall(r"PID (\d+) · user", session.screen.text())
+                before_pids = phone_process_pids(session.screen)
                 ac.check(len(before_pids) == 6,
                          f"phone Processes first page should show 6 rows, got {before_pids!r}")
                 send_and_wait(session, b"g",
-                              lambda s: selected_process_pid(s) is not None,
+                              lambda s: phone_process_page_complete(s, "rows 1-6 of 9")
+                              and selected_process_pid(s) is not None,
                               desc="phone paging select first process")
                 first_selected = selected_process_pid(session.screen)
                 session.write(b"\x1b[6~")
-                session.wait_until(lambda s: "rows 2-7 of 9" in s.text(), timeout=3.0,
+                session.wait_until(lambda s: phone_process_page_complete(s, "rows 2-7 of 9"),
+                                   timeout=3.0,
                                    desc="phone process PageDown advances one compact page")
-                after_pids = re.findall(r"PID (\d+) · user", session.screen.text())
+                after_pids = phone_process_pids(session.screen)
                 ac.check(len(after_pids) == 6,
                          f"phone Processes PageDown should show 6 rows, got {after_pids!r}")
                 new_pids = [pid for pid in after_pids if pid not in set(before_pids)]
@@ -825,7 +872,8 @@ def check_phone_paging(ctx: PtyContext) -> tuple[str, dict[str, Any]]:
                          f"phone process PageDown lost selected identity: selected={paged_selected!r} rows={after_pids!r}")
                 send_and_wait(session, b"\r",
                               lambda s: f"Process {paged_selected} " in s.text()
-                              and f"Identity  PID {paged_selected}" in s.text(),
+                              and f"Identity  PID {paged_selected}" in s.text()
+                              and "Esc back" in footer_line(s),
                               desc="phone process inspect opens selected identity")
                 assert_phone_bounds(session.screen, "process inspect")
                 inspect_footer = footer_line(session.screen)
@@ -834,41 +882,52 @@ def check_phone_paging(ctx: PtyContext) -> tuple[str, dict[str, Any]]:
                 ac.check("rows 2-7 of 9" not in session.screen.text(),
                          "process inspect retained list rows instead of full-screen detail")
                 send_and_wait(session, b"\x1b",
-                              lambda s: "rows 2-7 of 9" in s.text()
+                              lambda s: phone_process_page_complete(s, "rows 2-7 of 9")
                               and selected_process_pid(s) == paged_selected,
                               desc="Esc returns from process inspect with selected identity")
                 session.write(b"\x1b[5~")
-                session.wait_until(lambda s: "rows 1-6 of 9" in s.text(), timeout=3.0,
+                session.wait_until(lambda s: phone_process_page_complete(s, "rows 1-6 of 9"),
+                                   timeout=3.0,
                                    desc="phone process PageUp returns one compact page")
-                back_pids = re.findall(r"PID (\d+) · user", session.screen.text())
+                back_pids = phone_process_pids(session.screen)
                 ac.check(back_pids == before_pids,
                          f"phone process PageUp did not restore first page: {back_pids!r}")
                 ac.check(selected_process_pid(session.screen) == before_pids[0],
                          f"phone process PageUp did not keep first-row selection: {selected_process_pid(session.screen)!r}")
 
+                expected_first = [f"page-ctr-{i:02d}" for i in range(6)]
+                expected_second = [f"page-ctr-{i:02d}" for i in range(1, 7)]
                 send_and_wait(session, b"3", lambda s: header_has(s, "Docker"),
                               desc="phone paging Docker view")
                 session.wait_until(lambda s: "Containers (14/14)" in s.text(), timeout=10.0,
                                    desc="phone paging long Docker list")
-                session.wait_until(lambda s: "page-ctr-00" in s.text() and "page-ctr-05" in s.text(),
-                                   timeout=3.0, desc="phone paging Docker first page")
+                session.wait_until(
+                    lambda s: phone_docker_page_names(s) == expected_first
+                    and footer_line(s) == PHONE_NORMAL_FOOTER,
+                    timeout=3.0, desc="phone paging Docker first page",
+                )
                 send_and_wait(session, b"j",
-                              lambda s: selected_container_name(s) == "page-ctr-00",
+                              lambda s: selected_container_name(s) == "page-ctr-00"
+                              and phone_docker_page_names(s) == expected_first
+                              and footer_line(s) == PHONE_NORMAL_FOOTER,
                               desc="phone paging select first container")
-                before_docker = sorted(set(re.findall(r"page-ctr-\d{2}", session.screen.text())))
-                expected_first = [f"page-ctr-{i:02d}" for i in range(6)]
+                before_docker = phone_docker_page_names(session.screen)
                 ac.check(before_docker == expected_first,
                          f"phone Docker first page should show {expected_first!r}, got {before_docker!r}")
                 session.write(b"\x1b[6~")
-                session.wait_until(lambda s: "page-ctr-06" in s.text()
-                                   and selected_container_name(s) == "page-ctr-06", timeout=3.0,
-                                   desc="phone Docker PageDown advances one compact page")
-                after_docker = sorted(set(re.findall(r"page-ctr-\d{2}", session.screen.text())))
-                expected_second = [f"page-ctr-{i:02d}" for i in range(1, 7)]
+                session.wait_until(
+                    lambda s: selected_container_name(s) == "page-ctr-06"
+                    and phone_docker_page_names(s) == expected_second
+                    and footer_line(s) == PHONE_NORMAL_FOOTER,
+                    timeout=3.0,
+                    desc="phone Docker PageDown advances one compact page",
+                )
+                after_docker = phone_docker_page_names(session.screen)
                 ac.check(after_docker == expected_second,
                          f"phone Docker PageDown skipped entries: got {after_docker!r}")
                 send_and_wait(session, b"\r",
-                              lambda s: "Container page-ctr-06" in s.text(),
+                              lambda s: "Container page-ctr-06" in s.text()
+                              and "Esc back" in footer_line(s),
                               desc="phone Docker inspect opens selected container")
                 assert_phone_bounds(session.screen, "docker inspect")
                 docker_inspect_text = session.screen.text()
@@ -880,12 +939,18 @@ def check_phone_paging(ctx: PtyContext) -> tuple[str, dict[str, Any]]:
                          "container inspect retained list instead of full-screen detail")
                 send_and_wait(session, b"\x1b",
                               lambda s: "Containers (14/14)" in s.text()
-                              and selected_container_name(s) == "page-ctr-06",
+                              and selected_container_name(s) == "page-ctr-06"
+                              and phone_docker_page_names(s) == expected_second
+                              and footer_line(s) == PHONE_NORMAL_FOOTER,
                               desc="Esc returns from Docker inspect with selected identity")
                 session.write(b"\x1b[5~")
-                session.wait_until(lambda s: "page-ctr-00" in s.text() and "page-ctr-06" not in s.text(),
-                                   timeout=3.0, desc="phone Docker PageUp returns one compact page")
-                back_docker = sorted(set(re.findall(r"page-ctr-\d{2}", session.screen.text())))
+                session.wait_until(
+                    lambda s: selected_container_name(s) == "page-ctr-00"
+                    and phone_docker_page_names(s) == expected_first
+                    and footer_line(s) == PHONE_NORMAL_FOOTER,
+                    timeout=3.0, desc="phone Docker PageUp returns one compact page",
+                )
+                back_docker = phone_docker_page_names(session.screen)
                 ac.check(back_docker == expected_first,
                          f"phone Docker PageUp did not restore first page: {back_docker!r}")
                 ac.check(selected_container_name(session.screen) == "page-ctr-00",
@@ -1015,12 +1080,13 @@ def check_phone_breakpoints(ctx: PtyContext) -> tuple[str, dict[str, Any]]:
                 session.write(probe_comm[:9].encode())
                 session.wait_until(lambda s: probe_comm[:9] in s.text(), timeout=2.0,
                                    desc="breakpoint probe filter typed")
-                send_and_wait(session, b"\r", lambda s: "rows 1-6 of 9" in s.text(),
+                send_and_wait(session, b"\r",
+                              lambda s: phone_process_page_complete(s, "rows 1-6 of 9"),
                               timeout=3.0, desc="breakpoint filtered process list")
                 session.write(b"g")
                 session.pump(0.2)
                 session.write(b"\x1b[6~")
-                session.wait_until(lambda s: "rows 2-7 of 9" in s.text()
+                session.wait_until(lambda s: phone_process_page_complete(s, "rows 2-7 of 9")
                                    and selected_process_pid(s) is not None,
                                    timeout=3.0, desc="breakpoint process PageDown")
                 selected_pid = selected_process_pid(session.screen)
@@ -1165,10 +1231,52 @@ def check_phone_palettes(ctx: PtyContext) -> tuple[str, dict[str, Any]]:
 # ---------------------------------------------------------------------------
 
 
+def _wait_probe_process_ready(
+    proc: subprocess.Popen,
+    expected_comm: Optional[str],
+    timeout: float = 2.0,
+) -> str:
+    """Wait for a fixture child to be fully visible in /proc before sampling."""
+    deadline = time.monotonic() + timeout
+    last_comm = ""
+    comm = ""
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            raise AssertionError(
+                f"probe process {proc.pid} exited before it was ready (code {proc.returncode})"
+            )
+        try:
+            comm = Path(f"/proc/{proc.pid}/comm").read_text(encoding="utf-8").strip()
+            stat_text = Path(f"/proc/{proc.pid}/stat").read_text(
+                encoding="utf-8", errors="replace"
+            )
+            status_text = Path(f"/proc/{proc.pid}/status").read_text(
+                encoding="utf-8", errors="replace"
+            )
+        except OSError:
+            comm = ""
+            stat_text = ""
+            status_text = ""
+        if (
+            comm
+            and comm == last_comm
+            and (expected_comm is None or comm == expected_comm)
+            and stat_text
+            and "Uid:" in status_text
+        ):
+            return comm
+        last_comm = comm
+        time.sleep(0.01)
+    raise AssertionError(
+        f"probe process {proc.pid} did not become ready as {expected_comm!r} within {timeout:.1f}s"
+    )
+
+
 def spawn_probe_process(root: Path) -> tuple[subprocess.Popen, str]:
     name = "bsacprobe"
     source = Path("/bin/sleep")
     target = root / name
+    fallback = False
     if source.exists():
         try:
             target.write_bytes(source.read_bytes())
@@ -1180,6 +1288,7 @@ def spawn_probe_process(root: Path) -> tuple[subprocess.Popen, str]:
     else:
         proc = None  # type: ignore[assignment]
     if proc is None:
+        fallback = True
         script = root / name
         script.write_text(
             f"#!{sys.executable}\nimport time\ntime.sleep(30)\n", encoding="utf-8"
@@ -1187,16 +1296,7 @@ def spawn_probe_process(root: Path) -> tuple[subprocess.Popen, str]:
         script.chmod(0o755)
         proc = subprocess.Popen([str(script), "30"], stdin=subprocess.DEVNULL,
                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    deadline = time.monotonic() + 1.0
-    comm = name
-    while time.monotonic() < deadline:
-        try:
-            comm = Path(f"/proc/{proc.pid}/comm").read_text(encoding="utf-8").strip()
-            if comm:
-                break
-        except OSError:
-            pass
-        time.sleep(0.01)
+    comm = _wait_probe_process_ready(proc, None if fallback else name)
     return proc, comm
 
 
@@ -1204,16 +1304,7 @@ def spawn_existing_probe(root: Path) -> tuple[subprocess.Popen, str]:
     target = root / "bsacprobe"
     proc = subprocess.Popen([str(target), "30"], stdin=subprocess.DEVNULL,
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    deadline = time.monotonic() + 1.0
-    comm = "bsacprobe"
-    while time.monotonic() < deadline:
-        try:
-            comm = Path(f"/proc/{proc.pid}/comm").read_text(encoding="utf-8").strip()
-            if comm:
-                break
-        except OSError:
-            pass
-        time.sleep(0.01)
+    comm = _wait_probe_process_ready(proc, "bsacprobe")
     return proc, comm
 
 
@@ -1469,10 +1560,7 @@ def check_failure_drill(ctx: PtyContext) -> tuple[str, dict[str, Any]]:
             while time.monotonic() < deadline:
                 session.pump(0.1)
                 text = session.screen.text()
-                docker_text = "\n".join(
-                    line for line in text.splitlines()
-                    if "docker" in line.lower() or "container" in line.lower() or "prod-alpha" in line
-                )
+                docker_text = docker_source_text(session.screen)
                 if re.search(r"\bstale\b", docker_text, re.I):
                     stalled_ok = True
                 current_host = host_lines_fingerprint(session.screen)
@@ -1546,14 +1634,24 @@ def check_failure_drill(ctx: PtyContext) -> tuple[str, dict[str, Any]]:
 
 def wait_for_docker_command(fx: ac.Fixture, command: str, session: ac.PtySession, timeout: float = 10.0) -> None:
     deadline = time.monotonic() + timeout
+    expected_kind = {"ps": "inventory", "stats": "stats", "inspect": "inspect"}.get(command, command)
     while time.monotonic() < deadline:
         session.pump(0.05)
-        for call in fx.docker_calls():
-            argv = call.get("argv") or []
-            if argv and argv[0] == command:
-                return
+        if fx.native_docker:
+            for item in fx.socket_requests():
+                if item.get("kind") == expected_kind:
+                    return
+        else:
+            for call in fx.docker_calls():
+                argv = call.get("argv") or []
+                if argv and argv[0] == command:
+                    return
         if session.returncode is not None:
             break
+    if fx.native_docker:
+        raise AssertionError(
+            f"timed out waiting for Docker socket {expected_kind!r} request; requests={fx.socket_requests()!r}"
+        )
     raise AssertionError(
         f"timed out waiting for Docker {command!r} helper to start; calls={fx.docker_calls()!r}"
     )
@@ -1591,6 +1689,13 @@ def check_hung_docker_shutdown(ctx: PtyContext) -> tuple[str, dict[str, Any]]:
             assert_restored_and_reaped(session)
             alive = wait_stub_pids_dead(fx, timeout=0.5)
             ac.check(not alive, f"hung stats helper survived quit: {alive}")
+            if ctx.native_docker:
+                deadline = time.monotonic() + 0.5
+                while time.monotonic() < deadline and fx.native_server.active_connections() > 0:
+                    time.sleep(0.02)
+                ac.check(fx.native_server.active_connections() == 0,
+                         "stalled stats socket request was not cancelled on quit")
+                ac.check(not fx.docker_calls(), "native hung-stats session invoked docker CLI trap")
             timings["quit"] = round(elapsed, 3)
         finally:
             session.close()
@@ -1600,7 +1705,7 @@ def check_hung_docker_shutdown(ctx: PtyContext) -> tuple[str, dict[str, Any]]:
         fx.set_docker_mode("hang-ps")
         session = start_session(
             ctx, fx, cols=80, rows=24,
-            env_extra={"DOCKER_HOST": "unix:///var/run/docker.sock"},
+            env_extra=None if ctx.native_docker else {"DOCKER_HOST": "unix:///var/run/docker.sock"},
         )
         try:
             wait_useful(session)
@@ -1613,6 +1718,13 @@ def check_hung_docker_shutdown(ctx: PtyContext) -> tuple[str, dict[str, Any]]:
             assert_restored_and_reaped(session)
             alive = wait_stub_pids_dead(fx, timeout=0.5)
             ac.check(not alive, f"hung ps helper survived SIGTERM: {alive}")
+            if ctx.native_docker:
+                deadline = time.monotonic() + 0.5
+                while time.monotonic() < deadline and fx.native_server.active_connections() > 0:
+                    time.sleep(0.02)
+                ac.check(fx.native_server.active_connections() == 0,
+                         "stalled inventory socket request was not cancelled on SIGTERM")
+                ac.check(not fx.docker_calls(), "native SIGTERM session invoked docker CLI trap")
             timings["sigterm"] = round(elapsed, 3)
         finally:
             session.close()
@@ -1622,7 +1734,7 @@ def check_hung_docker_shutdown(ctx: PtyContext) -> tuple[str, dict[str, Any]]:
         fx.set_docker_mode("hang-ps")
         session = start_session(
             ctx, fx, cols=80, rows=24,
-            env_extra={"DOCKER_HOST": "unix:///var/run/docker.sock"},
+            env_extra=None if ctx.native_docker else {"DOCKER_HOST": "unix:///var/run/docker.sock"},
         )
         try:
             wait_useful(session)
@@ -1636,6 +1748,13 @@ def check_hung_docker_shutdown(ctx: PtyContext) -> tuple[str, dict[str, Any]]:
             session.assert_no_survivors()
             alive = wait_stub_pids_dead(fx, timeout=0.5)
             ac.check(not alive, f"hung ps helper survived PTY disconnect: {alive}")
+            if ctx.native_docker:
+                deadline = time.monotonic() + 0.5
+                while time.monotonic() < deadline and fx.native_server.active_connections() > 0:
+                    time.sleep(0.02)
+                ac.check(fx.native_server.active_connections() == 0,
+                         "stalled inventory socket request was not cancelled on PTY disconnect")
+                ac.check(not fx.docker_calls(), "native disconnect session invoked docker CLI trap")
             timings["disconnect"] = round(elapsed, 3)
         finally:
             session.close()
@@ -1716,6 +1835,271 @@ finally:
     return 0
 
 
+
+
+# ---------------------------------------------------------------------------
+# Native Docker socket acceptance: N3 PTY parity and N4 recovery drill
+# ---------------------------------------------------------------------------
+
+
+def _age_seconds(screen_text: str, field: str) -> float:
+    match = re.search(rf"{field}:\s+age\s+([0-9]+(?:\.[0-9]+)?)(ms|s)", screen_text)
+    ac.check(match is not None, f"missing {field} age evidence in screen: {screen_text!r}")
+    value = float(match.group(1))
+    return value / 1000.0 if match.group(2) == "ms" else value
+
+
+def check_native_n3_pty_parity(ctx: PtyContext) -> tuple[str, dict[str, Any]]:
+    with ctx.fixture() as fx:
+        fx.set_docker_data(ps=ndf.N3_PS, stats=ndf.N3_STATS, inspect=ndf.N3_INSPECT)
+        with start_session(ctx, fx, cols=120, rows=34) as session:
+            wait_useful(session)
+            send_and_wait(session, b"3", lambda s: header_has(s, "Docker"), desc="native N3 Docker view")
+            session.wait_until(
+                lambda s: "prod-alpha-0001" in s.text() and "prod-alpha-0002" in s.text()
+                and re.search(r"(?:2 running|running 2)", s.text()) is not None,
+                timeout=8.0,
+                desc="native N3 Docker inventory rows",
+            )
+            send_and_wait(session, b"j", lambda s: selected_container_name(s) == "prod-alpha-0001",
+                          desc="native N3 select first container")
+            send_and_wait(
+                session, b"\r",
+                lambda s: "Container prod-alpha-0001" in s.text() and "State:" in s.text(),
+                timeout=3.0, desc="native N3 container inspect",
+            )
+            session.wait_until(
+                lambda s: (
+                    "ID:" in s.text()
+                    and "Inspect: age" in s.text()
+                    and "Stats: age" in s.text()
+                    and "CPU: 1.5%" in s.text()
+                    and "Restarts: 2" in s.text()
+                ),
+                timeout=24.0,
+                desc="native N3 inspect values and ages",
+            )
+            detail = session.screen.text()
+            expected = ndf.N3_EXPECTED["prod-alpha-0001"]
+            ac.check("Container prod-alpha-0001" in detail, f"N3 PTY missing container heading: {detail!r}")
+            ac.check(f"ID: {ndf.full_id(expected['raw_id'])}" in detail,
+                     f"N3 PTY inspect missing full ID: {detail!r}")
+            ac.check("State: running  Health: healthy" in detail,
+                     f"N3 PTY inspect state/health mismatch: {detail!r}")
+            ac.check(f"Status: {expected['status']}" in detail,
+                     f"N3 PTY inspect status mismatch: {detail!r}")
+            ac.check("Restarts: 2" in detail, f"N3 PTY restarts mismatch: {detail!r}")
+            ac.check("CPU: 1.5%" in detail, f"N3 PTY CPU mismatch: {detail!r}")
+            ac.check("Memory usage: 12.5MiB  limit: 100.0MiB" in detail,
+                     f"N3 PTY memory mismatch: {detail!r}")
+            inventory_age = _age_seconds(detail, "Inventory")
+            stats_age = _age_seconds(detail, "Stats")
+            inspect_age = _age_seconds(detail, "Inspect")
+            ac.check(stats_age > inventory_age > inspect_age,
+                     f"N3 PTY observed ages not ordered stats>inventory>inspect: "
+                     f"{stats_age} {inventory_age} {inspect_age}")
+            ac.check(inventory_age <= 30.0 and stats_age <= 30.0 and inspect_age <= 30.0,
+                     f"N3 PTY ages exceed bounded window: {detail!r}")
+            send_and_wait(session, b"\x1b",
+                          lambda s: header_has(s, "Docker") and "Container prod-alpha-0001" not in s.text(),
+                          timeout=3.0, desc="native N3 Esc back")
+            session.write(b"q")
+            code = session.wait_exit(timeout=3.0)
+            ac.check(code == 0, f"native N3 PTY quit exit {code}")
+            assert_restored_and_reaped(session)
+        reqs = fx.socket_requests()
+        targets = [item["target"] for item in reqs]
+        ac.check(sum(1 for item in reqs if item["kind"] == "version") == 1,
+                 f"N3 PTY negotiated more than once: {targets}")
+        ac.check(all(item["method"] == "GET" and item["kind"] != "unknown" for item in reqs),
+                 f"N3 PTY unexpected requests: {reqs}")
+        stopped_id = ndf.full_id(ndf.N3_EXPECTED["prod-alpha-0003"]["raw_id"])
+        ac.check(not any(f"/containers/{stopped_id}/stats" in target for target in targets),
+                 f"N3 PTY requested stats for stopped container: {targets}")
+        ac.check(f"/v1.56/containers/{ndf.full_id(expected['raw_id'])}/json" in targets,
+                 f"N3 PTY inspect target missing: {targets}")
+        ac.check(not fx.docker_calls(), "native N3 PTY invoked docker CLI trap")
+        ac.assert_no_markers(detail, [ndf.SOCKET_LABEL_MARKER, ndf.SOCKET_PAYLOAD_MARKER,
+                                      ndf.SOCKET_ENV_MARKER, ndf.SOCKET_ARG_MARKER], "N3 PTY detail")
+        return (
+            "N3 PTY inspect agrees with deterministic JSON/plain fixture on identity, fields and ages",
+            {
+                "id": ndf.full_id(expected["raw_id"]),
+                "ages": {"inventory": inventory_age, "stats": stats_age, "inspect": inspect_age},
+                "requests": len(reqs),
+            },
+        )
+
+
+def check_native_n4_recovery_drill(ctx: PtyContext) -> tuple[str, dict[str, Any]]:
+    env_marker = ac.make_secret_marker("N4ENV")
+    burn_marker = ac.make_secret_marker("N4BURN")
+    burners: list[subprocess.Popen] = []
+    timeline: dict[str, Any] = {}
+    with ctx.fixture(df_used_kb=50000, df_avail_kb=50000) as fx:
+        session = start_session(
+            ctx, fx, cols=160, rows=40,
+            env_extra={"BLOODSTAT_ACCEPTANCE_RECOVERY_SECRET": env_marker},
+        )
+        try:
+            wait_useful(session)
+            session.wait_until(
+                lambda s: re.search(r"Docker[^\n]*2 running", s.text()) is not None
+                and "collecting" not in s.text(),
+                timeout=8.0,
+                desc="healthy native Docker sample with 2 running containers",
+            )
+            host = socket.gethostname()
+            assert_header(session.screen, "Overview", host=host)
+            healthy_text = session.screen.text()
+            ac.check(healthy_text.count(host) == 1, "healthy 160-column Overview repeated host identity")
+            ac.check(env_marker not in healthy_text, "environment marker leaked before recovery drill")
+            timeline["healthy_at_s"] = round(time.monotonic(), 3)
+
+            # Stall the healthy source and apply bounded CPU pressure.
+            fx.set_docker_mode("stall")
+            workers = max(1, min(2, os.cpu_count() or 1))
+            burners = start_bounded_cpu_load(fx.root, burn_marker, workers, seconds=10.0)
+            baseline_host = host_lines_fingerprint(session.screen)
+            stalled_ok = False
+            host_advanced = False
+            stale_deadline = time.monotonic() + 12.0
+            while time.monotonic() < stale_deadline:
+                session.pump(0.1)
+                text = session.screen.text()
+                docker_text = docker_source_text(session.screen)
+                if re.search(r"\bstale\s+(?:age\s+)?[0-9]+(?:\.[0-9]+)?(?:ms|s)\b", docker_text, re.I):
+                    stalled_ok = True
+                current_host = host_lines_fingerprint(session.screen)
+                if current_host and current_host != baseline_host:
+                    host_advanced = True
+                if stalled_ok and host_advanced:
+                    break
+            ac.check(stalled_ok, f"Docker did not expose stale age during stall: {session.screen.text()!r}")
+            ac.check(host_advanced, "host metrics did not advance while Docker was stalled")
+            assert_header(session.screen, "Overview", host=host)
+            ac.check(env_marker not in session.screen.text(), "environment marker leaked during stale window")
+            timeline["stale_at_s"] = round(time.monotonic(), 3)
+
+            # Resize 160 -> 40 while stalled; input and host updates stay responsive.
+            session.resize(40, 24)
+            session.wait_until(
+                lambda s: overview_header(s, host) and "CPU" in s.text(),
+                timeout=4.0,
+                desc="40-column redraw during native stall",
+            )
+            compact = session.screen.text()
+            compact_head = header_line(session.screen)
+            ac.check(host in compact_head or host.split(".")[0] in compact_head,
+                     f"40-column header lost host identity: {compact_head!r}")
+            ac.check(any(token in compact for token in ("CPU", "Mem", "Disk", "Host")),
+                     "40-column fallback unusable during stall")
+            ac.check(env_marker not in compact, "environment marker leaked in compact layout")
+            send_and_wait(session, b"2", lambda s: header_has(s, "Processes"), timeout=3.0,
+                          desc="responsive Processes key during stall")
+            send_and_wait(session, b"1", lambda s: overview_header(s, host) and "CPU" in s.text(),
+                          timeout=3.0, desc="return Overview during stall")
+            timeline["resized_at_s"] = round(time.monotonic(), 3)
+
+            # Restore the daemon and require real recovery with one collector and no duplicates.
+            fx.set_docker_mode("ok")
+            recovery_start = time.monotonic()
+            recovered = False
+            recovery_text = ""
+            recovery_deadline = recovery_start + 45.0
+            while time.monotonic() < recovery_deadline:
+                session.pump(0.1)
+                text = session.screen.text()
+                docker_blob = docker_source_text(session.screen)
+                stale = re.search(r"\bstale\b", docker_blob, re.I) is not None
+                unavailable = "unavailable" in docker_blob.lower() or "collecting" in docker_blob.lower()
+                if re.search(r"2 run(?:ning)?", docker_blob, re.I) and not stale and not unavailable:
+                    recovered = True
+                    recovery_text = text
+                    break
+            targets = fx.native_server.targets()
+            ac.check(
+                recovered,
+                "Docker did not recover from stall within 45s with one collector; "
+                f"elapsed={time.monotonic() - recovery_start:.1f}s targets={targets} "
+                f"screen={session.screen.text()!r}",
+            )
+            timeline["recovered_after_s"] = round(time.monotonic() - recovery_start, 2)
+            ac.check(env_marker not in recovery_text, "environment marker leaked after recovery")
+
+            # Inspect Docker view at 40 columns: fresh status, exact 2 rows, no duplicate evidence.
+            send_and_wait(session, b"3", lambda s: header_has(s, "Docker"), timeout=3.0,
+                          desc="Docker view after recovery")
+            session.wait_until(
+                lambda s: "ok age" in s.text() and "Containers (2/2)" in s.text()
+                and "prod-alpha-0001" in s.text() and "prod-alpha-0002" in s.text(),
+                timeout=5.0, desc="recovered Docker view with fresh age and 2 unique containers",
+            )
+            recovered_docker = session.screen.text()
+            ac.check("stale" not in recovered_docker.lower() and "unavailable" not in recovered_docker.lower(),
+                     f"stale/unavailable status remained after recovery: {recovered_docker!r}")
+            ac.check(recovered_docker.count("prod-alpha-0001") == 1 and recovered_docker.count("prod-alpha-0002") == 1,
+                     f"duplicate container rows after recovery: {recovered_docker!r}")
+            send_and_wait(session, b"1", lambda s: overview_header(s, host) and "CPU" in s.text(),
+                          timeout=3.0, desc="Overview after recovery")
+
+            session.write(b"q")
+            code = session.wait_exit(timeout=3.0)
+            ac.check(code == 0, f"native recovery quit exit {code}")
+            ac.check(env_marker not in session.screen.text(), "environment marker leaked at quit")
+            assert_restored_and_reaped(session)
+            raw = session.raw_output().decode("utf-8", "replace")
+            ac.check(env_marker not in raw, "environment marker leaked in raw PTY output")
+            ac.check(burn_marker not in raw, "burner marker leaked into PTY output")
+
+            reqs = fx.socket_requests()
+            targets = [item["target"] for item in reqs]
+            ac.check(not fx.docker_calls(), "native recovery drill invoked docker CLI trap")
+            ac.check(sum(1 for item in reqs if item["kind"] == "version") == 1,
+                     f"recovery renegotiated or spawned a duplicate collector: {reqs!r}")
+            ac.check(fx.native_server.max_active_connections() <= 1,
+                     f"recovery overlapped {fx.native_server.max_active_connections()} socket requests")
+            ac.check(all(item["method"] == "GET" and item["kind"] != "unknown" for item in reqs),
+                     f"unexpected Docker request during recovery: {reqs!r}")
+            inventory_events = [item for item in reqs if item["kind"] == "inventory"]
+            ac.check(len(inventory_events) >= 2,
+                     f"expected advancing inventory requests across healthy/stall/recovery: {targets}")
+            ac.check(inventory_events[-1]["monotonic"] > inventory_events[0]["monotonic"],
+                     "inventory timestamps did not advance")
+            successful_after_ok = [
+                item for item in reqs
+                if item["mode"] == "ok" and item["status"] == 200 and not item["stalled"]
+            ]
+            ac.check(successful_after_ok, f"no successful recovery request recorded: {reqs!r}")
+            deadline = time.monotonic() + 0.5
+            while time.monotonic() < deadline and fx.native_server.active_connections() > 0:
+                time.sleep(0.02)
+            ac.check(fx.native_server.active_connections() == 0,
+                     "stalled/recovery socket connection survived quit")
+            ac.assert_no_markers(
+                raw,
+                [ndf.SOCKET_LABEL_MARKER, ndf.SOCKET_PAYLOAD_MARKER,
+                 ndf.SOCKET_ENV_MARKER, ndf.SOCKET_ARG_MARKER, ndf.SOCKET_DENIED_BODY_MARKER],
+                "N4 recovery PTY output",
+            )
+            timeline["requests"] = len(reqs)
+            timeline["workers"] = workers
+            return (
+                "Native PTY healthy -> stall under bounded CPU -> 160->40 resize -> recovery "
+                "keeps host fresh, one collector, two unique rows and clean shutdown",
+                timeline,
+            )
+        finally:
+            for burner in burners:
+                cleanup_extra_process(burner)
+
+
+NATIVE_CHECKS = [
+    ("N3.pty-parity", "native N3 PTY inspect values/ages match deterministic fixture", check_native_n3_pty_parity),
+    ("N4.recovery-drill", "native PTY stall/pressure 160->40 resize/recover/no duplicates/shutdown", check_native_n4_recovery_drill),
+]
+
+
 CHECKS = [
     ("C1.tty", "TTY mode selection and plain fallbacks", check_tty_fallback),
     ("P1.pressure-parity", "80x24 pressure warning, contributor inspection, return and JSON parity", check_pressure_parity),
@@ -1738,6 +2122,10 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--candidate", help="candidate executable (default: ./bloodstat or $BLOODSTAT_CANDIDATE)")
     parser.add_argument("--report-json", help="write machine-readable evidence JSON")
     parser.add_argument("--self-check", action="store_true", help="verify harness helpers/PTY against synthetic fixtures only")
+    parser.add_argument(
+        "--native-docker", "--native-socket", dest="native_docker", action="store_true",
+        help="drive the native socket collector against a recording synthetic Unix socket fixture",
+    )
     args = parser.parse_args(argv)
 
     if args.self_check:
@@ -1745,10 +2133,11 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     candidate = ac.resolve_candidate(args.candidate)
     suite = ac.CheckSuite("acceptance_pty v0.1.0-22", candidate)
-    print(f"candidate: {candidate} ({candidate.stat().st_size} bytes)")
+    print(f"candidate: {candidate} ({candidate.stat().st_size} bytes, transport={'native-socket' if args.native_docker else 'legacy-cli'})")
     with tempfile.TemporaryDirectory(prefix="bloodstat-accept-pty-") as tmp:
-        ctx = PtyContext(candidate=candidate, repo=ac.REPO, tmp_root=Path(tmp))
-        for check_id, name, func in CHECKS:
+        ctx = PtyContext(candidate=candidate, repo=ac.REPO, tmp_root=Path(tmp), native_docker=args.native_docker)
+        selected = CHECKS + (NATIVE_CHECKS if ctx.native_docker else [])
+        for check_id, name, func in selected:
             suite.run(check_id, name, lambda f=func: f(ctx))
     report = suite.report(extra={
         "scope": "PTY integration/failure drill acceptance; requires final integrated executable",

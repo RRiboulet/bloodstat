@@ -36,9 +36,18 @@ pub fn json_line(
   (for example `std.time.wall_ns()`). Monotonic source capture times are mapped
   relative to `live.snapshot.captured_ns` so every timestamp stays UTC RFC 3339
   and testable with frozen fixtures.
-- `config.refresh_ns * 2` is the source freshness cutoff. A successful source
-  whose age exceeds the cutoff is reported as `stale` with reason
-  `sample_overdue` even if its stored status was still `ok`.
+- Non-Docker sources use `config.refresh_ns * 2` as their freshness cutoff.
+  Docker samples follow the scheduler's fixed 5 s cadence rather than the
+  display refresh: a successful Docker source stays fresh through age
+  `9,999,999,999` ns and becomes `stale` with reason `sample_overdue` at age
+  `10,000,000,000` ns (twice the 5 s Docker cadence, matching the scheduler's
+  `age >= cadence * multiplier` rule). This boundary does not move when
+  `refresh` changes. For each source, an age above its cutoff marks it `stale`
+  with reason `sample_overdue` even if its stored status was still `ok`;
+  explicit failures, absent/disabled timestamps and per-field ages are
+  preserved. (Reviewed contract correction: this bullet previously applied
+  `config.refresh_ns * 2` to every source, which falsely marked 4–5 s Docker
+  samples overdue at the default 2 s display refresh.)
 - `limit` applies only to `.Processes`. Callers must reject `--limit 0` or a
   non-positive/non-integer value before rendering; invalid invocation produces
   no payload.
