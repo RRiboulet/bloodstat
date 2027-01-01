@@ -45,12 +45,24 @@ jobs:
       - name: Ensure bubblewrap and sandbox prerequisites
         run: |
           set -euo pipefail
-          if ! command -v bwrap >/dev/null 2>&1; then
+          if [ ! -x /usr/bin/bwrap ]; then
             sudo apt-get update
             sudo apt-get install -y --no-install-recommends bubblewrap
           fi
+          test -x /usr/bin/bwrap
           command -v setpriv >/dev/null 2>&1
-          bwrap --version | head -n 1
+          if [ "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || true)" = "1" ]; then
+            printf '%s\n' \
+              'abi <abi/4.0>,' \
+              'include <tunables/global>' \
+              '' \
+              'profile bwrap /usr/bin/bwrap flags=(unconfined) {' \
+              '  userns,' \
+              '' \
+              '  include if exists <local/bwrap>' \
+              '}' | sudo apparmor_parser -r
+          fi
+          /usr/bin/bwrap --version | head -n 1
 
       - name: Ensure Clang 16+
         run: |
@@ -153,7 +165,7 @@ jobs:
             --setenv TERM dumb
             --setenv BLOOD_TOOLCHAIN_AUTO 0
           )
-          exec bwrap "${args[@]}" setpriv --no-new-privs -- "$@"
+          exec /usr/bin/bwrap "${args[@]}" setpriv --no-new-privs -- "$@"
           WRAPPER
           chmod 0755 "$wrapper"
           "$wrapper" python3 - <<'PREFLIGHT'
@@ -189,7 +201,7 @@ jobs:
           listener.bind(sock)
           listener.close()
           subprocess.run([
-              "bwrap", "--dev-bind", "/", "/",
+              "/usr/bin/bwrap", "--dev-bind", "/", "/",
               "--bind", sock, "/run/docker.sock",
               "--", "test", "-S", "/run/docker.sock",
           ], check=True)
