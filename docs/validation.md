@@ -124,9 +124,9 @@ namespaces, uses a private `/proc`, private writable tmpfs `/tmp` and `/run`
 (hiding host `/run/docker.sock` and `/var/run/docker.sock`), drops all
 capabilities, runs with no-new-privs, clears and sets a minimal environment
 (no Docker host/context config), masks `sudo`/`su`, and limits writable mounts
-to the workspace (including a `target/.blood-cache` compiler cache), a private
-home/tmpfs under `/tmp`, private `/run` and the device/PTY mounts needed by the
-PTY tests. A
+to the workspace, a private home/tmpfs under `/tmp` (including the compiler
+cache at `/tmp/home/.cache`), private `/run` and the device/PTY mounts needed
+by the PTY tests (private devpts from `--dev /dev`, not host `/dev/pts`). A
 preflight inside that wrapper verifies private `/run`, cache/home/tmp writes,
 PTY allocation and the exact nested `bwrap` fixture bind of a temporary
 synthetic Unix socket over `/run/docker.sock`; a failure stops CI before repo

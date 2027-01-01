@@ -155,7 +155,7 @@ jobs:
             --chdir "$workspace"
             --setenv PATH "$sandbox_path"
             --setenv HOME /tmp/home
-            --setenv XDG_CACHE_HOME "$workspace/target/.blood-cache"
+            --setenv XDG_CACHE_HOME /tmp/home/.cache
             --setenv XDG_CONFIG_HOME /tmp/home/.config
             --setenv XDG_RUNTIME_DIR /tmp/run
             --setenv TMPDIR /tmp
