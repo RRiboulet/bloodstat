@@ -51,6 +51,12 @@ FIRST_FRAME_LIMIT_MS = 300.0
 INPUT_LIMIT_MS = 100.0
 EXIT_LIMIT_MS = 1000.0
 SOAK_24H_SECONDS = 24 * 60 * 60
+# Release-eligible 24h soak evidence must use a sane sampling interval. The
+# protocol default is 5s; allow 1..60s so a run cannot game sample count with
+# an absurdly short or long interval.
+SOAK_RELEASE_MIN_INTERVAL_S = 1.0
+SOAK_RELEASE_MAX_INTERVAL_S = 60.0
+SOAK_SAMPLE_GAP_TOLERANCE_S = 0.25
 
 PAGE_SIZE = os.sysconf("SC_PAGE_SIZE")
 CLK_TCK = os.sysconf("SC_CLK_TCK")
@@ -251,7 +257,7 @@ def sample_tree(root_pid: int, *, include_fds: bool = True) -> Optional[dict[str
         "app_vmhwm_bytes": read_vmhwm(root_pid),
         "app_io": read_io_counters(root_pid),
         "app_fds": fd_info["count"] if fd_info is not None else None,
-        "app_writable_regular_fds": fd_info["writable_regular"] if fd_info is not None else [],
+        "app_writable_regular_fds": fd_info["writable_regular"] if fd_info is not None else None,
         "tree_fds": tree_fds if fd_info is not None else None,
         "child_count": max(0, len(pids) - 1),
         "child_comms": sorted(child_comms),
@@ -2140,7 +2146,7 @@ def measure_idle_interactive(
         "observed_docker_child": any("docker" in s["child_comms"] for s in samples),
         "app_max_fds": max((s["app_fds"] for s in samples if s["app_fds"] is not None), default=None),
         "tree_max_fds": max((s["tree_fds"] for s in samples if s["tree_fds"] is not None), default=None),
-        "writable_regular_fds_seen": sorted({fd for s in samples for fd in s["app_writable_regular_fds"]}),
+        "writable_regular_fds_seen": sorted({fd for s in samples for fd in (s["app_writable_regular_fds"] or [])}),
         "io_counter_available": any(s["app_io"] is not None for s in samples),
         "app_write_bytes_delta": None,
         "app_wchar_bytes_delta": None,
@@ -2568,6 +2574,279 @@ def measure_mode(
     }
 
 
+def soak_slot_decision(
+    *,
+    elapsed_s: float,
+    next_slot: int,
+    sample_interval_s: float,
+    late_tolerance_s: float,
+) -> tuple[int, int, int]:
+    """Return (sample_slot or -1, next_slot, missed_slots) for start-anchored slots."""
+    slot = max(0, int(next_slot))
+    if not (
+        math.isfinite(elapsed_s)
+        and math.isfinite(sample_interval_s)
+        and sample_interval_s > 0.0
+    ):
+        return -1, slot, 0
+    tolerance = max(0.0, late_tolerance_s)
+    due = slot * sample_interval_s
+    if elapsed_s + 1e-9 < due:
+        return -1, slot, 0
+    if elapsed_s - due <= tolerance:
+        return slot, slot + 1, 0
+    current_slot = int(math.floor(elapsed_s / sample_interval_s))
+    if current_slot <= slot:
+        return -1, slot + 1, 1
+    missed = current_slot - slot
+    current_due = current_slot * sample_interval_s
+    if elapsed_s - current_due <= tolerance:
+        return current_slot, current_slot + 1, missed
+    return -1, current_slot + 1, missed + 1
+
+
+def evaluate_soak_writes(samples: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    """Check writes from raw sample keys; missing/unreadable evidence fails closed."""
+    write_bytes: list[int] = []
+    writable_fds: set[str] = set()
+    missing_evidence_samples = 0
+    for sample in samples:
+        sample_ok = True
+        io = sample.get("app_io")
+        if isinstance(io, dict):
+            raw = io.get("write_bytes")
+            if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 0:
+                write_bytes.append(raw)
+            else:
+                sample_ok = False
+        else:
+            sample_ok = False
+        fds = sample.get("app_writable_regular_fds")
+        app_fds = sample.get("app_fds")
+        if (
+            isinstance(app_fds, int) and not isinstance(app_fds, bool) and app_fds >= 0
+            and isinstance(fds, (list, tuple))
+            and all(isinstance(fd, str) for fd in fds)
+        ):
+            writable_fds.update(fds)
+        else:
+            sample_ok = False
+        if not sample_ok:
+            missing_evidence_samples += 1
+    increases = [
+        write_bytes[index] - write_bytes[index - 1]
+        for index in range(1, len(write_bytes))
+        if write_bytes[index] > write_bytes[index - 1]
+    ]
+    max_write_bytes = max(write_bytes, default=0)
+    evidence_complete = bool(samples) and missing_evidence_samples == 0
+    return {
+        "evidence_complete": evidence_complete,
+        "missing_evidence_samples": missing_evidence_samples,
+        "io_counter_available": len(write_bytes) >= 2 and missing_evidence_samples == 0,
+        "write_bytes_max": max_write_bytes,
+        "write_bytes_delta": (
+            max(0, write_bytes[-1] - write_bytes[0])
+            if len(write_bytes) >= 2 else 0
+        ),
+        "write_bytes_increases": sum(increases),
+        "writable_regular_fds_seen": sorted(writable_fds),
+        "writes_observed": bool(max_write_bytes > 0 or writable_fds),
+    }
+
+def evaluate_soak_continuity(
+    *,
+    requested_duration_s: float,
+    measured_duration_s: float,
+    sample_interval_s: float,
+    sample_elapsed_s: Sequence[float],
+    sample_failures: int = 0,
+    missed_slots: int = 0,
+    early_exit: bool = False,
+) -> dict[str, Any]:
+    """Fail closed on invalid, sparse, gapped (including ends), truncated or exited soak samples."""
+    requested = max(0.0, float(requested_duration_s))
+    measured = max(0.0, float(measured_duration_s))
+    interval = float(sample_interval_s)
+    failures = max(0, int(sample_failures))
+    missed = max(0, int(missed_slots))
+    reasons: list[str] = []
+    elapsed: list[float] = []
+    for raw in sample_elapsed_s:
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            reasons.append("invalid_sample_time")
+            continue
+        if not math.isfinite(value):
+            reasons.append("non_finite_sample_time")
+            continue
+        if value < 0.0:
+            reasons.append("negative_sample_time")
+            continue
+        if value > measured + 1e-6:
+            reasons.append("out_of_window_sample_time")
+            continue
+        elapsed.append(value)
+
+    duration_tolerance = (
+        max(0.05, min(2.0, interval * 0.5)) if interval > 0 else 0.05
+    )
+    duration_truncated = measured + duration_tolerance < requested
+    if early_exit:
+        reasons.append("early_exit")
+    if duration_truncated:
+        reasons.append("truncated_measurement")
+    if failures > 0:
+        reasons.append("missing_samples")
+    if missed > 0:
+        reasons.append("missed_scheduled_slots")
+
+    gap_limit = (
+        interval + max(SOAK_SAMPLE_GAP_TOLERANCE_S, interval * 0.5)
+        if interval > 0 and math.isfinite(interval) else SOAK_SAMPLE_GAP_TOLERANCE_S
+    )
+    head_limit = (
+        max(0.5, interval * 0.5)
+        if interval > 0 and math.isfinite(interval) else 0.5
+    )
+    expected_min_samples = max(
+        2,
+        int(math.floor(measured / interval))
+        if interval > 0 and math.isfinite(interval) else 2,
+    )
+    if len(elapsed) < expected_min_samples:
+        reasons.append("sparse_samples")
+
+    max_gap: Optional[float] = None
+    leading_gap = elapsed[0] if elapsed else None
+    trailing_gap: Optional[float] = None
+    if not elapsed:
+        reasons.append("missing_samples")
+    else:
+        if leading_gap is not None and leading_gap > head_limit:
+            reasons.append("leading_sample_gap")
+        if len(elapsed) > 1:
+            gaps = [
+                elapsed[index] - elapsed[index - 1]
+                for index in range(1, len(elapsed))
+            ]
+            max_gap = max(gaps)
+            if any(gap < -1e-12 for gap in gaps):
+                reasons.append("non_monotonic_samples")
+            if any(abs(gap) <= 1e-12 for gap in gaps):
+                reasons.append("duplicate_sample_time")
+            if any(gap > gap_limit for gap in gaps):
+                reasons.append("gapped_samples")
+        trailing_gap = max(0.0, measured - elapsed[-1])
+        if trailing_gap > gap_limit:
+            reasons.append("trailing_sample_gap")
+    reasons = list(dict.fromkeys(reasons))
+    truncated = bool(
+        early_exit
+        or duration_truncated
+        or failures > 0
+        or missed > 0
+        or "trailing_sample_gap" in reasons
+    )
+    return {
+        "sample_evidence_ok": not reasons,
+        "continuity_reasons": reasons,
+        "truncated": truncated,
+        "early_exit": bool(early_exit),
+        "missed_slots": missed,
+        "sample_failures": failures,
+        "expected_min_samples": expected_min_samples,
+        "leading_gap_seconds": None if leading_gap is None else round(leading_gap, 4),
+        "trailing_gap_seconds": None if trailing_gap is None else round(trailing_gap, 4),
+        "max_sample_gap_seconds": None if max_gap is None else round(max_gap, 4),
+    }
+
+
+def evaluate_soak_evidence(
+    *,
+    requested_duration_s: float,
+    measured_duration_s: float,
+    sample_interval_s: float,
+    sample_elapsed_s: Sequence[float],
+    sample_failures: int = 0,
+    missed_slots: int = 0,
+    early_exit: bool = False,
+    exit_code: Optional[int] = None,
+    quit_latency_ms: Optional[float] = None,
+    error: Optional[str] = None,
+    no_leaks: bool = True,
+    writes_ok: bool = True,
+    write_evidence_complete: bool = True,
+    activity_complete: bool = True,
+    evidence_drops: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
+    """Combine measured duration, continuity, writes, exit, leak and activity guards."""
+    continuity = evaluate_soak_continuity(
+        requested_duration_s=requested_duration_s,
+        measured_duration_s=measured_duration_s,
+        sample_interval_s=sample_interval_s,
+        sample_elapsed_s=sample_elapsed_s,
+        sample_failures=sample_failures,
+        missed_slots=missed_slots,
+        early_exit=early_exit,
+    )
+    requested = max(0.0, float(requested_duration_s))
+    measured = max(0.0, float(measured_duration_s))
+    interval = float(sample_interval_s)
+    clean_exit = bool(
+        exit_code == 0
+        and quit_latency_ms is not None
+        and quit_latency_ms < EXIT_LIMIT_MS
+    )
+    interval_sane_for_release = bool(
+        math.isfinite(interval)
+        and SOAK_RELEASE_MIN_INTERVAL_S <= interval <= SOAK_RELEASE_MAX_INTERVAL_S
+    )
+    is_24h = bool(
+        measured >= SOAK_24H_SECONDS
+        and not continuity["early_exit"]
+        and not continuity["truncated"]
+    )
+    drops = evidence_drops or {}
+    try:
+        dropped_flag_events = max(0, int(drops.get("dropped_flag_events", 0) or 0))
+    except (TypeError, ValueError):
+        dropped_flag_events = 1  # fail closed on malformed drop evidence
+
+    evidence_reasons: list[str] = list(continuity["continuity_reasons"])
+    if measured < SOAK_24H_SECONDS:
+        evidence_reasons.append("measured_duration_below_24h")
+    if requested < SOAK_24H_SECONDS:
+        evidence_reasons.append("requested_duration_below_24h")
+    if not interval_sane_for_release:
+        evidence_reasons.append("interval_not_release_sane")
+    if not clean_exit:
+        evidence_reasons.append("not_clean_exit")
+    if error:
+        evidence_reasons.append("soak_error")
+    if not no_leaks:
+        evidence_reasons.append("leak_or_file_flag")
+    if not write_evidence_complete:
+        evidence_reasons.append("missing_raw_write_evidence")
+    if not writes_ok:
+        evidence_reasons.append("monitoring_writes_observed")
+    if not activity_complete:
+        evidence_reasons.append("activity_incomplete")
+    if dropped_flag_events > 0:
+        evidence_reasons.append("dropped_flag_evidence")
+    evidence_reasons = list(dict.fromkeys(evidence_reasons))
+    return {
+        "requested_duration_seconds": round(requested, 4),
+        "duration_seconds": round(measured, 4),
+        "is_24h": is_24h,
+        "clean_exit": clean_exit,
+        "interval_sane_for_release": interval_sane_for_release,
+        "evidence_complete_for_24h": bool(is_24h and not evidence_reasons),
+        "evidence_reasons": evidence_reasons,
+        **continuity,
+    }
+
 def measure_soak(
     candidate: Path,
     soak_docker: str,
@@ -2579,6 +2858,11 @@ def measure_soak(
         return {
             "performed": False,
             "detail": "not run; a 24h soak remains required V1/V2 evidence and is not performed by default",
+            "duration_seconds": 0.0,
+            "requested_duration_seconds": 0.0,
+            "sample_count": 0,
+            "sample_evidence_ok": False,
+            "evidence_reasons": ["not_run"],
             "is_24h": False,
             "evidence_complete_for_24h": False,
             "evidence_drops": _empty_evidence_drops(),
@@ -2619,27 +2903,48 @@ def measure_soak(
                 else None
             )
             start = session.spawn_started_at
-            hostname = socket.gethostname()
             samples: list[dict[str, Any]] = []
-            last_sample_at = -1e9
+            sample_times: list[float] = []
+            sample_failures = 0
+            missed_slots = 0
+            early_exit = False
+            next_slot = 0
+            slot_late_tolerance = max(
+                0.25, min(1.0, settings.soak_interval_s * 0.25)
+            )
             error: Optional[str] = None
             code: Optional[int] = None
             exit_ms: Optional[float] = None
+            measured_end = start
             try:
-                while time.monotonic() - start < settings.soak_seconds:
+                while True:
                     now = time.monotonic()
                     elapsed = now - start
+                    if elapsed >= settings.soak_seconds:
+                        break
                     session._poll_child()
                     if session.returncode is not None:
                         code = session.returncode
+                        early_exit = True
                         error = error or f"candidate exited early with code {code}"
                         break
-                    if now - last_sample_at >= settings.soak_interval_s:
+                    take_slot, next_slot, skipped = soak_slot_decision(
+                        elapsed_s=elapsed,
+                        next_slot=next_slot,
+                        sample_interval_s=settings.soak_interval_s,
+                        late_tolerance_s=slot_late_tolerance,
+                    )
+                    missed_slots += skipped
+                    if take_slot >= 0:
                         snap = sample_tree(session.proc.pid)
                         if snap is not None:
                             samples.append(_sample_record(snap, elapsed))
-                        last_sample_at = now
+                            sample_times.append(elapsed)
+                        else:
+                            sample_failures += 1
                     session.read_available(0.05)
+                # Measured monotonic soak window excludes quit/shutdown time.
+                measured_end = time.monotonic()
                 if session.returncode is None:
                     t_quit = time.monotonic()
                     session.write(b"q")
@@ -2703,43 +3008,67 @@ def measure_soak(
     max_children = max((s["child_count"] for s in samples), default=0)
     last_children = samples[-1]["child_count"] if samples else 0
     max_fds = max((s["app_fds"] for s in samples if s["app_fds"] is not None), default=None)
-    is_24h = settings.soak_seconds >= SOAK_24H_SECONDS
+    measured_duration_s = max(0.0, measured_end - start)
+    soak_writes = evaluate_soak_writes(samples)
     no_leaks = not any(flags.values()) and files_unchanged and last_children <= max_children
-    clean_exit = code == 0 and exit_ms is not None and exit_ms < EXIT_LIMIT_MS
+    soak_evidence = evaluate_soak_evidence(
+        requested_duration_s=settings.soak_seconds,
+        measured_duration_s=measured_duration_s,
+        sample_interval_s=settings.soak_interval_s,
+        sample_elapsed_s=sample_times,
+        sample_failures=sample_failures,
+        missed_slots=missed_slots,
+        early_exit=early_exit,
+        exit_code=code,
+        quit_latency_ms=exit_ms,
+        error=error,
+        no_leaks=no_leaks,
+        writes_ok=not soak_writes["writes_observed"],
+        write_evidence_complete=soak_writes["evidence_complete"],
+        activity_complete=activity["complete"],
+        evidence_drops=activity.get("evidence_drops", _empty_evidence_drops()),
+    )
     return {
         "performed": True,
-        "duration_seconds": settings.soak_seconds,
+        "requested_duration_seconds": soak_evidence["requested_duration_seconds"],
+        "duration_seconds": soak_evidence["duration_seconds"],
         "sample_interval_seconds": settings.soak_interval_s,
+        "interval_sane_for_release": soak_evidence["interval_sane_for_release"],
         "docker_mode": soak_docker,
         "argv": argv[1:],
         "sample_count": len(samples),
-        "is_24h": is_24h,
+        "sample_failures": soak_evidence["sample_failures"],
+        "missed_slots": soak_evidence["missed_slots"],
+        "early_exit": soak_evidence["early_exit"],
+        "truncated": soak_evidence["truncated"],
+        "sample_evidence_ok": soak_evidence["sample_evidence_ok"],
+        "continuity_reasons": soak_evidence["continuity_reasons"],
+        "evidence_reasons": soak_evidence["evidence_reasons"],
+        "expected_min_samples": soak_evidence["expected_min_samples"],
+        "leading_gap_seconds": soak_evidence["leading_gap_seconds"],
+        "trailing_gap_seconds": soak_evidence["trailing_gap_seconds"],
+        "max_sample_gap_seconds": soak_evidence["max_sample_gap_seconds"],
+        "is_24h": soak_evidence["is_24h"],
         "flags": flags,
         "max_fds": max_fds,
         "max_children": max_children,
         "last_children": last_children,
         "files_unchanged": files_unchanged,
+        "raw_write_evidence": soak_writes,
         "exit_code": code,
         "quit_latency_ms": None if exit_ms is None else round(exit_ms, 3),
         "error": error,
-        "clean_exit": clean_exit,
+        "clean_exit": soak_evidence["clean_exit"],
         "no_leaks_observed": no_leaks,
         "docker_probe": probe,
         "docker_activity": activity,
         "evidence_drops": activity.get("evidence_drops", _empty_evidence_drops()),
         "activity_ok": activity["complete"],
-        "evidence_complete_for_24h": bool(
-            is_24h
-            and len(samples) >= 2
-            and no_leaks
-            and clean_exit
-            and not error
-            and activity["complete"]
-        ),
+        "evidence_complete_for_24h": soak_evidence["evidence_complete_for_24h"],
         "samples": samples,
         "detail": (
-            "24h duration reached; review raw samples before treating as release evidence"
-            if is_24h else
+            "24h measured monotonic duration reached; review raw samples before treating as release evidence"
+            if soak_evidence["is_24h"] else
             "bounded short soak only; this is NOT 24h evidence"
         ),
     }
@@ -2909,6 +3238,7 @@ IGNORE_OFF = __IGNORE_OFF__
 NOOP = __NOOP__
 FREEZE = __FREEZE__
 CONNECT_ONLY = __CONNECT_ONLY__
+EARLY_EXIT = __EARLY_EXIT__
 REFRESH = 0.08
 HOST = socket.gethostname()
 
@@ -3011,6 +3341,7 @@ if not sys.stdin.isatty() or not sys.stdout.isatty():
 
 old = termios.tcgetattr(0)
 tty.setraw(0)
+START_TIME = time.monotonic()
 state = {"paused": False, "stop": False, "seq": 0, "inventory": [], "stats": {}, "inspects": {}, "view": "Overview"}
 thread = None
 if mode == "auto" or IGNORE_OFF:
@@ -3107,6 +3438,8 @@ try:
     draw(force=True)
     last_draw = time.monotonic()
     while not state["stop"]:
+        if EARLY_EXIT and time.monotonic() - START_TIME > 0.15:
+            break
         if select.select([0], [], [], 0.03)[0]:
             ch = os.read(0, 1)
             if not ch or ch == b"q":
@@ -3263,6 +3596,7 @@ def render_synthetic_candidate(
     noop_interactive: bool = False,
     freeze_display: bool = False,
     connect_only: bool = False,
+    early_exit: bool = False,
     ignore_off: bool = False,
 ) -> str:
     if kind == "legacy":
@@ -3277,6 +3611,7 @@ def render_synthetic_candidate(
         .replace("__NOOP__", repr(bool(noop_interactive)))
         .replace("__FREEZE__", repr(bool(freeze_display)))
         .replace("__CONNECT_ONLY__", repr(bool(connect_only)))
+        .replace("__EARLY_EXIT__", repr(bool(early_exit)))
     )
 
 
@@ -3370,11 +3705,101 @@ def run_self_check() -> int:
         ac.check(report["soak"]["performed"] is True, "self-check soak was not performed")
         ac.check(report["soak"]["is_24h"] is False, "short self-check soak must not count as 24h")
         ac.check(report["soak"]["sample_count"] >= 2, "soak did not collect samples")
+        ac.check(report["soak"]["requested_duration_seconds"] == settings.soak_seconds,
+                 "soak requested duration missing")
+        ac.check(report["soak"]["duration_seconds"] >= settings.soak_seconds,
+                 f"soak measured duration too short: {report['soak']}")
+        ac.check("measured_duration_below_24h" in report["soak"]["evidence_reasons"],
+                 f"short soak evidence reasons missing: {report['soak']['evidence_reasons']}")
+        ac.check(report["soak"]["raw_write_evidence"]["writes_observed"] is False
+                 and report["soak"]["raw_write_evidence"]["writable_regular_fds_seen"] == [],
+                 f"soak raw write evidence not checked: {report['soak']['raw_write_evidence']}")
         ac.check(report["soak"]["activity_ok"] is True, f"soak activity failed: {report['soak']['docker_activity']}")
         ac.check(any("24h" in item for item in report["evidence_required"]),
                  "evidence_required did not flag missing 24h soak")
         ac.check(report["measurement_complete_for_v2"] is False,
                  "non-full self-check must not claim complete V2 evidence")
+
+        # Compact deterministic soak evidence checks: valid 24h passes; every
+        # invalid/sparse/gapped/truncated/early-exit/bad-write/low-request case
+        # fails closed.
+        valid_samples = [index * 5.0 for index in range(int(SOAK_24H_SECONDS // 5.0))]
+        shared_soak = {
+            "requested_duration_s": SOAK_24H_SECONDS,
+            "measured_duration_s": SOAK_24H_SECONDS,
+            "sample_interval_s": 5.0,
+            "sample_elapsed_s": valid_samples,
+            "exit_code": 0,
+            "quit_latency_ms": 25.0,
+        }
+        soak_cases = [
+            ("valid-24h", {}, True, None),
+            ("short-request", {"requested_duration_s": 3600.0}, False, "requested_duration_below_24h"),
+            ("truncated", {"requested_duration_s": 200.0, "measured_duration_s": 100.0,
+                           "sample_elapsed_s": [index * 5.0 for index in range(20)]}, False, "truncated_measurement"),
+            ("sparse", {"requested_duration_s": 1000.0, "measured_duration_s": 1000.0,
+                        "sample_elapsed_s": [index * (1000.0 / 189.0) for index in range(190)]}, False, "sparse_samples"),
+            ("leading-gap", {"requested_duration_s": 100.0, "measured_duration_s": 100.0,
+                             "sample_elapsed_s": [5.0 * (index + 1) for index in range(20)]}, False, "leading_sample_gap"),
+            ("trailing-gap", {"requested_duration_s": 100.0, "measured_duration_s": 100.0,
+                              "sample_elapsed_s": [index * 4.8 for index in range(20)]}, False, "trailing_sample_gap"),
+            ("internal-gap", {"requested_duration_s": 20.0, "measured_duration_s": 20.0,
+                              "sample_elapsed_s": [0.0, 5.0, 10.0, 20.0]}, False, "gapped_samples"),
+            ("missed-slots", {"missed_slots": 1}, False, "missed_scheduled_slots"),
+            ("early-exit", {"requested_duration_s": SOAK_24H_SECONDS, "measured_duration_s": 100.0,
+                            "sample_elapsed_s": [index * 5.0 for index in range(20)],
+                            "early_exit": True}, False, "early_exit"),
+            ("bad-interval", {"sample_interval_s": 3600.0}, False, "interval_not_release_sane"),
+            ("nonfinite", {"sample_elapsed_s": [0.0, float("nan")]}, False, "non_finite_sample_time"),
+            ("negative", {"sample_elapsed_s": [-1.0, 0.0]}, False, "negative_sample_time"),
+            ("duplicate", {"sample_elapsed_s": [0.0, 5.0, 5.0]}, False, "duplicate_sample_time"),
+            ("out-of-window", {"sample_elapsed_s": [0.0, 5.0, SOAK_24H_SECONDS + 1.0]}, False, "out_of_window_sample_time"),
+            ("leak", {"no_leaks": False}, False, "leak_or_file_flag"),
+            ("raw-writes", {"writes_ok": False}, False, "monitoring_writes_observed"),
+            ("missing-write-evidence", {"write_evidence_complete": False}, False, "missing_raw_write_evidence"),
+            ("dropped-flags", {"evidence_drops": {"dropped_flag_events": 1}}, False, "dropped_flag_evidence"),
+            ("bad-exit", {"exit_code": 1}, False, "not_clean_exit"),
+        ]
+        for label, overrides, expected_complete, reason in soak_cases:
+            case = dict(shared_soak)
+            case.update(overrides)
+            evidence = evaluate_soak_evidence(**case)
+            ac.check(evidence["evidence_complete_for_24h"] is expected_complete,
+                     f"{label} soak evidence wrong: {evidence}")
+            if reason is not None:
+                ac.check(reason in evidence["evidence_reasons"],
+                         f"{label} soak reason missing {reason}: {evidence['evidence_reasons']}")
+        ac.check(evaluate_soak_writes([
+            {"app_io": {"write_bytes": 0}, "app_fds": 3, "app_writable_regular_fds": []},
+            {"app_io": {"write_bytes": 4}, "app_fds": 3, "app_writable_regular_fds": []},
+        ])["writes_observed"] is True, "raw write_bytes increase not detected")
+        ac.check(evaluate_soak_writes([
+            {"app_io": {"write_bytes": 0}, "app_fds": 3, "app_writable_regular_fds": ["/tmp/x"]},
+        ])["writes_observed"] is True, "raw writable regular fd not detected")
+        ac.check(evaluate_soak_writes([
+            {"app_io": {"write_bytes": 0}, "app_fds": None, "app_writable_regular_fds": []},
+        ])["evidence_complete"] is False, "missing app_fds evidence not fail-closed")
+
+        early_candidate = _write_synthetic_candidate(
+            root, "early_exit_candidate.py", "native", early_exit=True
+        )
+        early_settings = _self_settings(soak_seconds=0.6)
+        early_settings.soak_interval_s = 0.05
+        early_soak = measure_soak(
+            early_candidate, "auto", early_settings, synthetic_fixture=FixtureProfile()
+        )
+        ac.check(early_soak["performed"] is True and early_soak["early_exit"] is True,
+                 f"early-exit soak not detected: {early_soak}")
+        ac.check(early_soak["duration_seconds"] < early_settings.soak_seconds,
+                 f"early-exit soak duration wrong: {early_soak}")
+        ac.check(early_soak["sample_evidence_ok"] is False
+                 and "early_exit" in early_soak["continuity_reasons"]
+                 and early_soak["evidence_complete_for_24h"] is False,
+                 f"early-exit soak not fail-closed: {early_soak}")
+        ac.check(early_soak["activity_ok"] in (True, False)
+                 and "evidence_drops" in early_soak,
+                 "early-exit soak lost observer evidence fields")
+        print("PASS [self-check] soak evidence rejects sparse/gapped/truncated/early-exit/bad-interval")
         print("PASS [self-check] advancing childless native fixture accepted with sanitized proof")
         print("PASS [self-check] off mode shows no Docker socket traffic or helper child")
 

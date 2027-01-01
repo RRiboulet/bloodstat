@@ -1424,6 +1424,299 @@ class ActivityEvaluationTests(unittest.TestCase):
         self.assertIn("docker_probe_unavailable", failed_probe["reasons"])
 
 
+class SoakEvidenceTests(unittest.TestCase):
+    def test_valid_24h_evidence_passes_and_existing_guards_fail_closed(self) -> None:
+        samples = [
+            index * 5.0
+            for index in range(int(mp.SOAK_24H_SECONDS // 5.0))
+        ]
+        base = {
+            "requested_duration_s": mp.SOAK_24H_SECONDS,
+            "measured_duration_s": mp.SOAK_24H_SECONDS,
+            "sample_interval_s": 5.0,
+            "sample_elapsed_s": samples,
+            "exit_code": 0,
+            "quit_latency_ms": 25.0,
+            "no_leaks": True,
+            "activity_complete": True,
+        }
+        valid = mp.evaluate_soak_evidence(**base)
+        self.assertTrue(valid["evidence_complete_for_24h"], valid)
+        self.assertTrue(valid["is_24h"])
+        self.assertTrue(valid["clean_exit"])
+        self.assertTrue(valid["interval_sane_for_release"])
+        self.assertTrue(valid["sample_evidence_ok"])
+        self.assertEqual(valid["continuity_reasons"], [])
+        self.assertEqual(valid["evidence_reasons"], [])
+        self.assertEqual(valid["duration_seconds"], mp.SOAK_24H_SECONDS)
+
+        failures = (
+            ({"no_leaks": False}, "leak_or_file_flag"),
+            ({"activity_complete": False}, "activity_incomplete"),
+            ({"error": "candidate exited early with code 0"}, "soak_error"),
+            ({"exit_code": 1}, "not_clean_exit"),
+            ({"quit_latency_ms": mp.EXIT_LIMIT_MS + 1.0}, "not_clean_exit"),
+            ({"quit_latency_ms": None}, "not_clean_exit"),
+            (
+                {"evidence_drops": {"dropped_flag_events": 1}},
+                "dropped_flag_evidence",
+            ),
+            (
+                {"evidence_drops": {"dropped_flag_events": "bad"}},
+                "dropped_flag_evidence",
+            ),
+        )
+        for override, reason in failures:
+            with self.subTest(reason=reason, override=override):
+                case = dict(base)
+                case.update(override)
+                result = mp.evaluate_soak_evidence(**case)
+                self.assertFalse(result["evidence_complete_for_24h"], result)
+                self.assertIn(reason, result["evidence_reasons"])
+
+    def test_slot_schedule_is_anchored_and_skips_missed_without_bursts(self) -> None:
+        interval = 0.15
+        tolerance = 0.1
+        self.assertEqual(
+            mp.soak_slot_decision(
+                elapsed_s=0.01, next_slot=0,
+                sample_interval_s=interval, late_tolerance_s=tolerance,
+            ),
+            (0, 1, 0),
+        )
+        self.assertEqual(
+            mp.soak_slot_decision(
+                elapsed_s=0.20, next_slot=1,
+                sample_interval_s=interval, late_tolerance_s=tolerance,
+            ),
+            (1, 2, 0),
+        )
+        # Past slot 1, slot 3 is due and within tolerance: skip only missed
+        # slots 1 and 2, then take slot 3 without a burst.
+        self.assertEqual(
+            mp.soak_slot_decision(
+                elapsed_s=0.50, next_slot=1,
+                sample_interval_s=interval, late_tolerance_s=tolerance,
+            ),
+            (3, 4, 2),
+        )
+        # Review regression: 5s interval/1s tolerance, slot 1 missed, slot 2
+        # due at 10s with 0.2s lateness is still sampled (not skipped).
+        self.assertEqual(
+            mp.soak_slot_decision(
+                elapsed_s=10.2, next_slot=1,
+                sample_interval_s=5.0, late_tolerance_s=1.0,
+            ),
+            (2, 3, 1),
+        )
+        self.assertEqual(
+            mp.soak_slot_decision(
+                elapsed_s=11.2, next_slot=1,
+                sample_interval_s=5.0, late_tolerance_s=1.0,
+            ),
+            (-1, 3, 2),
+        )
+
+        # Anchored 24h samples satisfy the count; relative-schedule drift fails.
+        anchored = [
+            index * 5.0
+            for index in range(int(mp.SOAK_24H_SECONDS // 5.0))
+        ]
+        anchored_evidence = mp.evaluate_soak_evidence(
+            requested_duration_s=mp.SOAK_24H_SECONDS,
+            measured_duration_s=mp.SOAK_24H_SECONDS,
+            sample_interval_s=5.0,
+            sample_elapsed_s=anchored,
+            exit_code=0,
+            quit_latency_ms=25.0,
+        )
+        self.assertTrue(anchored_evidence["evidence_complete_for_24h"], anchored_evidence)
+        drifted: list[float] = [0.0]
+        elapsed = 0.0
+        while elapsed + 5.04 < mp.SOAK_24H_SECONDS:
+            elapsed += 5.04
+            drifted.append(elapsed)
+        drifted_evidence = mp.evaluate_soak_evidence(
+            requested_duration_s=mp.SOAK_24H_SECONDS,
+            measured_duration_s=mp.SOAK_24H_SECONDS,
+            sample_interval_s=5.0,
+            sample_elapsed_s=drifted,
+            exit_code=0,
+            quit_latency_ms=25.0,
+        )
+        self.assertIn("sparse_samples", drifted_evidence["evidence_reasons"])
+        self.assertFalse(drifted_evidence["evidence_complete_for_24h"])
+
+    def test_invalid_sample_times_missed_slots_and_short_request_fail_closed(self) -> None:
+        def evaluate(**overrides: Any) -> dict[str, Any]:
+            case: dict[str, Any] = {
+                "requested_duration_s": 20.0,
+                "measured_duration_s": 20.0,
+                "sample_interval_s": 5.0,
+                "sample_elapsed_s": [0.0, 5.0, 10.0, 15.0],
+                "exit_code": 0,
+                "quit_latency_ms": 25.0,
+            }
+            case.update(overrides)
+            return mp.evaluate_soak_evidence(**case)
+
+        continuity_cases = (
+            ({"sample_elapsed_s": [0.0, 5.0, float("inf")]}, "non_finite_sample_time"),
+            ({"sample_elapsed_s": [0.0, 5.0, float("nan")]}, "non_finite_sample_time"),
+            ({"sample_elapsed_s": [0.0, 5.0, -1.0]}, "negative_sample_time"),
+            ({"sample_elapsed_s": [0.0, 5.0, 5.0, 10.0, 15.0]}, "duplicate_sample_time"),
+            ({"sample_elapsed_s": [0.0, 5.0, 10.0, 25.0]}, "out_of_window_sample_time"),
+            ({"missed_slots": 1}, "missed_scheduled_slots"),
+        )
+        for override, reason in continuity_cases:
+            with self.subTest(reason=reason, override=override):
+                result = evaluate(**override)
+                self.assertFalse(result["sample_evidence_ok"], result)
+                self.assertFalse(result["evidence_complete_for_24h"], result)
+                self.assertIn(reason, result["evidence_reasons"])
+
+        # Write evidence affects evidence completeness, not continuity.
+        for override, reason in (
+            ({"writes_ok": False}, "monitoring_writes_observed"),
+            ({"write_evidence_complete": False}, "missing_raw_write_evidence"),
+        ):
+            with self.subTest(reason=reason, override=override):
+                result = evaluate(**override)
+                self.assertTrue(result["sample_evidence_ok"], result)
+                self.assertFalse(result["evidence_complete_for_24h"], result)
+                self.assertIn(reason, result["evidence_reasons"])
+
+        # is_24h true from measured duration still cannot pass a short request.
+        short_request = evaluate(
+            requested_duration_s=3600.0,
+            measured_duration_s=mp.SOAK_24H_SECONDS,
+            sample_elapsed_s=[index * 5.0 for index in range(int(mp.SOAK_24H_SECONDS // 5.0))],
+        )
+        self.assertTrue(short_request["is_24h"], short_request)
+        self.assertIn("requested_duration_below_24h", short_request["evidence_reasons"])
+        self.assertFalse(short_request["evidence_complete_for_24h"])
+
+    def test_raw_sample_write_evidence_fails_closed(self) -> None:
+        clean = mp.evaluate_soak_writes([
+            {"app_io": {"write_bytes": 0}, "app_fds": 4, "app_writable_regular_fds": []},
+            {"app_io": {"write_bytes": 0}, "app_fds": 4, "app_writable_regular_fds": []},
+        ])
+        self.assertTrue(clean["evidence_complete"], clean)
+        self.assertFalse(clean["writes_observed"], clean)
+        self.assertTrue(clean["io_counter_available"])
+        grown = mp.evaluate_soak_writes([
+            {"app_io": {"write_bytes": 0}, "app_fds": 4, "app_writable_regular_fds": []},
+            {"app_io": {"write_bytes": 8}, "app_fds": 4, "app_writable_regular_fds": []},
+        ])
+        self.assertTrue(grown["writes_observed"], grown)
+        fd_seen = mp.evaluate_soak_writes([
+            {"app_io": {"write_bytes": 0}, "app_fds": 4, "app_writable_regular_fds": ["/tmp/out"]},
+        ])
+        self.assertTrue(fd_seen["writes_observed"], fd_seen)
+        self.assertEqual(fd_seen["writable_regular_fds_seen"], ["/tmp/out"])
+
+        missing_cases = (
+            [{"app_io": None, "app_fds": 4, "app_writable_regular_fds": []}],
+            [{"app_io": {"write_bytes": "0"}, "app_fds": 4, "app_writable_regular_fds": []}],
+            [{"app_io": {"write_bytes": 0}, "app_fds": None, "app_writable_regular_fds": []}],
+            [{"app_io": {"write_bytes": 0}, "app_fds": 4, "app_writable_regular_fds": None}],
+            [],
+        )
+        for samples in missing_cases:
+            with self.subTest(samples=samples):
+                result = mp.evaluate_soak_writes(samples)
+                self.assertFalse(result["evidence_complete"], result)
+                self.assertFalse(result["io_counter_available"], result)
+        missing_result = mp.evaluate_soak_evidence(
+            requested_duration_s=20.0,
+            measured_duration_s=20.0,
+            sample_interval_s=5.0,
+            sample_elapsed_s=[0.0, 5.0, 10.0, 15.0],
+            exit_code=0,
+            quit_latency_ms=25.0,
+            write_evidence_complete=False,
+        )
+        self.assertIn("missing_raw_write_evidence", missing_result["evidence_reasons"])
+        self.assertFalse(missing_result["evidence_complete_for_24h"])
+
+    def test_sparse_gapped_truncated_early_exit_and_bad_interval_fail_closed(self) -> None:
+        def evaluate(**overrides: Any) -> dict[str, Any]:
+            case: dict[str, Any] = {
+                "requested_duration_s": 100.0,
+                "measured_duration_s": 100.0,
+                "sample_interval_s": 5.0,
+                "sample_elapsed_s": [index * 5.0 for index in range(20)],
+                "exit_code": 0,
+                "quit_latency_ms": 25.0,
+            }
+            case.update(overrides)
+            return mp.evaluate_soak_evidence(**case)
+
+        # Sparse: enough spacing cover but too few samples for the interval.
+        sparse = evaluate(
+            measured_duration_s=1000.0,
+            sample_elapsed_s=[index * (1000.0 / 189.0) for index in range(190)],
+        )
+        self.assertFalse(sparse["sample_evidence_ok"], sparse)
+        self.assertIn("sparse_samples", sparse["continuity_reasons"])
+
+        # Internal gap.
+        gapped = evaluate(sample_elapsed_s=[0.0, 5.0, 10.0, 20.0], measured_duration_s=20.0)
+        self.assertIn("gapped_samples", gapped["continuity_reasons"])
+        self.assertFalse(gapped["sample_evidence_ok"])
+
+        # Leading end gap: first sample arrives too late.
+        leading = evaluate(sample_elapsed_s=[5.0 * (index + 1) for index in range(20)])
+        self.assertIn("leading_sample_gap", leading["continuity_reasons"])
+        self.assertFalse(leading["sample_evidence_ok"])
+
+        # Trailing end gap: last sample stops before the measured end.
+        trailing = evaluate(sample_elapsed_s=[index * 4.8 for index in range(20)])
+        self.assertIn("trailing_sample_gap", trailing["continuity_reasons"])
+        self.assertTrue(trailing["truncated"])
+        self.assertFalse(trailing["sample_evidence_ok"])
+
+        # Truncated window: measured monotonic time ended before requested.
+        truncated = evaluate(
+            requested_duration_s=200.0,
+            measured_duration_s=100.0,
+        )
+        self.assertTrue(truncated["truncated"])
+        self.assertIn("truncated_measurement", truncated["continuity_reasons"])
+        self.assertFalse(truncated["sample_evidence_ok"])
+
+        # Early exit before the requested 24h window cannot count as 24h.
+        early = evaluate(
+            requested_duration_s=mp.SOAK_24H_SECONDS,
+            measured_duration_s=100.0,
+            early_exit=True,
+        )
+        self.assertTrue(early["early_exit"])
+        self.assertIn("early_exit", early["continuity_reasons"])
+        self.assertFalse(early["is_24h"])
+        self.assertFalse(early["evidence_complete_for_24h"])
+
+        # Missing sample_tree reads fail closed.
+        missing = evaluate(sample_failures=1)
+        self.assertIn("missing_samples", missing["continuity_reasons"])
+        self.assertFalse(missing["sample_evidence_ok"])
+
+        # Sane interval is required for release-eligible 24h evidence.
+        for interval in (0.05, 3600.0):
+            with self.subTest(interval=interval):
+                interval_evidence = evaluate(
+                    requested_duration_s=mp.SOAK_24H_SECONDS,
+                    measured_duration_s=mp.SOAK_24H_SECONDS,
+                    sample_interval_s=interval,
+                    sample_elapsed_s=[index * 5.0 for index in range(20)],
+                )
+                self.assertFalse(interval_evidence["interval_sane_for_release"])
+                self.assertIn(
+                    "interval_not_release_sane", interval_evidence["evidence_reasons"]
+                )
+                self.assertFalse(interval_evidence["evidence_complete_for_24h"])
+
+
 class SyntheticIntegrationTests(unittest.TestCase):
     def short_settings(self):
         return mp.Settings(
@@ -1593,6 +1886,71 @@ class SyntheticIntegrationTests(unittest.TestCase):
                     soak["docker_activity"]["evidence_drops"],
                     soak["evidence_drops"],
                 )
+
+    def test_soak_records_measured_duration_and_valid_short_run(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="bssoak-valid-") as tmp:
+            root = Path(tmp)
+            settings = self.short_settings()
+            settings.soak_seconds = 0.9
+            settings.soak_interval_s = 0.15
+            native = self.write_candidate(root, "soak-valid", "native")
+            soak = mp.measure_soak(
+                native, "auto", settings, synthetic_fixture=mp.FixtureProfile()
+            )
+            self.assertTrue(soak["performed"])
+            self.assertEqual(soak["requested_duration_seconds"], 0.9)
+            self.assertGreaterEqual(soak["duration_seconds"], 0.9)
+            self.assertTrue(soak["sample_evidence_ok"], soak)
+            self.assertEqual(soak["continuity_reasons"], [])
+            self.assertFalse(soak["early_exit"])
+            self.assertFalse(soak["is_24h"])
+            self.assertFalse(soak["evidence_complete_for_24h"])
+            self.assertIn("measured_duration_below_24h", soak["evidence_reasons"])
+            self.assertTrue(soak["activity_ok"], soak["docker_activity"])
+            self.assertIn("evidence_drops", soak)
+
+    def test_soak_early_exit_and_sample_failures_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="bssoak-failclosed-") as tmp:
+            root = Path(tmp)
+            settings = self.short_settings()
+            settings.soak_seconds = 0.6
+            settings.soak_interval_s = 0.05
+            early = self.write_candidate(
+                root, "soak-early", "native", early_exit=True
+            )
+            early_soak = mp.measure_soak(
+                early, "auto", settings, synthetic_fixture=mp.FixtureProfile()
+            )
+            self.assertTrue(early_soak["performed"])
+            self.assertTrue(early_soak["early_exit"], early_soak)
+            self.assertLess(early_soak["duration_seconds"], 0.6)
+            self.assertIn("early_exit", early_soak["continuity_reasons"])
+            self.assertFalse(early_soak["sample_evidence_ok"])
+            self.assertFalse(early_soak["is_24h"])
+            self.assertFalse(early_soak["evidence_complete_for_24h"])
+            self.assertIn("docker_activity", early_soak)
+            self.assertIn("evidence_drops", early_soak)
+
+            # Truncated sample stream: sample_tree stops yielding after one read.
+            native = self.write_candidate(root, "soak-missing", "native")
+            original_sample_tree = mp.sample_tree
+            calls = {"count": 0}
+
+            def flaky_sample_tree(pid: int, *args: Any, **kwargs: Any):
+                calls["count"] += 1
+                if calls["count"] > 1:
+                    return None
+                return original_sample_tree(pid, *args, **kwargs)
+
+            with mock.patch.object(mp, "sample_tree", side_effect=flaky_sample_tree):
+                missing_soak = mp.measure_soak(
+                    native, "auto", settings, synthetic_fixture=mp.FixtureProfile()
+                )
+            self.assertTrue(missing_soak["performed"])
+            self.assertGreaterEqual(missing_soak["sample_failures"], 1)
+            self.assertIn("missing_samples", missing_soak["continuity_reasons"])
+            self.assertFalse(missing_soak["sample_evidence_ok"])
+            self.assertFalse(missing_soak["evidence_complete_for_24h"])
 
     def test_soak_evidence_requires_complete_activity(self) -> None:
         with tempfile.TemporaryDirectory(prefix="bssoak-") as tmp:
